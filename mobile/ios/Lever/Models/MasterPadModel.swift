@@ -164,7 +164,8 @@ enum MasterPadProjector {
 
     private static func classifyState(
         liveStatus: String,
-        pendingRequest: ArchiveRecord?
+        pendingRequest: ArchiveRecord?,
+        protectedAttention: Bool = false
     ) -> (status: MasterPadItemStatus, detail: MasterPadDetailStatus) {
         if liveStatus == "waiting_user" || pendingRequest != nil {
             let isApproval = pendingRequest?.type == "approval"
@@ -182,6 +183,7 @@ enum MasterPadProjector {
         if liveStatus == "paused" {
             return (.running, .paused)
         }
+        if protectedAttention { return (.waiting, .needsCheck) }
         return (.done, .done)
     }
 
@@ -308,8 +310,11 @@ enum MasterPadProjector {
             if topic.backgroundOnly == true && liveStatus.isEmpty && pendingReq == nil {
                 continue
             }
+            if store.isSessionCleared(deviceId: deviceId, session: topic, isActiveRun: !liveStatus.isEmpty || pendingReq != nil) {
+                continue
+            }
             listedTopicSessionIds.insert(topic.id)
-            let classified = classifyState(liveStatus: liveStatus, pendingRequest: pendingReq)
+            let classified = classifyState(liveStatus: liveStatus, pendingRequest: pendingReq, protectedAttention: topic.protectedAttention == true)
             let done = classified.status == .done
             let unread = done && store.isSessionUnread(deviceId: deviceId, session: topic)
             let timeRaw = topic.finishedAt ?? topic.messageAt ?? topic.createdAt

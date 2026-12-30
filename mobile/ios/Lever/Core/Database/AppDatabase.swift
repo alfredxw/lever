@@ -147,6 +147,29 @@ final class AppDatabase: Sendable {
                 }
             }
         }
+        migrator.registerMigration("sync-outbox-v1") { db in
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS pending_mutations(
+                    id INTEGER PRIMARY KEY,
+                    device_id TEXT NOT NULL,
+                    entity_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    sequence INTEGER,
+                    pinned_at INTEGER,
+                    mark_read INTEGER NOT NULL DEFAULT 0,
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_mutations_device_entity
+                    ON pending_mutations(device_id, entity_key);
+                CREATE INDEX IF NOT EXISTS idx_pending_mutations_device_id
+                    ON pending_mutations(device_id, id ASC);
+                """)
+        }
         try migrator.migrate(pool)
         try LegacyCacheMigrator.migrate(legacy, into: pool)
         return pool
@@ -270,6 +293,9 @@ final class AppDatabase: Sendable {
         var account: AccountInfo? = nil
         var devices: [DeviceInfo] = []
         var syncCursorByDevice: [String: SyncCursor] = [:]
+        var lastAckedMutationIdByDevice: [String: Int64] = [:]
+        var lastIssuedMutationId: Int64 = 0
+        var pendingSyncMutations: [SyncOutboxMutation] = []
         var cloudStatus: MobileCloudStatus? = nil
         var indexByDevice: [String: [ArchiveRecord]] = [:]
     }
@@ -303,6 +329,8 @@ final class AppDatabase: Sendable {
                                 "account",
                                 "devices",
                                 "sync_cursor_by_device",
+                                "last_acked_mutation_by_device",
+                                "last_issued_mutation_id",
                                 "cloud_status_snapshot",
                             ]
                             let placeholders = keys.map { _ in "?" }.joined(separator: ",")
@@ -342,7 +370,41 @@ final class AppDatabase: Sendable {
                             snap.account = decode("account", as: AccountInfo.self)
                             snap.devices = decode("devices", as: [DeviceInfo].self) ?? []
                             snap.syncCursorByDevice = decode("sync_cursor_by_device", as: [String: SyncCursor].self) ?? [:]
+                            snap.lastAckedMutationIdByDevice = decode("last_acked_mutation_by_device", as: [String: Int64].self) ?? [:]
+                            snap.lastIssuedMutationId = decode("last_issued_mutation_id", as: Int64.self) ?? 0
                             snap.cloudStatus = decode("cloud_status_snapshot", as: MobileCloudStatus.self)
+                            let mutRows = try Row.fetchAll(
+                                db,
+                                sql: """
+                                    SELECT id, device_id, entity_key, kind, session_id, sequence, pinned_at,
+                                           mark_read, state, attempts, last_error, created_at, updated_at
+                                    FROM pending_mutations
+                                    ORDER BY id ASC
+                                    """
+                            )
+                            snap.pendingSyncMutations = mutRows.compactMap { row in
+                                guard let id = row["id"] as Int64?,
+                                      let deviceId = row["device_id"] as String?,
+                                      let entityKey = row["entity_key"] as String?,
+                                      let kind = row["kind"] as String?,
+                                      let sessionId = row["session_id"] as String? else { return nil }
+                                let markReadInt: Int = row["mark_read"] ?? 0
+                                return SyncOutboxMutation(
+                                    id: id,
+                                    deviceId: deviceId,
+                                    entityKey: entityKey,
+                                    kind: kind,
+                                    sessionId: sessionId,
+                                    sequence: row["sequence"],
+                                    pinnedAt: row["pinned_at"],
+                                    markRead: markReadInt != 0 ? true : nil,
+                                    state: row["state"] ?? "pending",
+                                    attempts: row["attempts"] ?? 0,
+                                    lastError: row["last_error"] ?? "",
+                                    createdAt: row["created_at"] ?? 0,
+                                    updatedAt: row["updated_at"] ?? 0
+                                )
+                            }
 
                             let hostIds = snap.devices.filter { $0.role != "controller" && !$0.revoked }.map(\.id)
                             if !hostIds.isEmpty {
@@ -510,9 +572,97 @@ final class AppDatabase: Sendable {
         }
     }
 
+    func upsertSyncMutation(_ mutation: SyncOutboxMutation) {
+        write { db in
+            try db.execute(
+                sql: "DELETE FROM pending_mutations WHERE device_id=? AND entity_key=?",
+                arguments: [mutation.deviceId, mutation.entityKey]
+            )
+            try db.execute(
+                sql: """
+                    INSERT INTO pending_mutations(
+                        id, device_id, entity_key, kind, session_id, sequence, pinned_at,
+                        mark_read, state, attempts, last_error, created_at, updated_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                arguments: [
+                    mutation.id,
+                    mutation.deviceId,
+                    mutation.entityKey,
+                    mutation.kind,
+                    mutation.sessionId,
+                    mutation.sequence,
+                    mutation.pinnedAt,
+                    mutation.markRead == true ? 1 : 0,
+                    mutation.state,
+                    mutation.attempts,
+                    mutation.lastError,
+                    mutation.createdAt,
+                    mutation.updatedAt,
+                ]
+            )
+            // A superseded clear may leave the queue before its offline copy arrives.
+            // Never recycle its ID on the next launch.
+            try Self.put(db, key: "last_issued_mutation_id", data: JSONEncoder().encode(mutation.id))
+        }
+    }
+
+    func updateSyncMutationsState(deviceId: String, ids: [Int64], state: String, attemptsDelta: Int = 0, lastError: String = "") {
+        guard !ids.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        write { db in
+            for id in ids {
+                try db.execute(
+                    sql: """
+                        UPDATE pending_mutations
+                        SET state=?, attempts=attempts+?, last_error=?, updated_at=?
+                        WHERE device_id=? AND id=?
+                        """,
+                    arguments: [state, attemptsDelta, lastError, now, deviceId, id]
+                )
+            }
+        }
+    }
+
+    func deleteSyncMutations(deviceId: String, throughId: Int64) {
+        guard throughId > 0 else { return }
+        write { db in
+            try db.execute(
+                sql: "DELETE FROM pending_mutations WHERE device_id=? AND id<=?",
+                arguments: [deviceId, throughId]
+            )
+        }
+    }
+
+    func deleteSyncMutations(deviceId: String, ids: [Int64]) {
+        guard !ids.isEmpty else { return }
+        write { db in
+            for id in ids {
+                try db.execute(
+                    sql: "DELETE FROM pending_mutations WHERE device_id=? AND id=?",
+                    arguments: [deviceId, id]
+                )
+            }
+        }
+    }
+
+    func deleteSyncMutations(forDevice deviceId: String) {
+        write { db in
+            try db.execute(sql: "DELETE FROM pending_mutations WHERE device_id=?", arguments: [deviceId])
+        }
+    }
+
     static func insert(_ db: Database, scope: String, records: [ArchiveRecord]) throws {
         let encoder = JSONEncoder()
-        for record in records {
+        let isIndexScope = scope.hasPrefix("index:")
+        for rawRecord in records {
+            var record = rawRecord
+            if isIndexScope && record.kind == "session" {
+                // Never persist volatile live run status onto disk index rows; cold starts
+                // must rely on fresh live overview progress rather than stale "running" badges.
+                record.activeStatus = nil
+                record.pendingCount = nil
+            }
             let rowID = try Int64.fetchOne(db, sql: """
                 INSERT INTO records(scope,kind,id,session_id,sequence,payload,updated_at) VALUES(?,?,?,?,?,?,unixepoch())
                 ON CONFLICT(scope,kind,id) DO UPDATE SET session_id=excluded.session_id, sequence=excluded.sequence,
@@ -745,6 +895,9 @@ final class AppDatabase: Sendable {
                     for device in try String.fetchAll(db, sql: "SELECT DISTINCT device_id FROM note_docs") where !ids.contains(device) {
                         try db.execute(sql: "DELETE FROM note_docs WHERE device_id=?", arguments: [device])
                     }
+                    for device in try String.fetchAll(db, sql: "SELECT DISTINCT device_id FROM pending_mutations") where !ids.contains(device) {
+                        try db.execute(sql: "DELETE FROM pending_mutations WHERE device_id=?", arguments: [device])
+                    }
                     for key in try String.fetchAll(db, sql: "SELECT key FROM kv")
                     where ((key.hasPrefix("index_cursor:") || key.hasPrefix("chat_cursor:") || key.hasPrefix("works:") || key.hasPrefix("automations:") || key.hasPrefix("handover:")) &&
                         !ids.contains(where: {
@@ -769,7 +922,7 @@ final class AppDatabase: Sendable {
             self.pendingStream.byScope.removeAll(keepingCapacity: false)
             do {
                 try Self.pool.get().write { db in
-                    try db.execute(sql: "DELETE FROM records; DELETE FROM kv; DELETE FROM run_steps; DELETE FROM note_docs")
+                    try db.execute(sql: "DELETE FROM records; DELETE FROM kv; DELETE FROM run_steps; DELETE FROM note_docs; DELETE FROM pending_mutations")
                     let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
                     let legacy = support.appendingPathComponent("LeverCache", isDirectory: true)
                     if FileManager.default.fileExists(atPath: legacy.path) { try? FileManager.default.removeItem(at: legacy) }

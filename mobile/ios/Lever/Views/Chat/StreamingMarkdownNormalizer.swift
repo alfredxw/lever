@@ -21,6 +21,13 @@ enum StreamingMarkdownNormalizer {
 
     /// Complete only the display copy. Ignore delimiters inside literal code.
     static func normalize(_ source: String) -> String {
+        // Ordinary prose cannot open any of the constructs completed below.
+        guard source.utf8.contains(where: { byte in
+            switch byte {
+            case 0x60, 0x7E, 0x24, 0x5D, 0x2A, 0x5F: return true // ` ~ $ ] * _
+            default: return false
+            }
+        }) else { return source }
         var fence: (marker: Character, count: Int)?
         var inlineCode = 0
         var math = false

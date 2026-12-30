@@ -74,17 +74,15 @@ extension LeverStore {
 
     private func performSingleRefresh(silent: Bool, forceFullOverview: Bool = false, revision: Int) async {
         do {
-            let hasPendingWrites = !pendingReadSyncByDevice.isEmpty
+            let hasLegacyWrites = !pendingReadSyncByDevice.isEmpty
                 || !pendingClearSyncByDevice.isEmpty
                 || !pendingPinSyncByDevice.isEmpty
             let cachedSpacePath = spacePath
             let cachedHosts = hostDevices.filter { !$0.revoked }
 
-            // Warm parallel path: when workspace identity and hosts are already cached and there
-            // are no local read/clear/pin writes to flush first, fire `/api/me`, `/devices`,
-            // cursors, host overviews, and the currently visible conversation concurrently in 1 RTT
-            // instead of waiting through a 5-step serial waterfall.
-            if !hasPendingWrites, let sPath = cachedSpacePath, !cachedHosts.isEmpty {
+            // Each host drains its own outbox before pulling its index. Cached
+            // hosts and visible history can refresh while the directory loads.
+            if !hasLegacyWrites, let sPath = cachedSpacePath, !cachedHosts.isEmpty {
                 let cachedHostIDs = Set(cachedHosts.map(\.id))
                 let snapshotActiveChatKey = activeChatKey
                 let snapshotActiveTopicId = activeTopicId
@@ -249,8 +247,7 @@ extension LeverStore {
                 return
             }
 
-            // Cold or pending-write path: resolve space/devices and flush local state writes first,
-            // then still run host index sync and active conversation refresh concurrently.
+            // Cold start or legacy writes require a fresh device directory first.
             let me: AccountInfo = try await bridge.request("GET", path: "/api/me")
             guard revision == workspaceRevision else { return }
             if account != me {
@@ -270,26 +267,25 @@ extension LeverStore {
                 anyDataChanged = true
             }
 
-            if hasPendingWrites {
-                await flushPendingStateSync(spacePath: sPath)
+            // Visible history need not wait for unrelated devices' offline writes.
+            async let activeDone: Void = refreshActiveConversation(
+                spacePath: sPath,
+                activeChatKey: activeChatKey,
+                activeTopicId: activeTopicId,
+                schedulePreloads: false
+            )
+
+            if hasLegacyWrites {
+                await flushLegacyPendingState()
                 guard revision == workspaceRevision else { return }
             }
 
             let targetHosts = hostDevices.filter { !$0.revoked }
-            let snapChatKey = activeChatKey
-            let snapTopicId = activeTopicId
-
             async let indexSummary = syncHostIndices(
                 targetHosts,
                 spacePath: sPath,
                 forceFull: forceFullOverview,
                 revision: revision
-            )
-            async let activeDone: Void = refreshActiveConversation(
-                spacePath: sPath,
-                activeChatKey: snapChatKey,
-                activeTopicId: snapTopicId,
-                schedulePreloads: false
             )
             let (idxRes, _) = await (indexSummary, activeDone)
             guard revision == workspaceRevision else { return }
@@ -543,6 +539,11 @@ extension LeverStore {
                 let hostId = host.id
                 group.addTask { @MainActor [weak self] in
                     guard let self, revision == self.workspaceRevision else { return (hostId, .failed) }
+                    if self.syncOutboxByDevice[hostId]?.isEmpty == false {
+                        await self.flushSyncOutbox(deviceId: hostId)
+                        guard revision == self.workspaceRevision, !Task.isCancelled,
+                              self.hostDevices.contains(where: { $0.id == hostId }) else { return (hostId, .failed) }
+                    }
                     return (hostId, await self.syncDeviceIndex(deviceId: hostId, spacePath: sPath, forceFull: forceFull))
                 }
             }
@@ -1023,6 +1024,7 @@ extension LeverStore {
         do {
             let initialRows = indexByDevice[deviceId] ?? []
             let requestStartMutationSeq = realtimeSessionMutationSeq
+            let startingAck = lastAckedMutationIdByDevice[deviceId] ?? 0
             var overviewPath = "\(spacePath)/nodes/\(deviceId)/overview?progress=1"
             if !forceFull,
                !initialRows.isEmpty,
@@ -1041,7 +1043,21 @@ extension LeverStore {
             let prevRows = indexByDevice[deviceId] ?? []
             let index = response.value
             let fromCache = response.fromCache
+            // A cache fallback can bootstrap an empty device, but cannot prove
+            // that absent sessions are still visible or that a clear was undone.
+            if fromCache && (!prevRows.isEmpty || syncCursorByDevice[deviceId] != nil || index.incremental == true) {
+                recordHostWeakNetwork(deviceId: deviceId)
+                return .failed
+            }
             let pendingSyncCursor = !fromCache ? index.syncCursor : nil
+            if let cur = pendingSyncCursor, let prev = syncCursorByDevice[deviceId],
+               prev.epoch == cur.epoch, cur.sequence < prev.sequence {
+                return .failed
+            }
+            func overtakenByWrite() -> Bool {
+                (lastAckedMutationIdByDevice[deviceId] ?? 0) > max(startingAck, index.lastMutationId ?? 0)
+            }
+            guard !overtakenByWrite() else { return .failed }
             var epochReset = index.reset == true
             var dbEpochChanged = false
             if let cur = pendingSyncCursor {
@@ -1107,7 +1123,16 @@ extension LeverStore {
                     byKey["\(rec.kind):\(rec.id)"] = rec
                 }
                 for rec in incomingSorted {
-                    byKey["\(rec.kind):\(rec.id)"] = rec
+                    let key = "\(rec.kind):\(rec.id)"
+                    if rec.kind == "session",
+                       let existing = byKey[key],
+                       let existingSeq = existing.syncSeq, existingSeq > 0,
+                       let incomingSeq = rec.syncSeq, incomingSeq > 0,
+                       incomingSeq < existingSeq {
+                        // Monotonic per-entity sequence guard: never regress newer state.
+                        continue
+                    }
+                    byKey[key] = rec
                 }
                 let merged = Self.sortRecordsStatic(Array(byKey.values))
                 return fromCache ? merged : Self.reconcileActiveSessionStatuses(merged, activeBySession: activeBySession)
@@ -1144,7 +1169,15 @@ extension LeverStore {
                         byKey["\(rec.kind):\(rec.id)"] = rec
                     }
                     for rec in incomingRows {
-                        byKey["\(rec.kind):\(rec.id)"] = rec
+                        let key = "\(rec.kind):\(rec.id)"
+                        if rec.kind == "session",
+                           let existing = byKey[key],
+                           let existingSeq = existing.syncSeq, existingSeq > 0,
+                           let incomingSeq = rec.syncSeq, incomingSeq > 0,
+                           incomingSeq < existingSeq {
+                            continue
+                        }
+                        byKey[key] = rec
                     }
                     let merged = Self.reconcileActiveSessionStatuses(
                         Self.sortRecordsStatic(Array(byKey.values)),
@@ -1213,6 +1246,15 @@ extension LeverStore {
             if !epochReset {
                 rows = applyInFlightRealtimeSessionMutations(to: rows, deviceId: deviceId, since: requestStartMutationSeq)
             }
+            if !fromCache {
+                clearHostWeakNetwork(deviceId: deviceId)
+            }
+            guard !overtakenByWrite() else { return .failed }
+            let outboxReconciled = !fromCache && reconcileSyncOutboxAfterOverview(
+                deviceId: deviceId,
+                records: rows,
+                lastMutationId: index.lastMutationId
+            )
             let pinReconciled = !fromCache && reconcileTopicPinOverrides(deviceId: deviceId, records: rows)
             let readReconciled = !fromCache && reconcileReadState(deviceId: deviceId, records: rows)
             let clearReconciled = !fromCache && reconcileClearedState(deviceId: deviceId, records: rows, spacePath: spacePath)
@@ -1241,6 +1283,7 @@ extension LeverStore {
                 return (true, diff.changed, diff.deletedKeys)
             }.value
             guard startRevision == workspaceRevision else { return .failed }
+            guard !overtakenByWrite() else { return .failed }
             let latestAfterDiff = indexByDevice[deviceId] ?? []
             var effectiveRows = finalRowsSnapshot
             var scopeChanged = indexDiffResult.scopeChanged
@@ -1301,7 +1344,7 @@ extension LeverStore {
                 || scopeDeleted.contains { $0.kind == "agent" }
 
             let affectedChatIds: Set<String>? = {
-                if fullScopeReset || pinReconciled || readReconciled || clearReconciled || hintsMarkedIndexSynced {
+                if fullScopeReset || outboxReconciled || pinReconciled || readReconciled || clearReconciled || hintsMarkedIndexSynced {
                     return nil
                 }
                 var chats = Set<String>()
@@ -1402,6 +1445,7 @@ extension LeverStore {
 
             let feedNeedsRebuild = indexRowsChanged
                 || overlayChanged
+                || outboxReconciled
                 || pinReconciled
                 || readReconciled
                 || clearReconciled
@@ -1427,13 +1471,14 @@ extension LeverStore {
                 || overviewRequestsChanged
                 || delegationSettingsChanged
                 || permissionSettingsChanged
+                || outboxReconciled
                 || pinReconciled
                 || readReconciled
                 || clearReconciled
                 || hintsMarkedIndexSynced
             return IndexSyncResult(
                 changed: changed,
-                indexChanged: indexRowsChanged || pinReconciled || readReconciled || clearReconciled || delegationSettingsChanged || permissionSettingsChanged,
+                indexChanged: indexRowsChanged || outboxReconciled || pinReconciled || readReconciled || clearReconciled || delegationSettingsChanged || permissionSettingsChanged,
                 overlayChanged: overlayChanged,
                 agentsChanged: agentsChanged,
                 affectedChatIds: affectedChatIds,
@@ -1443,6 +1488,7 @@ extension LeverStore {
             )
         } catch {
             guard startRevision == workspaceRevision else { return .failed }
+            recordHostWeakNetwork(deviceId: deviceId)
             if !isUnknownDeviceError(error),
                case LeverCoreError.http(let code, _) = error,
                [401, 403, 404].contains(code) {
@@ -3179,18 +3225,18 @@ extension LeverStore {
         case chat(chatKey: String)
     }
 
-    // Limit speculative traffic only. Visible history, disk hydration and
-    // reconciliation always run regardless of the last probe latency.
+    // Limit speculative network traffic only. Visible history, local SQLite disk
+    // hydration, and Markdown prewarming always run regardless of link quality.
     private enum HistoryPrefetch {
         case paused, limited, normal
 
-        init(_ device: DeviceInfo?, rttMs overrideRttMs: Int64? = nil) {
+        init(_ device: DeviceInfo?, rttMs overrideRttMs: Int64? = nil, constrained: Bool = false, recentlyWeak: Bool = false) {
             let effectiveRtt: Int64 = overrideRttMs ?? device?.rttMs ?? 0
-            guard let device, device.online, !device.revoked, effectiveRtt < 1500 else {
+            guard let device, device.online, !device.revoked, !constrained, !recentlyWeak, effectiveRtt < 350 else {
                 self = .paused
                 return
             }
-            self = device.route == "relay" || effectiveRtt >= 400 ? .limited : .normal
+            self = device.route == "relay" || effectiveRtt >= 200 ? .limited : .normal
         }
     }
 
@@ -3234,7 +3280,12 @@ extension LeverStore {
         }
 
         let targetDevice = devices.first { $0.id == parsed.deviceId }
-        let policy = HistoryPrefetch(targetDevice, rttMs: targetDevice.flatMap { deviceRttMs(for: $0) })
+        let policy = HistoryPrefetch(
+            targetDevice,
+            rttMs: targetDevice.flatMap { deviceRttMs(for: $0) },
+            constrained: isNetworkConstrained,
+            recentlyWeak: isHostRecentlyWeakNetwork(deviceId: parsed.deviceId)
+        )
         guard policy != .paused else { return }
         let snap = timelineSnapshot(deviceId: parsed.deviceId, chatId: parsed.chatId, isPrivate: parsed.isPrivate)
         let prioritizedTopics = snap.topics
@@ -3591,7 +3642,17 @@ extension LeverStore {
         }
 
         let policies = Dictionary(
-            hostDevices.map { ($0.id, HistoryPrefetch($0, rttMs: deviceRttMs(for: $0))) },
+            hostDevices.map {
+                (
+                    $0.id,
+                    HistoryPrefetch(
+                        $0,
+                        rttMs: deviceRttMs(for: $0),
+                        constrained: isNetworkConstrained,
+                        recentlyWeak: isHostRecentlyWeakNetwork(deviceId: $0.id)
+                    )
+                )
+            },
             uniquingKeysWith: { first, _ in first }
         )
         var limitedBudget = 2
@@ -4087,6 +4148,16 @@ extension LeverStore {
         account = snap.account
         devices = snap.devices
         syncCursorByDevice = snap.syncCursorByDevice
+        lastAckedMutationIdByDevice = snap.lastAckedMutationIdByDevice
+        var groupedOutbox: [String: [SyncOutboxMutation]] = [:]
+        var maxMutId = max(snap.lastIssuedMutationId, lastAckedMutationIdByDevice.values.max() ?? 0)
+        for mut in snap.pendingSyncMutations {
+            groupedOutbox[mut.deviceId, default: []].append(mut)
+            if mut.id > maxMutId { maxMutId = mut.id }
+        }
+        syncOutboxByDevice = groupedOutbox
+        nextSyncMutationId = max(nextSyncMutationId, maxMutId + 1)
+        migrateLegacyKVToSyncOutboxIfNeeded()
         if cloudStatus == nil {
             cloudStatus = snap.cloudStatus
         }
@@ -4707,10 +4778,11 @@ extension LeverStore {
         chatId: String,
         isPrivate: Bool,
         topicId: String?,
-        visibleRunIds: Set<String>
+        visibleRunIds: @autoclosure () -> Set<String>
     ) -> PushCompletionHint? {
         guard !pushCompletionHints.isEmpty else { return nil }
         let cutoff = Date().addingTimeInterval(-Self.pushCompletionHintMaxLifetime)
+        lazy var visibleIDs = visibleRunIds()
         return pushCompletionHints.last { hint in
             guard hint.deviceId == deviceId,
                   hint.chatId == chatId,
@@ -4723,7 +4795,7 @@ extension LeverStore {
                 guard hint.sessionId == nil else { return false }
             }
             if let rid = hint.runId, !rid.isEmpty {
-                return !visibleRunIds.contains(rid)
+                return !visibleIDs.contains(rid)
                     && !isRunAlreadySettledLocally(deviceId: deviceId, chatId: chatId, runId: rid)
             }
             let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
@@ -4897,6 +4969,8 @@ extension LeverStore {
         }
         if let v = incoming.clearedSequence { merged.clearedSequence = max(merged.clearedSequence ?? 0, v) }
         if merged.pinnedAt == nil, let v = incoming.pinnedAt { merged.pinnedAt = v }
+        if let v = incoming.protectedAttention { merged.protectedAttention = v }
+        if let v = incoming.syncSeq, v > (merged.syncSeq ?? 0) { merged.syncSeq = v }
         return merged
     }
 
@@ -5336,11 +5410,14 @@ extension LeverStore {
                     }
                 } else if rec.kind == "session" {
                     guard !rec.id.isEmpty else { continue }
+                    let hasActiveNonQuietRun = activeRunsById.values.contains {
+                        $0.sessionId == rec.id && $0.quiet != true && blocksClearingRunStatus($0.status)
+                    }
                     if let idx = indexRecords.firstIndex(where: { $0.kind == "session" && $0.id == rec.id }) {
                         let merged = mergeIndexSessionRecord(
                             existing: indexRecords[idx],
                             incoming: rec,
-                            promoteForeground: hasNonQuietRunBySession.contains(rec.id)
+                            promoteForeground: hasActiveNonQuietRun
                         )
                         if merged != indexRecords[idx] {
                             indexRecords[idx] = merged
@@ -5348,10 +5425,10 @@ extension LeverStore {
                             recordLocalIndexOverlayMutation(deviceId: deviceId, record: merged)
                         }
                     } else if allowInsertingMissingSessions
-                                || hasAnyRunBySession.contains(rec.id)
-                                || rec.opening != nil
-                                || !(rec.preview?.isEmpty ?? true)
-                                || !(rec.messageAt?.isEmpty ?? true) {
+                                && (activeSessionsInIncoming.contains(rec.id) || pendingRequestSessions.contains(rec.id)) {
+                        // Only insert an unindexed session from a detail page when it has live active/pending work;
+                        // settled historical sessions lack activity/cleared metadata on detail endpoints and must
+                        // wait for authoritative /overview so completed tasks never resurface.
                         var copy = rec
                         if isPrivate { copy.privateFlag = true }
                         if let latestRun = latestRunBySession[rec.id] {
@@ -5364,9 +5441,6 @@ extension LeverStore {
                             }
                             if copy.messageAt?.isEmpty ?? true {
                                 copy.messageAt = latestRun.finishedAt ?? latestRun.createdAt ?? copy.createdAt
-                            }
-                            if let uSeq = latestRun.unreadSequence, uSeq > (copy.unreadSequence ?? 0) {
-                                copy.unreadSequence = uSeq
                             }
                             if copy.replyCount == nil {
                                 copy.replyCount = 1
@@ -5653,8 +5727,9 @@ extension LeverStore {
         return changed
     }
 
-    /// Updates `indexByDevice` with chat/session headers from a prefetched page so the Feed list,
-    /// unread badge, and new topic titles reflect incoming notifications immediately on Frame 0.
+    /// Updates existing `indexByDevice` chat/session headers from a prefetched page while
+    /// strictly preserving all authoritative activity/cleared/pinned/attention metadata and
+    /// never inserting unindexed historical sessions that lack overview activity fields.
     private func mergePrefetchedIndexMetadata(
         from incoming: [ArchiveRecord],
         deviceId: String,
@@ -5662,36 +5737,47 @@ extension LeverStore {
     ) async -> Bool {
         let metaIncoming = incoming.filter { $0.kind == "chat" || $0.kind == "session" }
         guard !metaIncoming.isEmpty else { return false }
-        let existingIndex = indexByDevice[deviceId] ?? []
-        var existingByKey: [String: ArchiveRecord] = Dictionary(minimumCapacity: existingIndex.count)
-        for rec in existingIndex {
-            existingByKey["\(rec.kind):\(rec.id)"] = rec
+        var indexRecords = indexByDevice[deviceId] ?? []
+        var idxByKey: [String: Int] = Dictionary(minimumCapacity: indexRecords.count)
+        for (idx, rec) in indexRecords.enumerated() {
+            idxByKey["\(rec.kind):\(rec.id)"] = idx
         }
-        // Hub hot-cache chat pages do not run `overlayOverviewCursors`, so preserve monotonic
-        // `readSequence` / `clearedSequence` and any existing `scopePaths` on session records.
-        let normalized: [ArchiveRecord] = metaIncoming.map { rec in
-            guard rec.kind == "session", let prev = existingByKey["session:\(rec.id)"] else {
-                return rec
+        var changed: [ArchiveRecord] = []
+        for rec in metaIncoming {
+            let key = "\(rec.kind):\(rec.id)"
+            if rec.kind == "session" {
+                guard let idx = idxByKey[key] else {
+                    // Never synthesize an unindexed session from a detail prefetch page
+                    // (detail endpoints omit clearedSequence/readSequence/pinnedAt/backgroundOnly).
+                    continue
+                }
+                let merged = mergeIndexSessionRecord(
+                    existing: indexRecords[idx],
+                    incoming: rec,
+                    promoteForeground: false
+                )
+                if merged != indexRecords[idx] {
+                    indexRecords[idx] = merged
+                    changed.append(merged)
+                }
+            } else if rec.kind == "chat", let idx = idxByKey[key] {
+                var copy = indexRecords[idx]
+                if let t = rec.title, !t.isEmpty, copy.title != t { copy.title = t }
+                if let u = rec.updatedAt, !u.isEmpty, LeverDate.timestamp(u) > LeverDate.timestamp(copy.updatedAt) {
+                    copy.updatedAt = u
+                }
+                if copy != indexRecords[idx] {
+                    indexRecords[idx] = copy
+                    changed.append(copy)
+                }
             }
-            var copy = rec
-            if let prevRead = prev.readSequence {
-                copy.readSequence = max(prevRead, copy.readSequence ?? 0)
-            }
-            if let prevCleared = prev.clearedSequence {
-                copy.clearedSequence = max(prevCleared, copy.clearedSequence ?? 0)
-            }
-            if (copy.scopePaths?.isEmpty ?? true), let prevScope = prev.scopePaths, !prevScope.isEmpty {
-                copy.scopePaths = prevScope
-            }
-            return copy
         }
-        let idxDiff = mergeRecordsDiff(existing: existingIndex, incoming: normalized, fromCache: true)
-        guard !idxDiff.changed.isEmpty else { return false }
-        indexByDevice[deviceId] = idxDiff.merged
+        guard !changed.isEmpty else { return false }
+        indexByDevice[deviceId] = indexRecords
         if awaitPersistence {
-            await db.upsertRecordsAwait(scope: "index:\(deviceId)", records: idxDiff.changed)
+            await db.upsertRecordsAwait(scope: "index:\(deviceId)", records: changed)
         } else {
-            db.upsertRecords(scope: "index:\(deviceId)", records: idxDiff.changed)
+            db.upsertRecords(scope: "index:\(deviceId)", records: changed)
         }
         invalidateAllProjections()
         return true
@@ -5999,12 +6085,19 @@ extension LeverStore {
             if var records = indexByDevice[deviceId],
                let idx = records.firstIndex(where: { $0.kind == "session" && $0.id == sessionId }) {
                 let current = records[idx].clearedSequence ?? 0
-                if current < clearedSequence {
-                    records[idx].clearedSequence = clearedSequence
+                let unreadSeq = records[idx].unreadSequence ?? 0
+                let readChanged = unreadSeq > (records[idx].readSequence ?? 0)
+                if current < clearedSequence || readChanged {
+                    if current < clearedSequence {
+                        records[idx].clearedSequence = clearedSequence
+                    }
+                    if readChanged {
+                        records[idx].readSequence = unreadSeq
+                    }
                     indexByDevice[deviceId] = records
                     db.upsertRecords(scope: "index:\(deviceId)", records: [records[idx]])
                     changed = true
-                    recordedCleared = clearedSequence
+                    recordedCleared = max(current, clearedSequence)
                 } else {
                     recordedCleared = current
                 }

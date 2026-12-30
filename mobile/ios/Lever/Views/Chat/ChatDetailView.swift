@@ -188,6 +188,7 @@ struct ChatDetailView: View {
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var showFileImporter = false
     @State private var showMentionSheet = false
+    @State private var showAddSecretSheet = false
     @State private var showDraftsSheet = false
     @State private var sourceNoteDraft: (noteId: String, rawSection: String)? = nil
     @State private var suggestionDismissed = false
@@ -432,10 +433,12 @@ struct ChatDetailView: View {
         if let cid = currentChatId {
             let entries = snapshot.entries
             if let floor = store.chatContiguousMinSequence(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate) {
-                let filtered = entries.filter { entry in
-                    guard let seq = entry.sortSequence, seq > 0 else { return true }
-                    return seq >= floor
+                func beforeFloor(_ entry: TimelineEntry) -> Bool {
+                    guard let sequence = entry.sortSequence, sequence > 0 else { return false }
+                    return sequence < floor
                 }
+                guard entries.contains(where: beforeFloor) else { return entries }
+                let filtered = entries.filter { !beforeFloor($0) }
                 if !filtered.isEmpty { return filtered }
             }
             return entries
@@ -447,11 +450,10 @@ struct ChatDetailView: View {
         )
     }
 
-    private var visibleEntries: [TimelineEntry] { visibleTimeline.entries }
+    private typealias VisibleTimeline = (entries: ArraySlice<TimelineEntry>, embedded: [String: TopicSummary])
 
-    private var visibleTimeline: (entries: [TimelineEntry], embedded: [String: TopicSummary]) {
-        let all = allTimelineEntries
-        let window = all.count <= visibleEntryLimit ? all : Array(all.suffix(visibleEntryLimit))
+    private func visibleTimeline(from all: [TimelineEntry]) -> VisibleTimeline {
+        let window = all.suffix(visibleEntryLimit)
         guard let outgoing = snapshot.delegations?.outgoing, !outgoing.isEmpty else {
             return (window, [:])
         }
@@ -470,12 +472,12 @@ struct ChatDetailView: View {
             embedded[topic.id] = topic
             return false
         }
-        return (entries, embedded)
+        return (entries[...], embedded)
     }
 
-    private var displayEntries: [DisplayEntry] {
+    private func displayEntries(for timeline: VisibleTimeline) -> [DisplayEntry] {
         if shouldShowPartialSkeleton { return [] }
-        let (entries, embedded) = visibleTimeline
+        let (entries, embedded) = timeline
         guard !entries.isEmpty else { return [] }
         let viewIDs = entries.map { store.stableViewID(for: $0.id) }
         let childRequestsByRun = localChildRequestsByRun
@@ -631,15 +633,15 @@ struct ChatDetailView: View {
 
     private var displayedEntryViewIDs: [String] {
         if shouldShowPartialSkeleton { return [] }
-        return visibleEntries.map { store.stableViewID(for: $0.id) }
+        return visibleTimeline(from: allTimelineEntries).entries.map { store.stableViewID(for: $0.id) }
     }
 
     private var remainingOlderCount: Int {
         max(0, allTimelineEntries.count - visibleEntryLimit)
     }
 
-    private var mainRuns: [ArchiveRecord] {
-        snapshot.entries.compactMap { entry in
+    private var mainRuns: some BidirectionalCollection<ArchiveRecord> {
+        snapshot.entries.lazy.compactMap { entry in
             if case .mainRun(let run, _) = entry { return run }
             return nil
         }
@@ -656,13 +658,14 @@ struct ChatDetailView: View {
     }
 
     private var unreadEvalToken: String {
+        guard pendingUnread != nil else { return "" }
         let runs = mainRuns
         let maxUnread = runs.compactMap(\.unreadSequence).max() ?? 0
         return "\(currentChatId ?? "")|\(runs.count)|\(runs.first?.id ?? "")|\(runs.last?.id ?? "")|\(maxUnread)|\(awaitingFreshUnreadFetch)|\(hasMoreRemoteMain)|\(isLoadingOlder)|\(currentChatLoadError ?? "")"
     }
 
-    private var latestEntryToken: String? {
-        guard let last = visibleEntries.last else { return nil }
+    private func latestEntryToken(for last: TimelineEntry?) -> String? {
+        guard let last else { return nil }
         switch last {
         case .mainRun(let run, let requests):
             let itemsLen = (run.items ?? []).reduce(0) { acc, item in
@@ -867,15 +870,12 @@ struct ChatDetailView: View {
         SideCommandParser.extract(from: composerText)
     }
 
-    private var inlineSideMode: Bool {
-        canStartSide
-            && !sideModeEnabled
-            && sidePrefix.matched
-            && (sidePrefix.hasDelimiter || !draftAttachments.isEmpty || quotedMessage != nil)
-    }
-
     private var isSideMode: Bool {
-        canStartSide && !isComparing && (sideModeEnabled || inlineSideMode)
+        if sideModeEnabled { return canStartSide }
+        let prefix = sidePrefix
+        return prefix.matched
+            && (prefix.hasDelimiter || !draftAttachments.isEmpty || quotedMessage != nil)
+            && canStartSide
     }
 
     private var effectiveComposerText: String {
@@ -883,10 +883,9 @@ struct ChatDetailView: View {
     }
 
     private var bareSideCommand: Bool {
-        canStartSide
-            && !isComparing
-            && sidePrefix.matched
-            && effectiveComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        sidePrefix.matched
+            && canStartSide
+            && !effectiveComposerText.hasNonWhitespace
             && draftAttachments.isEmpty
             && quotedMessage == nil
     }
@@ -1001,13 +1000,17 @@ struct ChatDetailView: View {
     }
 
     var body: some View {
-        let items = displayEntries
-        let canLoadOlder = currentChatId != nil && (remainingOlderCount > 0 || hasMoreRemoteMain)
+        let all = allTimelineEntries
+        let timeline = visibleTimeline(from: all)
+        let items = displayEntries(for: timeline)
+        let hasEntries = !timeline.entries.isEmpty
+        let remaining = max(0, all.count - visibleEntryLimit)
+        let canLoadOlder = currentChatId != nil && (remaining > 0 || hasMoreRemoteMain)
         ZStack(alignment: .trailing) {
             TimelineScaffold(
                 conversationKey: activeChatTaskKey,
                 items: items,
-                latestToken: latestEntryToken,
+                latestToken: latestEntryToken(for: timeline.entries.last),
                 followRequest: followRequest,
                 animatedFollowRequest: animatedFollowRequest,
                 animateNewArrivals: arrivalState.baselineEstablished,
@@ -1015,7 +1018,7 @@ struct ChatDetailView: View {
                 hasMoreOlder: canLoadOlder,
                 isLoadingOlder: isLoadingOlder,
                 olderLoadError: canLoadOlder ? currentChatLoadError : nil,
-                olderIdleLabel: loadOlderLabel,
+                olderIdleLabel: loadOlderLabel(remaining: remaining),
                 onLoadOlder: {
                     loadOlderChatHistory()
                 },
@@ -1068,7 +1071,7 @@ struct ChatDetailView: View {
             } bottomBar: {
                 VStack(spacing: 6) {
                     if let cid = currentChatId,
-                       !visibleEntries.isEmpty,
+                       hasEntries,
                        let unseenHint = store.unseenPushCompletionHint(
                            deviceId: route.deviceId,
                            chatId: cid,
@@ -1080,7 +1083,7 @@ struct ChatDetailView: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    if let loadErr = currentChatLoadError, !visibleEntries.isEmpty, let cid = currentChatId {
+                    if let loadErr = currentChatLoadError, hasEntries, let cid = currentChatId {
                         syncRetryBanner(loadErr, chatId: cid)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
@@ -1442,7 +1445,7 @@ struct ChatDetailView: View {
                 store.activeChatKey = nil
             }
         }
-        .onChange(of: displayedEntryViewIDs) { _, _ in
+        .onChange(of: items.map(\.id)) { _, _ in
             reconcileArrivalState()
             preserveVisibleWindowOnTailAppend()
         }
@@ -1610,6 +1613,19 @@ struct ChatDetailView: View {
             .presentationDragIndicator(.visible)
             .presentationContentInteraction(.scrolls)
         }
+        .sheet(isPresented: $showAddSecretSheet) {
+            AddSecretSheet(
+                store: store,
+                deviceId: route.deviceId,
+                chatId: currentChatId,
+                sessionId: snapshot.mainSession?.id,
+                onAttached: { ref in
+                    appendReference(ref, replacingRange: nil)
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $showDraftsSheet) {
             if let works {
                 ComposerDraftsSheet(
@@ -1767,8 +1783,8 @@ struct ChatDetailView: View {
             let defs = composerDefaults
             let hasUploading = draftAttachments.contains(where: \.isUploading)
             let hasUploadedFiles = draftAttachments.contains { $0.uploaded != nil }
-            let hasEffectiveText = !effectiveComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            let canSendNow = !isSending && !hasUploading && (bareSideCommand || hasEffectiveText || hasUploadedFiles || quotedMessage != nil)
+            let hasEffectiveText = effectiveComposerText.hasNonWhitespace
+            let canSendNow = !isSending && !hasUploading && (hasEffectiveText || bareSideCommand || hasUploadedFiles || quotedMessage != nil)
             ExpandedComposerSheetView(
                 store: store,
                 deviceId: route.deviceId,
@@ -2564,10 +2580,10 @@ struct ChatDetailView: View {
         }
     }
 
-    private var loadOlderLabel: String {
+    private func loadOlderLabel(remaining: Int) -> String {
         if isLoadingOlder { return L("正在加载更早的消息…", "Loading earlier messages…") }
-        if remainingOlderCount > 0 {
-            return L("加载更早的历史消息（本地还有 \(remainingOlderCount) 条）", "Load earlier messages (\(remainingOlderCount) local)")
+        if remaining > 0 {
+            return L("加载更早的历史消息（本地还有 \(remaining) 条）", "Load earlier messages (\(remaining) local)")
         }
         return L("加载更早的云端历史消息", "Load earlier messages from cloud")
     }
@@ -2753,6 +2769,10 @@ struct ChatDetailView: View {
                             dismissComposerKeyboard()
                             showFileImporter = true
                         },
+                        onAddSecret: {
+                            dismissComposerKeyboard()
+                            showAddSecretSheet = true
+                        },
                         onInsertMention: {
                             dismissComposerKeyboard()
                             showMentionSheet = true
@@ -2774,7 +2794,7 @@ struct ChatDetailView: View {
                         onStartAfter: editingQueuedRun == nil ? { startAfterMode() } : nil,
                         onStartCompare: (editingQueuedRun == nil && !isSideMode) ? { startCompareMode() } : nil,
                         canSaveDraft: canSaveInputDraft,
-                        draftCount: works?.parsedInputDrafts(for: route.deviceId, sessionId: snapshot.mainSession?.id, agentId: route.agentId).count ?? 0,
+                        draftCount: works?.inputDraftCount(for: route.deviceId) ?? 0,
                         onSaveDraft: canSaveInputDraft ? { saveComposerInputDraft() } : nil,
                         onOpenDrafts: works != nil ? {
                             dismissComposerKeyboard()
@@ -2805,8 +2825,8 @@ struct ChatDetailView: View {
 
                     let hasUploading = draftAttachments.contains(where: \.isUploading)
                     let hasUploadedFiles = draftAttachments.contains { $0.uploaded != nil }
-                    let hasEffectiveText = !effectiveComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    let hasPayload = bareContextResetMode != nil || bareSideCommand || hasEffectiveText || hasUploadedFiles || quotedMessage != nil
+                    let hasEffectiveText = effectiveComposerText.hasNonWhitespace
+                    let hasPayload = hasEffectiveText || bareSideCommand || hasUploadedFiles || quotedMessage != nil
                     let comparisonReady = !isComparing || ((comparisonSlots?.count ?? 0) >= 2 && (comparisonSlots?.count ?? 0) <= comparisonMaxSlots)
                     let canSend = !isSending && !isResettingContext && !hasUploading && hasPayload && comparisonReady
                     ComposerTrailingActionControls(
@@ -3359,7 +3379,7 @@ struct ChatDetailView: View {
         }
         let action = evaluateUnreadStart(
             pending: pending,
-            runs: runs,
+            runs: Array(runs),
             oldestPagedRunId: oldestPagedMainRunId,
             awaitingFreshFetch: awaitingFreshUnreadFetch,
             hasMoreRemote: hasMoreRemoteMain,
@@ -4648,7 +4668,7 @@ struct ChatDetailView: View {
         guard let works, works.canEditNotes(route.deviceId), editingQueuedRun == nil, editingSentRun == nil else {
             return false
         }
-        return !effectiveComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return effectiveComposerText.hasNonWhitespace
     }
 
     private func saveComposerInputDraft() {
@@ -4699,6 +4719,15 @@ struct ChatDetailView: View {
     }
 
     private func submitMessage(deliveryOverride: String? = nil) {
+        if composerText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/secret",
+           draftAttachments.isEmpty, quotedMessage == nil {
+            Haptics.light()
+            composerText = ""
+            persistCurrentDraft(immediate: true)
+            dismissComposerKeyboard()
+            showAddSecretSheet = true
+            return
+        }
         if composerText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/draft",
            draftAttachments.isEmpty, quotedMessage == nil, works != nil {
             Haptics.light()

@@ -69,29 +69,6 @@ struct AgentDrawerView: View {
         return data.legacyChats.contains(where: { $0.id == cid })
     }
 
-    private var runningTopicCount: Int {
-        data.activeTopics.filter { isBusyDrawerStatus($0.status) }.count
-    }
-
-    private var watchingTopicCount: Int {
-        data.activeTopics.filter(\.hasActiveWatch).count
-    }
-
-    private var filteredActiveTopics: [AgentDrawerTopicItem] {
-        switch topicFilter {
-        case .all:
-            return data.activeTopics
-        case .running:
-            return data.activeTopics.filter { isBusyDrawerStatus($0.status) }
-        case .watching:
-            return data.activeTopics.filter(\.hasActiveWatch)
-        }
-    }
-
-    private var showTopicFilterPills: Bool {
-        topicFilter != .all || runningTopicCount > 0 || watchingTopicCount > 0
-    }
-
     private var headerSubtitle: String {
         let rec = store.agentRecord(deviceId: deviceId, agentId: agentId)
         var parts: [String] = []
@@ -156,11 +133,18 @@ struct AgentDrawerView: View {
                     }
                     .padding(.horizontal, 4)
 
-                    if showTopicFilterPills {
-                        drawerTopicFilterStrip
+                    let topics = data.activeTopics
+                    let running = topics.count { isBusyDrawerStatus($0.status) }
+                    let watching = topics.count(where: \.hasActiveWatch)
+                    if topicFilter != .all || running > 0 || watching > 0 {
+                        drawerTopicFilterStrip(total: topics.count, running: running, watching: watching)
                     }
 
-                    let visibleTopics = filteredActiveTopics
+                    let visibleTopics = switch topicFilter {
+                    case .all: topics
+                    case .running: topics.filter { isBusyDrawerStatus($0.status) }
+                    case .watching: topics.filter(\.hasActiveWatch)
+                    }
                     if visibleTopics.isEmpty {
                         emptyRow(
                             topicFilter == .all
@@ -551,12 +535,12 @@ struct AgentDrawerView: View {
         }
     }
 
-    private var drawerTopicFilterStrip: some View {
+    private func drawerTopicFilterStrip(total: Int, running: Int, watching: Int) -> some View {
         let options: [DrawerTopicFilter] = DrawerTopicFilter.allCases.filter { opt in
             switch opt {
             case .all: return true
-            case .running: return runningTopicCount > 0 || topicFilter == .running
-            case .watching: return watchingTopicCount > 0 || topicFilter == .watching
+            case .running: return running > 0 || topicFilter == .running
+            case .watching: return watching > 0 || topicFilter == .watching
             }
         }
         return ScrollView(.horizontal, showsIndicators: false) {
@@ -565,9 +549,9 @@ struct AgentDrawerView: View {
                     let selected = topicFilter == option
                     let count: Int = {
                         switch option {
-                        case .all: return data.activeTopics.count
-                        case .running: return runningTopicCount
-                        case .watching: return watchingTopicCount
+                        case .all: return total
+                        case .running: return running
+                        case .watching: return watching
                         }
                     }()
                     Button {

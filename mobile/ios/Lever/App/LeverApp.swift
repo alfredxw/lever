@@ -456,6 +456,8 @@ struct LeverApp: App {
             let physicalCore = "\(path.status)|\(ifaces)|\(path.isExpensive)|\(path.isConstrained)"
             let signature = "\(physicalCore)|\(vpnIfaces)|\(ipv4s)"
             let isSatisfied = path.status == .satisfied
+            let isConstrained = path.isConstrained
+            let isExpensive = path.isExpensive
             let changed = tracker.recordPathUpdate(
                 signature: signature,
                 physicalCore: physicalCore,
@@ -468,10 +470,12 @@ struct LeverApp: App {
                 // Airplane Mode) without triggering a redundant cold-start reconnect.
                 Task { @MainActor in
                     store.setInitialNetworkSatisfied(isSatisfied)
+                    store.updateNetworkQuality(isConstrained: isConstrained, isExpensive: isExpensive)
                 }
                 return
             }
             Task { @MainActor in
+                store.updateNetworkQuality(isConstrained: isConstrained, isExpensive: isExpensive)
                 store.handleNetworkChanged(isSatisfied: isSatisfied)
             }
         }

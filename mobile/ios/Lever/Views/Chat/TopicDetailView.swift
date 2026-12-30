@@ -64,6 +64,13 @@ struct TopicDetailView: View {
     @State private var lastContiguousRunCount = 0
     @State private var lastContiguousTailID: String? = nil
     @State private var awaitingFreshUnreadFetch = true
+    @State private var inheritedRunsSessionId: String? = nil
+    @State private var inheritedRuns: [ArchiveRecord] = []
+    @State private var inheritedTotal = 0
+    @State private var inheritedTruncated = false
+    @State private var isLoadingInherited = false
+    @State private var inheritedLoadError: String? = nil
+    @State private var inheritedReloadNonce = 0
 
     // Attachments, `@` Mentions, `/` Skills, `/side`, `/after` & Queue Editing
     @State private var draftAttachments: [DraftAttachmentItem] = []
@@ -82,6 +89,7 @@ struct TopicDetailView: View {
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var showFileImporter = false
     @State private var showMentionSheet = false
+    @State private var showAddSecretSheet = false
     @State private var showDraftsSheet = false
     @State private var sourceNoteDraft: (noteId: String, rawSection: String)? = nil
     @State private var suggestionDismissed = false
@@ -379,6 +387,7 @@ struct TopicDetailView: View {
             isPrivate: isPrivate,
             topicId: topicId
         ) {
+            guard runs.contains(where: { ($0.sequence ?? Int64.max) < floor }) else { return runs }
             let filtered = runs.filter { ($0.sequence ?? Int64.max) >= floor }
             if !filtered.isEmpty { return filtered }
         }
@@ -397,20 +406,27 @@ struct TopicDetailView: View {
     }
 
     private var unreadEvalToken: String {
+        guard pendingUnread != nil else { return "" }
         let runs = contiguousRuns
         let maxUnread = runs.compactMap(\.unreadSequence).max() ?? 0
         return "\(currentChatId)|\(currentTopicId)|\(runs.count)|\(runs.first?.id ?? "")|\(runs.last?.id ?? "")|\(maxUnread)|\(hasFullTopicTail)|\(awaitingFreshUnreadFetch)|\(hasMoreRemote)|\(isLoadingOlder)|\(topicLoadError ?? "")"
     }
 
     private enum TopicTimelineItem: Identifiable, Equatable {
-        case inherited(SessionHandoff)
+        case inheritedTruncated(shown: Int, total: Int, handoff: SessionHandoff)
+        case inheritedRun(DisplayRun)
+        case forkBoundary(handoff: SessionHandoff, shownCount: Int?, loading: Bool, error: String?)
         case opening(TopicOpening)
         case run(DisplayRun)
 
         var id: String {
             switch self {
-            case .inherited:
-                return "topic-inherited"
+            case .inheritedTruncated:
+                return "topic-inherited-truncated"
+            case .inheritedRun(let item):
+                return "inherited:\(item.id)"
+            case .forkBoundary:
+                return "topic-fork-boundary"
             case .opening:
                 return "topic-opening"
             case .run(let item):
@@ -439,18 +455,10 @@ struct TopicDetailView: View {
         let shouldAnimate: Bool
     }
 
-    private var visibleRuns: [ArchiveRecord] {
-        let runs = contiguousRuns
-        if runs.count <= visibleRunLimit { return runs }
-        return Array(runs.suffix(visibleRunLimit))
-    }
-
-    private var displayRuns: [DisplayRun] {
-        guard let topic, !shouldShowPartialSkeleton else { return [] }
-        let runs = visibleRuns
-        guard !runs.isEmpty else { return [] }
+    private func displayRuns(for runs: ArraySlice<ArchiveRecord>) -> [DisplayRun] {
+        guard let topic, !shouldShowPartialSkeleton, !runs.isEmpty else { return [] }
         let viewIDs = runs.map { store.stableViewID(for: "run:\($0.id)") }
-        let lastRunId = contiguousRuns.last?.id
+        let lastRunId = runs.last?.id
         let childRequestsByRun = localChildRequestsByRun
         let outgoingDelegations = chatDelegations?.outgoing
         let curAgentName = agentName
@@ -504,9 +512,49 @@ struct TopicDetailView: View {
         }
     }
 
+    private var inheritedLoadKey: String {
+        guard let handoff = topic?.handoffFrom, !handoff.sessionId.isEmpty else { return "" }
+        let canLoadOlder = remainingOlderCount > 0 || hasMoreRemote
+        guard !canLoadOlder else { return "" }
+        return "\(route.deviceId):\(currentTopicId):\(handoff.sessionId):\(handoff.upToRunId ?? ""):\(inheritedReloadNonce)"
+    }
+
+    private func inheritedDisplayRuns() -> [DisplayRun] {
+        guard inheritedRunsSessionId == currentTopicId, !inheritedRuns.isEmpty else { return [] }
+        let outgoingDelegations = chatDelegations?.outgoing
+        let curAgentName = agentName
+        let curAvatar = agentRecord?.avatar
+        let curAvatarSpec = agentRecord?.avatarSpec
+        let curRoots = agentRecord?.workspaceRoots ?? []
+        let curPrimaryRootId = agentRecord?.primaryRootId
+        let cleared = topic?.isCleared == true
+
+        return inheritedRuns.map { run in
+            DisplayRun(
+                id: store.stableViewID(for: "run:\(run.id)"),
+                run: run,
+                requests: [],
+                agentName: curAgentName,
+                agentAvatar: curAvatar,
+                agentAvatarSpec: curAvatarSpec,
+                agentRoots: curRoots,
+                primaryRootId: curPrimaryRootId,
+                isBusy: false,
+                isSessionCleared: cleared,
+                canRetry: false,
+                syncTransition: nil,
+                lazySteps: store.runSteps(deviceId: route.deviceId, runId: run.id),
+                isLoadingSteps: store.isLoadingRunSteps(deviceId: route.deviceId, runId: run.id),
+                delegatedRuns: outgoingDelegations?[run.id] ?? [],
+                localChildRequests: [:],
+                shouldAnimate: false
+            )
+        }
+    }
+
     private var displayedRunViewIDs: [String] {
         if topic == nil || shouldShowPartialSkeleton { return [] }
-        return visibleRuns.map { store.stableViewID(for: "run:\($0.id)") }
+        return contiguousRuns.suffix(visibleRunLimit).map { store.stableViewID(for: "run:\($0.id)") }
     }
 
     private var remainingOlderCount: Int {
@@ -519,8 +567,8 @@ struct TopicDetailView: View {
         return "\(currentTopicId):\(topic.unreadSequence):\(manualSeq)"
     }
 
-    private var latestRunToken: String? {
-        guard let last = visibleRuns.last else { return nil }
+    private func latestRunToken(for last: ArchiveRecord?) -> String? {
+        guard let last else { return nil }
         let itemsLen = (last.items ?? []).reduce(0) { acc, item in
             acc + (item.text?.utf8.count ?? item.message?.input.utf8.count ?? 0)
         }
@@ -686,15 +734,12 @@ struct TopicDetailView: View {
         SideCommandParser.extract(from: replyText)
     }
 
-    private var inlineSideMode: Bool {
-        canStartSide
-            && !sideModeEnabled
-            && sidePrefix.matched
-            && (sidePrefix.hasDelimiter || !draftAttachments.isEmpty || quotedMessage != nil)
-    }
-
     private var isSideMode: Bool {
-        canStartSide && (sideModeEnabled || inlineSideMode)
+        if sideModeEnabled { return canStartSide }
+        let prefix = sidePrefix
+        return prefix.matched
+            && (prefix.hasDelimiter || !draftAttachments.isEmpty || quotedMessage != nil)
+            && canStartSide
     }
 
     private var effectiveReplyText: String {
@@ -702,9 +747,9 @@ struct TopicDetailView: View {
     }
 
     private var bareSideCommand: Bool {
-        canStartSide
-            && sidePrefix.matched
-            && effectiveReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        sidePrefix.matched
+            && canStartSide
+            && !effectiveReplyText.hasNonWhitespace
             && draftAttachments.isEmpty
             && quotedMessage == nil
     }
@@ -775,10 +820,10 @@ struct TopicDetailView: View {
         }
     }
 
-    private var earlierHistoryIdleLabel: String {
+    private func earlierHistoryIdleLabel(remaining: Int) -> String {
         if isLoadingOlder { return L("正在加载更早的消息…", "Loading earlier messages…") }
-        if remainingOlderCount > 0 {
-            return L("加载更早的 \(remainingOlderCount) 轮消息", remainingOlderCount == 1 ? "Load 1 earlier turn" : "Load \(remainingOlderCount) earlier turns")
+        if remaining > 0 {
+            return L("加载更早的 \(remaining) 轮消息", remaining == 1 ? "Load 1 earlier turn" : "Load \(remaining) earlier turns")
         }
         return L("加载更早的云端历史消息", "Load earlier messages from cloud")
     }
@@ -787,13 +832,12 @@ struct TopicDetailView: View {
     private func emptyTimeline(for topic: TopicSummary) -> some View {
         let openingBrief = topic.opening?.trimmedBrief ?? ""
         let previewFallback = topic.latestReplyText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if (topic.opening != nil && !openingBrief.isEmpty) || topic.handoffFrom != nil {
+        if topic.handoffFrom != nil && inheritedRunsSessionId != currentTopicId && inheritedLoadError == nil {
+            ConversationLoadingSkeleton(message: L("正在加载继承的上下文…", "Loading inherited context…"))
+        } else if topic.opening != nil && !openingBrief.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
                 if let loadErr = topicLoadError {
                     topicSyncRetryBanner(loadErr)
-                }
-                if let handoff = topic.handoffFrom {
-                    topicInheritedRow(handoff: handoff, hasOwnRuns: false)
                 }
                 if let opening = topic.opening, !openingBrief.isEmpty {
                     topicOpeningRow(opening: opening)
@@ -894,7 +938,7 @@ struct TopicDetailView: View {
         }
     }
 
-    private var topicBottomBar: some View {
+    private func topicBottomBar(visibleRuns: ArraySlice<ArchiveRecord>) -> some View {
         VStack(spacing: 6) {
             if !visibleRuns.isEmpty,
                let unseenHint = store.unseenPushCompletionHint(
@@ -1012,14 +1056,26 @@ struct TopicDetailView: View {
         .animation(.easeInOut(duration: 0.16), value: isLaunchingNewTopic)
     }
 
-    private var topicScrollView: some View {
-        let runs = displayRuns
-        let canLoadOlder = remainingOlderCount > 0 || hasMoreRemote
+    private func topicScrollView(visibleRuns: ArraySlice<ArchiveRecord>, runs: [DisplayRun], remaining: Int) -> some View {
+        let canLoadOlder = remaining > 0 || hasMoreRemote
         let items: [TopicTimelineItem] = {
-            guard !runs.isEmpty else { return [] }
+            let handoff = !canLoadOlder ? topic?.handoffFrom : nil
+            let inheritedLoaded = inheritedRunsSessionId == currentTopicId
+            let showInheritedTimeline = handoff != nil && (!runs.isEmpty || inheritedLoaded || inheritedLoadError != nil)
+            guard !runs.isEmpty || showInheritedTimeline else { return [] }
             var out: [TopicTimelineItem] = []
-            if !canLoadOlder, let handoff = topic?.handoffFrom {
-                out.append(.inherited(handoff))
+            if let handoff {
+                let inheritedDisplay = inheritedLoaded ? inheritedDisplayRuns() : []
+                if inheritedLoaded && inheritedTruncated {
+                    out.append(.inheritedTruncated(shown: inheritedDisplay.count, total: inheritedTotal, handoff: handoff))
+                }
+                out.append(contentsOf: inheritedDisplay.map(TopicTimelineItem.inheritedRun))
+                out.append(.forkBoundary(
+                    handoff: handoff,
+                    shownCount: inheritedLoaded ? inheritedDisplay.count : nil,
+                    loading: isLoadingInherited && !inheritedLoaded,
+                    error: inheritedLoaded ? inheritedLoadError : nil
+                ))
             }
             if !canLoadOlder, let opening = topic?.opening, !opening.trimmedBrief.isEmpty {
                 out.append(.opening(opening))
@@ -1030,7 +1086,7 @@ struct TopicDetailView: View {
         return TimelineScaffold(
             conversationKey: activeTopicTaskKey,
             items: items,
-            latestToken: latestRunToken,
+            latestToken: latestRunToken(for: visibleRuns.last),
             followRequest: followRequest,
             animatedFollowRequest: animatedFollowRequest,
             animateNewArrivals: arrivalState.baselineEstablished,
@@ -1038,7 +1094,7 @@ struct TopicDetailView: View {
             hasMoreOlder: canLoadOlder,
             isLoadingOlder: isLoadingOlder,
             olderLoadError: canLoadOlder ? topicLoadError : nil,
-            olderIdleLabel: earlierHistoryIdleLabel,
+            olderIdleLabel: earlierHistoryIdleLabel(remaining: remaining),
             onLoadOlder: {
                 loadEarlierTopicHistory()
             },
@@ -1075,8 +1131,29 @@ struct TopicDetailView: View {
             }
         ) { _, item in
             switch item {
-            case .inherited(let handoff):
-                topicInheritedRow(handoff: handoff, hasOwnRuns: !runs.isEmpty)
+            case .inheritedTruncated(let shown, let total, let handoff):
+                InheritedTruncatedBannerView(
+                    shown: shown,
+                    total: total,
+                    onOpenOrigin: handoff.sessionId.isEmpty ? nil : {
+                        openTopicHandoffOrigin(handoff)
+                    }
+                )
+            case .inheritedRun(let displayRun):
+                topicInheritedRunRow(item: displayRun)
+            case .forkBoundary(let handoff, let shownCount, let loading, let error):
+                ForkBoundaryDividerView(
+                    handoff: handoff,
+                    shownCount: shownCount,
+                    isLoading: loading,
+                    errorMessage: error,
+                    onRetry: {
+                        inheritedReloadNonce &+= 1
+                    },
+                    onOpenOrigin: handoff.sessionId.isEmpty ? nil : {
+                        openTopicHandoffOrigin(handoff)
+                    }
+                )
             case .opening(let opening):
                 topicOpeningRow(opening: opening)
             case .run(let displayRun):
@@ -1087,7 +1164,7 @@ struct TopicDetailView: View {
         } topBar: {
             topicHeader
         } bottomBar: {
-            topicBottomBar
+            topicBottomBar(visibleRuns: visibleRuns)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     onBottomBarHeightChange?(height)
                 }
@@ -1095,8 +1172,11 @@ struct TopicDetailView: View {
     }
 
     var body: some View {
+        let all = contiguousRuns
+        let visible = all.suffix(visibleRunLimit)
+        let runs = displayRuns(for: visible)
         let layout = ZStack(alignment: .trailing) {
-            topicScrollView
+            topicScrollView(visibleRuns: visible, runs: runs, remaining: all.count - visible.count)
 
             RightEdgeDrawerOverlay(
                 controller: drawerController,
@@ -1285,7 +1365,37 @@ struct TopicDetailView: View {
                 providerId: effectiveProviderId
             )
         }
-        .onChange(of: displayedRunViewIDs) { _, _ in
+        .task(id: inheritedLoadKey) {
+            guard !inheritedLoadKey.isEmpty else { return }
+            let targetTopicId = currentTopicId
+            let targetDeviceId = route.deviceId
+            isLoadingInherited = true
+            inheritedLoadError = nil
+            do {
+                let resp = try await store.fetchInheritedRuns(
+                    deviceId: targetDeviceId,
+                    sessionId: targetTopicId
+                )
+                guard !Task.isCancelled, currentTopicId == targetTopicId else { return }
+                inheritedRunsSessionId = targetTopicId
+                inheritedRuns = resp.runs.map(\.record)
+                inheritedTotal = resp.total
+                inheritedTruncated = resp.truncated == true
+                inheritedLoadError = nil
+                if contiguousRuns.isEmpty {
+                    followRequest &+= 1
+                }
+            } catch {
+                guard !Task.isCancelled, currentTopicId == targetTopicId else { return }
+                inheritedRunsSessionId = targetTopicId
+                inheritedRuns = []
+                inheritedTotal = 0
+                inheritedTruncated = false
+                inheritedLoadError = error.localizedDescription
+            }
+            isLoadingInherited = false
+        }
+        .onChange(of: runs.map(\.id)) { _, _ in
             reconcileArrivalState()
             preserveVisibleRunWindowOnTailAppend()
         }
@@ -1407,6 +1517,19 @@ struct TopicDetailView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             .presentationContentInteraction(.scrolls)
+        }
+        .sheet(isPresented: $showAddSecretSheet) {
+            AddSecretSheet(
+                store: store,
+                deviceId: route.deviceId,
+                chatId: route.chatId,
+                sessionId: isLaunchingNewTopic ? nil : currentTopicId,
+                onAttached: { ref in
+                    appendReference(ref, replacingRange: nil)
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showDraftsSheet) {
             if let works {
@@ -1556,10 +1679,10 @@ struct TopicDetailView: View {
             let defs = composerDefaults
             let hasUploading = draftAttachments.contains(where: \.isUploading)
             let hasUploadedAttachments = draftAttachments.contains(where: { $0.uploaded != nil })
-            let hasEffectiveText = !effectiveReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasEffectiveText = effectiveReplyText.hasNonWhitespace
             let canSendNow = !isSending
                 && !hasUploading
-                && (bareSideCommand || hasEffectiveText || hasUploadedAttachments || quotedMessage != nil)
+                && (hasEffectiveText || bareSideCommand || hasUploadedAttachments || quotedMessage != nil)
             ExpandedComposerSheetView(
                 store: store,
                 deviceId: route.deviceId,
@@ -1767,18 +1890,130 @@ struct TopicDetailView: View {
 
     // MARK: - Subviews
 
-    private func topicInheritedRow(handoff: SessionHandoff, hasOwnRuns: Bool) -> some View {
-        InheritedContextCardView(
-            handoff: handoff,
-            sessionId: currentTopicId,
+    @ViewBuilder
+    private func topicInheritedRunRow(item: DisplayRun) -> some View {
+        let run = item.run
+        let targetChatId = currentChatId
+        let targetIsPrivate = currentIsPrivate
+        RunTurnView(
+            run: run,
+            requests: [],
+            agentName: item.agentName,
+            agentAvatar: item.agentAvatar,
+            agentAvatarSpec: item.agentAvatarSpec,
             deviceId: route.deviceId,
             store: store,
-            agentName: agentRecord?.title ?? L("助手", "Agent"),
-            hasOwnRuns: hasOwnRuns,
-            onOpenOrigin: { item in
-                openTopicHandoffOrigin(item)
+            agentId: route.agentId,
+            agentRoots: item.agentRoots,
+            primaryRootId: item.primaryRootId,
+            agentSeed: agentSeed,
+            isBusy: false,
+            isSessionCleared: item.isSessionCleared,
+            canRetry: false,
+            canEditSent: false,
+            automationName: works?.planName(device: route.deviceId, automationId: run.automationId),
+            onOpenAutomation: onOpenAutomationPlan.map { handler in
+                { aid in handler(PlanRoute(deviceId: route.deviceId, planId: aid)) }
+            },
+            syncTransition: nil,
+            lazySteps: item.lazySteps,
+            isLoadingSteps: item.isLoadingSteps,
+            onLoadSteps: { runId in
+                let expected = run.stepCount ?? 0
+                let wantFull = run.status == "completed" && run.continued != true && RunResponseBreakdown.hasMultipleTextItems(in: run)
+                let textIds = RunResponseBreakdown.visibleTextItemIDs(in: run)
+                Task {
+                    await store.loadRunSteps(
+                        deviceId: route.deviceId,
+                        runId: runId,
+                        expectedCount: expected,
+                        requireFullTimeline: wantFull,
+                        requiredTextIds: textIds
+                    )
+                }
+            },
+            onAnswer: { _, _, _ in },
+            onStop: { _ in },
+            onFork: store.hasNativeOwner(route.deviceId) && agentRecord?.archived != true ? { runId in
+                let sourceSessionId = run.sessionId ?? currentTopicId
+                Task {
+                    do {
+                        let forked = try await store.forkSession(
+                            deviceId: route.deviceId,
+                            chatId: targetChatId,
+                            isPrivate: targetIsPrivate,
+                            sessionId: sourceSessionId,
+                            upToRunId: runId
+                        )
+                        store.prepareTopicForOpen(
+                            deviceId: route.deviceId,
+                            chatId: targetChatId,
+                            isPrivate: targetIsPrivate,
+                            topicId: forked.id
+                        )
+                        applyInPlaceTopicSwitch(
+                            chatId: targetChatId,
+                            isPrivate: targetIsPrivate,
+                            topicId: forked.id
+                        )
+                    } catch {
+                        store.errorMessage = error.localizedDescription
+                    }
+                }
+            } : nil,
+            onQuote: agentRecord?.archived != true ? { quote in
+                editingSentRun = nil
+                quotedMessage = quote
+                inputFocused = true
+            } : nil,
+            onForward: { quote in
+                dismissComposerKeyboard()
+                forwardRequest = ForwardMessageRequest(
+                    sourceDeviceId: route.deviceId,
+                    sourceAgentId: route.agentId,
+                    sourceChatId: targetChatId,
+                    quote: quote
+                )
+            },
+            delegatedRuns: item.delegatedRuns,
+            localChildRequestsByRun: [:],
+            onPeekDelegation: { peek in
+                activePeekItem = peek
+            },
+            onInspectSubagent: { sheet in
+                activeSubagentSheet = sheet
+            },
+            onOpenCreatedAgent: { ref in
+                store.pendingNavigationRoute = ChatRoute(
+                    deviceId: route.deviceId,
+                    agentId: ref.agentId,
+                    chatId: nil,
+                    isPrivate: false,
+                    initialTopicId: nil
+                )
+            },
+            onInspectCreatedAgent: { ref in
+                inspectingAgentRef = ref
+            },
+            onOpenCreatedTopic: { ref in
+                let targetTopicChatId = !ref.chatId.isEmpty ? ref.chatId : currentChatId
+                guard ref.sessionId != currentTopicId || targetTopicChatId != currentChatId else { return }
+                dismissKeyboardOnNavigation()
+                persistCurrentDraft(immediate: true)
+                store.prepareTopicForOpen(
+                    deviceId: route.deviceId,
+                    chatId: targetTopicChatId,
+                    isPrivate: currentIsPrivate,
+                    topicId: ref.sessionId
+                )
+                applyInPlaceTopicSwitch(
+                    chatId: targetTopicChatId,
+                    isPrivate: currentIsPrivate,
+                    topicId: ref.sessionId
+                )
             }
         )
+        .equatable()
     }
 
     private func topicOpeningRow(opening: TopicOpening) -> some View {
@@ -2394,6 +2629,12 @@ struct TopicDetailView: View {
             lastContiguousRunCount = 0
             lastContiguousTailID = nil
             initialLoadFinished = false
+            inheritedRunsSessionId = nil
+            inheritedRuns = []
+            inheritedTotal = 0
+            inheritedTruncated = false
+            isLoadingInherited = false
+            inheritedLoadError = nil
             arrivalState.reset()
             currentChatId = chatId
             currentIsPrivate = isPrivate
@@ -2630,6 +2871,10 @@ struct TopicDetailView: View {
                             dismissComposerKeyboard()
                             showFileImporter = true
                         },
+                        onAddSecret: {
+                            dismissComposerKeyboard()
+                            showAddSecretSheet = true
+                        },
                         onInsertMention: {
                             dismissComposerKeyboard()
                             showMentionSheet = true
@@ -2657,7 +2902,7 @@ struct TopicDetailView: View {
                             startAfterMode()
                         } : nil,
                         canSaveDraft: canSaveInputDraft,
-                        draftCount: works?.parsedInputDrafts(for: route.deviceId, sessionId: isLaunchingNewTopic ? nil : currentTopicId, agentId: route.agentId).count ?? 0,
+                        draftCount: works?.inputDraftCount(for: route.deviceId) ?? 0,
                         onSaveDraft: canSaveInputDraft ? { saveComposerInputDraft() } : nil,
                         onOpenDrafts: works != nil ? {
                             dismissComposerKeyboard()
@@ -2682,10 +2927,10 @@ struct TopicDetailView: View {
 
                     let hasUploading = draftAttachments.contains(where: \.isUploading)
                     let hasUploadedAttachments = draftAttachments.contains(where: { $0.uploaded != nil })
-                    let hasEffectiveText = !effectiveReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let hasEffectiveText = effectiveReplyText.hasNonWhitespace
                     let canSend = !isSending
                         && !hasUploading
-                        && (bareSideCommand || hasEffectiveText || hasUploadedAttachments || quotedMessage != nil)
+                        && (hasEffectiveText || bareSideCommand || hasUploadedAttachments || quotedMessage != nil)
 
                     ComposerTrailingActionControls(
                         isSending: isSending,
@@ -4016,7 +4261,7 @@ struct TopicDetailView: View {
         guard let works, works.canEditNotes(route.deviceId), editingQueuedRun == nil, editingSentRun == nil else {
             return false
         }
-        return !effectiveReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return effectiveReplyText.hasNonWhitespace
     }
 
     private func saveComposerInputDraft() {
@@ -4065,6 +4310,15 @@ struct TopicDetailView: View {
     }
 
     private func sendReply(deliveryOverride: String? = nil) {
+        if replyText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/secret",
+           draftAttachments.isEmpty, quotedMessage == nil {
+            Haptics.light()
+            replyText = ""
+            persistCurrentDraft(immediate: true)
+            dismissComposerKeyboard()
+            showAddSecretSheet = true
+            return
+        }
         if replyText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/draft",
            draftAttachments.isEmpty, quotedMessage == nil, works != nil {
             Haptics.light()

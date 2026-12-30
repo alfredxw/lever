@@ -322,12 +322,12 @@ struct QueuedMessagesBarView: View {
 
     private func headingText(count: Int, waiting: Bool, blocked: Bool, paused: Bool) -> String {
         if waiting {
-            return blocked ? L("前置任务受阻（\(count) 条等待中）", "Upstream blocked (\(count) waiting)") : L("等待前置任务（\(count) 条）", "Waiting on upstream (\(count))")
+            return blocked ? L("前置受阻 \(count)", "Blocked \(count)") : L("等待前置 \(count)", "Waiting \(count)")
         }
         if paused {
-            return L("队列已暂停（\(count) 条）", "\(count) queued · Paused")
+            return L("队列已暂停 \(count)", "Queue paused \(count)")
         }
-        return L("排队中（\(count) 条）", "\(count) queued")
+        return L("队列 \(count)", "Queue \(count)")
     }
 
     @ViewBuilder

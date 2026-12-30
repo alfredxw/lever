@@ -599,8 +599,52 @@ struct TerminalSnippet: Codable, Sendable, Equatable, Hashable {
     var sensitiveHint: Bool? = nil
 }
 
+struct SecretReference: Codable, Sendable, Equatable, Hashable {
+    let id: String
+    var source: String? = nil // "inline" | "1password"
+    var hint: String? = nil
+    var provider: String? = nil
+    var expiresAt: String? = nil
+    var revoked: Bool? = nil
+}
+
+struct CreateEphemeralSecretRequest: Encodable, Sendable {
+    let chatId: String?
+    let sessionId: String?
+    let name: String?
+    let source: String?
+    let value: String
+}
+
+struct OnePasswordProviderConfig: Codable, Sendable, Equatable, Hashable {
+    var enabled: Bool = false
+    var mode: String? = nil
+    var account: String? = nil
+    var connectHost: String? = nil
+    var hasServiceAccountToken: Bool? = nil
+    var hasConnectToken: Bool? = nil
+}
+
+struct OnePasswordProviderStatus: Codable, Sendable, Equatable, Hashable {
+    var cliInstalled: Bool = false
+    var cliVersion: String? = nil
+    var ready: Bool = false
+    var locked: Bool? = nil
+    var account: String? = nil
+    var message: String? = nil
+}
+
+struct SecretProvidersConfig: Codable, Sendable, Equatable, Hashable {
+    var onePassword: OnePasswordProviderConfig? = nil
+}
+
+struct SecretProvidersResponse: Codable, Sendable, Equatable, Hashable {
+    var config: SecretProvidersConfig
+    var onePassword: OnePasswordProviderStatus
+}
+
 struct MessageReference: Codable, Sendable, Equatable, Hashable, Identifiable {
-    let kind: String // "topic" | "chat" | "agent" | "skill" | "terminalOutput"
+    let kind: String // "topic" | "chat" | "agent" | "skill" | "terminalOutput" | "secret"
     let name: String
     let refId: String?
     let path: String?
@@ -612,9 +656,10 @@ struct MessageReference: Codable, Sendable, Equatable, Hashable, Identifiable {
     var deviceId: String? = nil
     var deviceName: String? = nil
     var terminal: TerminalSnippet? = nil
+    var secret: SecretReference? = nil
 
     enum CodingKeys: String, CodingKey {
-        case kind, name, path, provider, description, argumentHint, start, end, deviceId, deviceName, terminal
+        case kind, name, path, provider, description, argumentHint, start, end, deviceId, deviceName, terminal, secret
         case refId = "id"
     }
 
@@ -1700,6 +1745,8 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var manualUnreadSequence: Int64?
     var clearedSequence: Int64?
     var pinnedAt: Int64?
+    var protectedAttention: Bool? = nil
+    var syncSeq: Int64? = nil
     var preview: String?
     var messageAt: String?
     var startedAt: String?
@@ -1769,6 +1816,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case allowApprovals, permissionMutable, operation, delivery, steerRunId, afterRunIds, waitingOn, scopePaths, references, comparisonId, comparison, automationId, quiet
         case queuePaused, workingCopyId, workingCopyName, answeredByUserId
         case unreadSequence, readSequence, readAt, manualUnreadSequence, clearedSequence, pinnedAt, preview, messageAt, startedAt, finishedAt, activeStatus
+        case protectedAttention, syncSeq
         case pendingCount, replyCount, sourceRunId, sequence, createdAt, updatedAt
         case questions, options, answer, allowOnce, expiresAt, autoAnswered
         case instructions, projectId, skills, disabledSkills
@@ -2113,11 +2161,72 @@ struct ReadSyncRequest: Codable, Sendable, Equatable {
 struct ClearMark: Codable, Sendable, Equatable {
     let sessionId: String
     let sequence: Int64
+    let markRead: Bool?
+
+    init(sessionId: String, sequence: Int64, markRead: Bool? = nil) {
+        self.sessionId = sessionId
+        self.sequence = sequence
+        self.markRead = markRead
+    }
 }
 
 struct ClearSyncRequest: Codable, Sendable, Equatable {
     let deviceId: String
     let items: [ClearMark]
+}
+
+struct SyncMutationPayload: Codable, Sendable, Equatable {
+    let id: Int64
+    let kind: String
+    let sessionId: String
+    let sequence: Int64?
+    let pinnedAt: Int64?
+    let markRead: Bool?
+}
+
+struct SyncMutationsRequest: Encodable, Sendable {
+    let clientId: String?
+    let mutations: [SyncMutationPayload]
+}
+
+struct SyncMutationResult: Decodable, Sendable, Equatable {
+    let id: Int64
+    let status: String
+    let reason: String?
+    let sessionId: String?
+}
+
+struct SyncMutationsResponse: Decodable, Sendable {
+    let lastMutationId: Int64
+    let syncCursor: SyncCursor?
+    let results: [SyncMutationResult]
+}
+
+struct SyncOutboxMutation: Codable, Sendable, Equatable, Identifiable {
+    let id: Int64
+    let deviceId: String
+    let entityKey: String
+    let kind: String
+    let sessionId: String
+    let sequence: Int64?
+    let pinnedAt: Int64?
+    let markRead: Bool?
+    var state: String
+    var attempts: Int
+    var lastError: String
+    let createdAt: TimeInterval
+    var updatedAt: TimeInterval
+
+    var payload: SyncMutationPayload {
+        SyncMutationPayload(
+            id: id,
+            kind: kind,
+            sessionId: sessionId,
+            sequence: sequence,
+            pinnedAt: pinnedAt,
+            markRead: markRead
+        )
+    }
 }
 
 struct PinMark: Codable, Sendable, Equatable {
@@ -3980,6 +4089,7 @@ struct PeerNodeInfo: Codable, Sendable, Equatable {
     var supportsDelegation: Bool { supportsChat && features.contains("delegation_v1") }
     var supportsUsage: Bool { supportsChat && features.contains("usage_v1") }
     var supportsModelRefresh: Bool { supportsChat && features.contains("model_refresh_v1") }
+    var supportsSyncV2: Bool { supportsChat && features.contains("sync_v2") }
     var isDemo: Bool { features.contains("demo_v1") }
 }
 
@@ -4150,8 +4260,8 @@ struct PeerIndex: Decodable {
         let channel: ChannelOrigin?
         let delegationSender: DelegationSenderSpec?
         let title, preview, messageAt, finishedAt, sourceRunId, parentRunId, workingCopyId, workingCopyName: String?
-        let unreadSequence, readSequence, readAt, manualUnreadSequence, clearedSequence, pinnedAt: Int64?
-        let queuePaused, backgroundOnly: Bool?
+        let unreadSequence, readSequence, readAt, manualUnreadSequence, clearedSequence, pinnedAt, syncSeq: Int64?
+        let queuePaused, backgroundOnly, protectedAttention: Bool?
         let createdAt: String?
         let selection: ModelSelection?
         let comparison: ComparisonOrigin?
@@ -4167,6 +4277,7 @@ struct PeerIndex: Decodable {
             r.parentRunId = parentRunId; r.backgroundOnly = backgroundOnly
             r.workingCopyId = workingCopyId; r.workingCopyName = workingCopyName
             r.unreadSequence = unreadSequence; r.readSequence = readSequence; r.readAt = readAt; r.manualUnreadSequence = manualUnreadSequence; r.clearedSequence = clearedSequence; r.pinnedAt = pinnedAt
+            r.protectedAttention = protectedAttention; r.syncSeq = syncSeq
             r.queuePaused = queuePaused; r.createdAt = createdAt; r.comparison = comparison; r.opening = opening; r.handoffFrom = handoffFrom; r.evidences = evidences; r.contextResets = contextResets
             r.provider = selection?.provider; r.model = selection?.model; r.effort = selection?.effort
             r.fast = selection?.fast; r.speed = selection?.speed; r.permission = selection?.permission
@@ -4184,6 +4295,7 @@ struct PeerIndex: Decodable {
     let requests: [PeerHistory.Request]?
     let cursor: Int64?
     let syncCursor: SyncCursor?
+    let lastMutationId: Int64?
     let incremental: Bool?
     let noChanges: Bool?
     let reset: Bool?

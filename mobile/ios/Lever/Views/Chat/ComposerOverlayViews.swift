@@ -71,25 +71,18 @@ enum ComposerTrigger: Equatable {
     case mention(range: Range<String.Index>, query: String)
 
     static func detect(in text: String) -> ComposerTrigger? {
-        guard !text.isEmpty else { return nil }
-        // Inspect the trailing token after the last whitespace or newline
+        // Avoid a backwards grapheme scan of a long, unbroken CJK paragraph
+        // when it cannot contain either trigger.
+        guard text.utf8.contains(0x2F) || text.utf8.contains(0x40) else { return nil }
         let lastSep = text.lastIndex(where: { $0.isWhitespace || $0.isNewline })
         let tokenStart = lastSep.map { text.index(after: $0) } ?? text.startIndex
-        guard tokenStart < text.endIndex else { return nil }
-        let token = text[tokenStart..<text.endIndex]
-        guard let first = token.first else { return nil }
-        let query = String(token.dropFirst())
-        // Do not trigger if query looks like a URL or email path segment
-        if first == "/" {
-            if tokenStart != text.startIndex, let prev = text.index(tokenStart, offsetBy: -1, limitedBy: text.startIndex), !text[prev].isWhitespace && !text[prev].isNewline {
-                return nil
-            }
-            return .slash(range: tokenStart..<text.endIndex, query: query)
+        let range = tokenStart..<text.endIndex
+        let token = text[range]
+        switch token.first {
+        case "/": return .slash(range: range, query: String(token.dropFirst()))
+        case "@": return .mention(range: range, query: String(token.dropFirst()))
+        default: return nil
         }
-        if first == "@" {
-            return .mention(range: tokenStart..<text.endIndex, query: query)
-        }
-        return nil
     }
 }
 
@@ -926,6 +919,7 @@ struct ComposerPlusMenu: View {
     @Binding var selectedWorkingCopyId: String?
     let onPickPhotos: () -> Void
     let onPickFiles: () -> Void
+    var onAddSecret: (() -> Void)? = nil
     let onInsertMention: () -> Void
     let onInsertSlash: () -> Void
     var isLaunchingNewTopic: Bool = false
@@ -956,6 +950,15 @@ struct ComposerPlusMenu: View {
                 onPickFiles()
             } label: {
                 Label(L("添加文件", "Add Files"), systemImage: "doc.badge.plus")
+            }
+
+            if let onAddSecret {
+                Button {
+                    Haptics.light()
+                    onAddSecret()
+                } label: {
+                    Label(L("安全传入密钥（不存历史）", "Pass Secret Privately"), systemImage: "lock")
+                }
             }
 
             if canSaveDraft, let onSaveDraft {
@@ -1191,10 +1194,10 @@ enum SideCommandParser {
             idx = raw.index(after: idx)
         }
         let rest = raw[idx...]
-        guard rest.count >= 5, rest.prefix(5).lowercased() == "/side" else {
+        guard rest.first == "/", let afterCmd = rest.index(rest.startIndex, offsetBy: 5, limitedBy: rest.endIndex),
+              rest[..<afterCmd].lowercased() == "/side" else {
             return Match(matched: false, hasDelimiter: false, text: raw)
         }
-        let afterCmd = rest.index(rest.startIndex, offsetBy: 5)
         if afterCmd == rest.endIndex {
             return Match(matched: true, hasDelimiter: false, text: "")
         }
@@ -1884,7 +1887,7 @@ struct ComposerAttachmentsAndRefsBar: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(LeverTheme.inkSecondary)
             }
-            Text(ref.kind == "terminalOutput" ? ref.name : "\(ref.kind == "skill" ? "$" : "@")\(ref.name)")
+            Text((ref.kind == "terminalOutput" || ref.kind == "secret") ? ref.name : "\(ref.kind == "skill" ? "$" : "@")\(ref.name)")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(LeverTheme.inkPrimary)
                 .lineLimit(1)
@@ -1928,6 +1931,7 @@ struct ComposerAttachmentsAndRefsBar: View {
         case "skill": return "sparkles"
         case "agent": return "cpu"
         case "terminalOutput": return "terminal"
+        case "secret": return "lock.fill"
         default: return "at"
         }
     }
@@ -2030,6 +2034,286 @@ struct TerminalOutputChipsRow: View {
                     TerminalSnippetPreviewSheet(title: ref.name, snippet: snippet)
                 }
             }
+        }
+    }
+}
+
+struct SecretChipsRow: View {
+    let references: [MessageReference]
+    let deviceId: String?
+    let sessionId: String?
+    let store: LeverStore?
+    @State private var inspectingRef: MessageReference? = nil
+    @State private var locallyRevokedIds: Set<String> = []
+
+    var body: some View {
+        let secretRefs = references.filter { $0.kind == "secret" && $0.secret != nil }
+        if !secretRefs.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(secretRefs) { ref in
+                        let sec = ref.secret
+                        let isRevoked = (sec?.revoked == true) || locallyRevokedIds.contains(sec?.id ?? "")
+                        Button {
+                            Haptics.light()
+                            inspectingRef = ref
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: sec?.source == "1password" ? "key.fill" : "lock.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(ref.name)
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    .strikethrough(isRevoked)
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(isRevoked ? LeverTheme.inkTertiary : LeverTheme.inkPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(LeverTheme.surfaceInset, in: Capsule())
+                            .overlay(Capsule().strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .sheet(item: $inspectingRef) { ref in
+                if let sec = ref.secret {
+                    let canRevoke = store != nil && !(deviceId ?? "").isEmpty && !(sessionId ?? "").isEmpty
+                    SecretDetailSheet(
+                        name: ref.name,
+                        secret: sec,
+                        alreadyRevoked: sec.revoked == true || locallyRevokedIds.contains(sec.id),
+                        onRevoke: canRevoke ? {
+                            guard let store, let deviceId, let sessionId else { return }
+                            try await store.revokeSessionSecret(deviceId: deviceId, sessionId: sessionId, secretId: sec.id)
+                            locallyRevokedIds.insert(sec.id)
+                        } : nil
+                    )
+                    .presentationDetents([.height(280)])
+                    .presentationDragIndicator(.visible)
+                }
+            }
+        }
+    }
+}
+
+private struct SecretDetailSheet: View {
+    let name: String
+    let secret: SecretReference
+    let alreadyRevoked: Bool
+    let onRevoke: (() async throws -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var revoking = false
+    @State private var errorMessage: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Image(systemName: secret.source == "1password" ? "key.fill" : "lock.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                    Text(name)
+                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                    Spacer()
+                    Text(
+                        alreadyRevoked
+                            ? L("已吊销", "Revoked")
+                            : (secret.source == "1password" ? "1Password" : L("私有文件 · 24h", "Private · 24h"))
+                    )
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(LeverTheme.surfaceInset, in: Capsule())
+                }
+                if let hint = secret.hint, !hint.isEmpty {
+                    Text(hint)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .lineLimit(2)
+                }
+                Text(L("仅存于宿主机 0600 私有临时文件（最长 24 小时），不会以明文保存在聊天历史或本机缓存中。", "Stored only in an owner-only 0600 file on the host for up to 24 hours; never persisted in chat history or device cache."))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.system(size: 12))
+                        .foregroundStyle(LeverTheme.unreadRed)
+                }
+                Spacer(minLength: 4)
+                if !alreadyRevoked, let onRevoke {
+                    Button(role: .destructive) {
+                        guard !revoking else { return }
+                        revoking = true
+                        errorMessage = nil
+                        Task {
+                            do {
+                                try await onRevoke()
+                                Haptics.success()
+                                dismiss()
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
+                            revoking = false
+                        }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if revoking {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text(L("立即吊销", "Revoke now"))
+                                    .font(.system(size: 14, weight: .semibold))
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(LeverTheme.unreadRed)
+                    .disabled(revoking)
+                }
+            }
+            .padding(18)
+            .navigationTitle(L("安全凭据", "Secret"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("完成", "Done")) { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct AddSecretSheet: View {
+    let store: LeverStore
+    let deviceId: String
+    let chatId: String?
+    let sessionId: String?
+    let onAttached: (MessageReference) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var source: String = "inline"
+    @State private var name: String = ""
+    @State private var value: String = ""
+    @State private var showValue = false
+    @State private var onePasswordEnabled = false
+    @State private var submitting = false
+    @State private var errorMessage: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if onePasswordEnabled {
+                    Section {
+                        Picker(L("来源", "Source"), selection: $source) {
+                            Text(L("输入密文", "Secret value")).tag("inline")
+                            Text("1Password").tag("1password")
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        if source == "1password" || showValue {
+                            TextField(
+                                source == "1password" ? "op://Vault/Item/field" : L("粘贴 API Key、Token 或密码", "Paste API key, token, or password"),
+                                text: $value
+                            )
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(size: 14, design: .monospaced))
+                        } else {
+                            SecureField(L("粘贴 API Key、Token 或密码", "Paste API key, token, or password"), text: $value)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(size: 14, design: .monospaced))
+                        }
+                        if source == "inline" {
+                            Button {
+                                showValue.toggle()
+                            } label: {
+                                Image(systemName: showValue ? "eye.slash" : "eye")
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    TextField(L("标签名称（可选，如 OPENAI_API_KEY）", "Label (optional, e.g. OPENAI_API_KEY)"), text: $name)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .font(.system(size: 14, design: .monospaced))
+                } footer: {
+                    Text(L("将直传宿主机并仅写入 0600 临时文件（24 小时自动清理），绝不保存在聊天记录或手机离线缓存中。", "Uploaded directly to the host as an owner-only 0600 file (24h TTL). Never saved in chat history or offline cache."))
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(LeverTheme.unreadRed)
+                    }
+                }
+            }
+            .navigationTitle(L("添加安全凭据", "Add Secret"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("取消", "Cancel")) { dismiss() }
+                        .disabled(submitting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        submit()
+                    } label: {
+                        if submitting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text(L("添加", "Add")).fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(submitting || value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .task {
+                if let resp = await store.fetchSecretProviders(deviceId: deviceId),
+                   resp.config.onePassword?.enabled == true,
+                   resp.onePassword.cliInstalled {
+                    onePasswordEnabled = true
+                }
+            }
+        }
+    }
+
+    private func submit() {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !submitting else { return }
+        let effectiveSource = (source == "1password" || trimmed.hasPrefix("op://")) ? "1password" : "inline"
+        submitting = true
+        errorMessage = nil
+        Task {
+            do {
+                let ref = try await store.createEphemeralSecret(
+                    deviceId: deviceId,
+                    chatId: chatId,
+                    sessionId: sessionId,
+                    name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                    source: effectiveSource,
+                    value: effectiveSource == "1password" ? trimmed : value
+                )
+                Haptics.success()
+                onAttached(ref)
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            submitting = false
         }
     }
 }

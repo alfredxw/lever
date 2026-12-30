@@ -713,6 +713,10 @@ final class LeverStore {
     var localClearedRestoreBase: [String: Int64] = [:] // server cleared seq observed when user explicitly restored (local == 0)
     var localManualUnreadClears: [String: Int64] = [:] // "\(deviceId):\(sessionId)" -> cleared manualUnreadSequence awaiting Host confirmation
     var localTopicPinOverrides: [String: LocalPinOverride] = [:] // "\(deviceId):\(topicId)" -> optimistic / offline pin state
+    var syncOutboxByDevice: [String: [SyncOutboxMutation]] = [:]
+    @ObservationIgnored var lastAckedMutationIdByDevice: [String: Int64] = [:]
+    @ObservationIgnored var nextSyncMutationId: Int64 = 1
+    @ObservationIgnored var inFlightOutboxFlushDevices = Set<String>()
     @ObservationIgnored var pendingReadSyncByDevice: [String: [String: Int64]] = [:]
     @ObservationIgnored var pendingClearSyncByDevice: [String: [String: Int64]] = [:]
     @ObservationIgnored var pendingPinSyncByDevice: [String: [String: Int64]] = [:]
@@ -774,6 +778,9 @@ final class LeverStore {
     var selectedEndorsementDeviceId: String? = nil
     var relayConfigStatus: MobileRelayConfigStatus? = nil
     var isNetworkSatisfied: Bool = true
+    var isNetworkConstrained: Bool = false
+    var isNetworkExpensive: Bool = false
+    @ObservationIgnored var recentWeakNetworkByDevice: [String: Date] = [:]
     var liveActivityDiagnostics: LiveActivityDiagnostics = LiveActivityCoordinator.shared.diagnostics
 
     var liveActivityMode: LiveActivityMode = .always {
@@ -1804,6 +1811,29 @@ final class LeverStore {
         }
     }
 
+    func updateNetworkQuality(isConstrained: Bool, isExpensive: Bool) {
+        if isNetworkConstrained != isConstrained {
+            isNetworkConstrained = isConstrained
+        }
+        if isNetworkExpensive != isExpensive {
+            isNetworkExpensive = isExpensive
+        }
+    }
+
+    func recordHostWeakNetwork(deviceId: String) {
+        guard !deviceId.isEmpty else { return }
+        recentWeakNetworkByDevice[deviceId] = Date()
+    }
+
+    func clearHostWeakNetwork(deviceId: String) {
+        recentWeakNetworkByDevice.removeValue(forKey: deviceId)
+    }
+
+    func isHostRecentlyWeakNetwork(deviceId: String, window: TimeInterval = 45) -> Bool {
+        guard let ts = recentWeakNetworkByDevice[deviceId] else { return false }
+        return Date().timeIntervalSince(ts) < window
+    }
+
     func handleNetworkChanged(isSatisfied: Bool = true) {
         self.isNetworkSatisfied = isSatisfied
         guard isSceneActive else {
@@ -2591,6 +2621,10 @@ final class LeverStore {
         localClearedCursors = [:]
         localClearedRestoreBase = [:]
         localManualUnreadClears = [:]
+        syncOutboxByDevice = [:]
+        lastAckedMutationIdByDevice = [:]
+        inFlightOutboxFlushDevices.removeAll()
+        recentWeakNetworkByDevice.removeAll()
         pendingReadSyncByDevice.removeAll()
         pendingClearSyncByDevice.removeAll()
         pendingPinSyncByDevice.removeAll()
@@ -2897,7 +2931,7 @@ final class LeverStore {
         guard isSceneActive else { return }
         guard recordScriptNotificationIfUnseen(notice.id) else { return }
         let title = notice.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = notice.body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let body = stripMarkdownPreview(notice.body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
         let message: String
         if !title.isEmpty && !body.isEmpty {
             message = "\(title) · \(body)"

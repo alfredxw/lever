@@ -813,6 +813,7 @@ struct RunTurnView: View, Equatable {
             } else {
             let runAttachments = run.attachments ?? []
             let terminalRefs = (run.references ?? []).filter { $0.kind == "terminalOutput" && $0.terminal != nil }
+            let secretRefs = (run.references ?? []).filter { $0.kind == "secret" && $0.secret != nil }
             let receipts = run.delegationReceipts ?? []
             if !receipts.isEmpty {
                 DelegationReceiptsBannerView(
@@ -825,10 +826,13 @@ struct RunTurnView: View, Equatable {
                 )
             } else if isAutomationRun {
                 watchTriggerHeaderView
-            } else if showUserBubble && (!userText.isEmpty || !runAttachments.isEmpty || !terminalRefs.isEmpty || run.quote != nil) {
+            } else if showUserBubble && (!userText.isEmpty || !runAttachments.isEmpty || !terminalRefs.isEmpty || !secretRefs.isEmpty || run.quote != nil) {
                 HStack {
                     Spacer(minLength: 48)
                     VStack(alignment: .trailing, spacing: 6) {
+                        if !secretRefs.isEmpty {
+                            SecretChipsRow(references: secretRefs, deviceId: deviceId, sessionId: run.sessionId, store: store)
+                        }
                         if !terminalRefs.isEmpty {
                             TerminalOutputChipsRow(references: terminalRefs)
                         }
@@ -2019,6 +2023,7 @@ private struct RunNotificationCardView: View {
 
     @Environment(\.leverTimelineBeginInlineResize) private var beginInlineResize
     @State private var expanded: Bool
+    @State private var collapsedBodyHeight: CGFloat = 0
 
     init(
         notice: PeerScriptNotification,
@@ -2074,6 +2079,10 @@ private struct RunNotificationCardView: View {
     }
 
     private var isInline: Bool { notice.inline == true && !isError }
+
+    private var cardBackground: Color {
+        isInline ? Color.clear : (staged != nil && notice.acted == nil ? LeverTheme.canvas : LeverTheme.surface)
+    }
 
     private var isLong: Bool {
         guard !isInline else { return false }
@@ -2246,23 +2255,41 @@ private struct RunNotificationCardView: View {
                 if isInline {
                     MarkdownContentView(text: bodyText, foreground: LeverTheme.inkPrimary)
                 } else if isLong && !expanded {
-                    Text(bodyText)
-                        .font(.system(size: 13))
-                        .foregroundStyle(LeverTheme.inkSecondary)
-                        .lineSpacing(3)
-                        .lineLimit(3)
-                        .multilineTextAlignment(.leading)
+                    let showFade = collapsedBodyHeight == 0 || collapsedBodyHeight > 74
+                    ZStack(alignment: .bottom) {
+                        MarkdownContentView(
+                            text: bodyText,
+                            foreground: LeverTheme.inkSecondary,
+                            enableTextMenu: false
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measured in
+                            if measured > 0, abs(collapsedBodyHeight - measured) > 1 {
+                                collapsedBodyHeight = measured
+                            }
+                        }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .onTapGesture { toggleExpanded() }
+                        .frame(maxHeight: 76, alignment: .top)
+                        .clipped()
+
+                        if showFade {
+                            LinearGradient(
+                                colors: [cardBackground.opacity(0), cardBackground],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: 24)
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { toggleExpanded() }
+                    }
                 } else {
-                    Text(bodyText)
-                        .font(.system(size: 13))
-                        .foregroundStyle(LeverTheme.inkSecondary)
-                        .lineSpacing(3)
-                        .multilineTextAlignment(.leading)
+                    MarkdownContentView(text: bodyText, foreground: LeverTheme.inkSecondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
                 }
 
                 if isLong {
@@ -2546,7 +2573,7 @@ private struct RunNotificationCardView: View {
         .padding(.horizontal, isInline ? 0 : 12)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(isInline ? Color.clear : (staged != nil && notice.acted == nil ? LeverTheme.canvas : LeverTheme.surface))
+        .background(cardBackground)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)

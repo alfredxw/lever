@@ -2,11 +2,484 @@ import Foundation
 import SwiftUI
 
 extension LeverStore {
-    // MARK: - Bidirectional Read-State & Cleared-State Sync
+    // MARK: - Durable Sync Outbox & Rebase Helpers
+
+    private func deviceSupportsSyncV2(_ deviceId: String) -> Bool {
+        devices.first(where: { $0.id == deviceId })?.node?.supportsSyncV2 == true
+    }
+
+    private func outboxMutation(deviceId: String, entityKey: String) -> SyncOutboxMutation? {
+        syncOutboxByDevice[deviceId]?.last(where: { $0.entityKey == entityKey })
+    }
+
+    func hasPendingClearOverride(deviceId: String, sessionId: String) -> Bool {
+        if outboxMutation(deviceId: deviceId, entityKey: "clear:\(sessionId)") != nil {
+            return true
+        }
+        return localClearedCursors["\(deviceId):\(sessionId)"] != nil
+    }
+
+    @discardableResult
+    func enqueueSyncMutation(
+        deviceId: String,
+        kind: String,
+        sessionId: String,
+        sequence: Int64? = nil,
+        pinnedAt: Int64? = nil,
+        markRead: Bool? = nil
+    ) -> SyncOutboxMutation {
+        let group: String
+        switch kind {
+        case "read", "unread":
+            group = "read"
+        case "clear", "restore":
+            group = "clear"
+        case "pin":
+            group = "pin"
+        default:
+            group = kind
+        }
+        let entityKey = "\(group):\(sessionId)"
+        let nextId = max(nextSyncMutationId, (lastAckedMutationIdByDevice[deviceId] ?? 0) + 1)
+        nextSyncMutationId = nextId + 1
+        let now = Date().timeIntervalSince1970
+        let mut = SyncOutboxMutation(
+            id: nextId,
+            deviceId: deviceId,
+            entityKey: entityKey,
+            kind: kind,
+            sessionId: sessionId,
+            sequence: sequence,
+            pinnedAt: pinnedAt,
+            markRead: markRead,
+            state: "pending",
+            attempts: 0,
+            lastError: "",
+            createdAt: now,
+            updatedAt: now
+        )
+        var list = syncOutboxByDevice[deviceId] ?? []
+        list.removeAll { $0.entityKey == entityKey }
+        list.append(mut)
+        list.sort { $0.id < $1.id }
+        syncOutboxByDevice[deviceId] = list
+        db.upsertSyncMutation(mut)
+        return mut
+    }
+
+    /// Migrates any legacy KV cursor/pin overrides into the durable `pending_mutations`
+    /// outbox on first boot after upgrade so in-flight offline intents are never lost.
+    func migrateLegacyKVToSyncOutboxIfNeeded() {
+        var migrated = false
+        for (key, seq) in localReadCursors {
+            guard seq > 0, let colon = key.firstIndex(of: ":") else { continue }
+            let devId = String(key[..<colon])
+            let sid = String(key[key.index(after: colon)...])
+            guard !devId.isEmpty, !sid.isEmpty else { continue }
+            if outboxMutation(deviceId: devId, entityKey: "read:\(sid)") == nil {
+                enqueueSyncMutation(deviceId: devId, kind: "read", sessionId: sid, sequence: seq)
+                migrated = true
+            }
+        }
+        for (key, val) in localClearedCursors {
+            guard let colon = key.firstIndex(of: ":") else { continue }
+            let devId = String(key[..<colon])
+            let sid = String(key[key.index(after: colon)...])
+            guard !devId.isEmpty, !sid.isEmpty else { continue }
+            if outboxMutation(deviceId: devId, entityKey: "clear:\(sid)") == nil {
+                if val == 0 {
+                    enqueueSyncMutation(deviceId: devId, kind: "restore", sessionId: sid, sequence: 0)
+                } else {
+                    enqueueSyncMutation(deviceId: devId, kind: "clear", sessionId: sid, sequence: val, markRead: true)
+                }
+                migrated = true
+            }
+        }
+        for (key, ov) in localTopicPinOverrides {
+            guard let colon = key.firstIndex(of: ":") else { continue }
+            let devId = String(key[..<colon])
+            let sid = String(key[key.index(after: colon)...])
+            guard !devId.isEmpty, !sid.isEmpty else { continue }
+            if outboxMutation(deviceId: devId, entityKey: "pin:\(sid)") == nil {
+                enqueueSyncMutation(deviceId: devId, kind: "pin", sessionId: sid, pinnedAt: ov.pinnedAt)
+                migrated = true
+            }
+        }
+        if migrated || !localReadCursors.isEmpty || !localClearedCursors.isEmpty || !localClearedRestoreBase.isEmpty || !localManualUnreadClears.isEmpty || !localTopicPinOverrides.isEmpty {
+            localReadCursors.removeAll()
+            localClearedCursors.removeAll()
+            localClearedRestoreBase.removeAll()
+            localManualUnreadClears.removeAll()
+            localTopicPinOverrides.removeAll()
+            db.saveKV(localReadCursors, forKey: "read_cursors")
+            db.saveKV(localClearedCursors, forKey: "cleared_cursors")
+            db.saveKV(localClearedRestoreBase, forKey: "cleared_restore_base")
+            db.saveKV(localManualUnreadClears, forKey: "manual_unread_clears")
+            db.saveKV(localTopicPinOverrides, forKey: "pinned_topics")
+        }
+    }
+
+    private func rejectionBannerText(for reason: String?) -> String? {
+        switch reason {
+        case "new_activity":
+            return L("有新回复，已保留该会话", "New reply received. The conversation was kept.")
+        case "protected_attention":
+            return L("此会话有待处理的决策通知或异常，暂不支持清理", "Cannot clear sessions with unresolved attention items")
+        case "active_run":
+            return L("运行中的会话或话题暂不支持清理", "Cannot clear running sessions or topics")
+        case "pending_request":
+            return L("有待审批或待回答请求的会话暂不支持清理", "Cannot clear sessions with pending requests")
+        case "pinned":
+            return L("已置顶的会话暂不支持清理", "Cannot clear pinned sessions")
+        case "manual_unread":
+            return L("已标为未读的会话暂不支持清理", "Cannot clear manually unread sessions")
+        default:
+            return nil
+        }
+    }
+
+    func flushSyncOutbox(deviceId: String) async {
+        guard isPaired, !deviceId.isEmpty, hasNativeOwner(deviceId) else { return }
+        guard !inFlightOutboxFlushDevices.contains(deviceId) else { return }
+        let pendingAll = syncOutboxByDevice[deviceId] ?? []
+        guard !pendingAll.isEmpty else { return }
+        inFlightOutboxFlushDevices.insert(deviceId)
+        defer { inFlightOutboxFlushDevices.remove(deviceId) }
+
+        let revision = workspaceRevision
+        while isPaired && workspaceRevision == revision {
+            let current = syncOutboxByDevice[deviceId] ?? []
+            let now = Date().timeIntervalSince1970
+            // Acknowledgements cover the entire prefix. Never skip a queued
+            // mutation when sending a later one, even on a different topic.
+            let batch = Array(current.prefix(200))
+            if devices.first(where: { $0.id == deviceId })?.online != true,
+               batch.allSatisfy({ $0.state == "dropbox" && now - $0.updatedAt < 30 }) {
+                return
+            }
+            guard !batch.isEmpty else { return }
+            let batchIds = batch.map(\.id)
+
+            if deviceSupportsSyncV2(deviceId) {
+                let req = SyncMutationsRequest(clientId: nil, mutations: batch.map(\.payload))
+                do {
+                    let result: CoreWriteResult<SyncMutationsResponse> = try await bridge.requestWrite(
+                        "POST",
+                        path: "/api/nodes/\(deviceId)/sync/mutations",
+                        body: req,
+                        as: SyncMutationsResponse.self
+                    )
+                    guard workspaceRevision == revision else { return }
+                    switch result {
+                    case .committed(let resp):
+                        guard let last = batch.last, resp.lastMutationId >= last.id else { return }
+                        // A newer overview may already have confirmed this batch.
+                        let previousAck = lastAckedMutationIdByDevice[deviceId] ?? 0
+                        clearHostWeakNetwork(deviceId: deviceId)
+                        let ackId = max(previousAck, resp.lastMutationId)
+                        if ackId > previousAck {
+                            lastAckedMutationIdByDevice[deviceId] = ackId
+                            db.saveKV(lastAckedMutationIdByDevice, forKey: "last_acked_mutation_by_device")
+                        }
+                        if var list = syncOutboxByDevice[deviceId] {
+                            let before = list.count
+                            list.removeAll { $0.id <= ackId }
+                            syncOutboxByDevice[deviceId] = list.isEmpty ? nil : list
+                            if list.count != before {
+                                db.deleteSyncMutations(deviceId: deviceId, throughId: ackId)
+                            }
+                        }
+                        applyCommittedSyncMutationsOptimistically(
+                            deviceId: deviceId, batch: batch.filter { $0.id > previousAck }, results: resp.results
+                        )
+                        var firstRejectionBanner: String? = nil
+                        for item in resp.results where item.status == "rejected" {
+                            if firstRejectionBanner == nil, let msg = rejectionBannerText(for: item.reason) {
+                                firstRejectionBanner = msg
+                            }
+                        }
+                        if let msg = firstRejectionBanner {
+                            showBanner(msg)
+                        }
+                        invalidateDerivedProjections(deviceId: deviceId)
+                        continue
+                    case .queuedInDropbox:
+                        // Keep mutations in the outbox until Host overview confirms lastMutationId >= id.
+                        markOutboxMutations(deviceId: deviceId, ids: batchIds, state: "dropbox", attemptsDelta: 0, lastError: "")
+                        return
+                    }
+                } catch {
+                    if case LeverCoreError.http(let code, _) = error, [404, 405].contains(code) {
+                        // Older Host without /sync/mutations: fall through to legacy path below.
+                    } else {
+                        recordHostWeakNetwork(deviceId: deviceId)
+                        markOutboxMutations(deviceId: deviceId, ids: batchIds, state: "pending", attemptsDelta: 1, lastError: error.localizedDescription)
+                        return
+                    }
+                }
+            }
+
+            // Legacy pre-SyncV2 Host compatibility path.
+            let ok = await flushLegacySyncOutboxBatch(deviceId: deviceId, batch: batch)
+            if !ok { return }
+        }
+    }
+
+    private func markOutboxMutations(deviceId: String, ids: [Int64], state: String, attemptsDelta: Int, lastError: String) {
+        let idSet = Set(ids)
+        let now = Date().timeIntervalSince1970
+        if var list = syncOutboxByDevice[deviceId] {
+            for idx in list.indices where idSet.contains(list[idx].id) {
+                list[idx].state = state
+                list[idx].attempts += attemptsDelta
+                list[idx].lastError = lastError
+                list[idx].updatedAt = now
+            }
+            syncOutboxByDevice[deviceId] = list
+        }
+        db.updateSyncMutationsState(deviceId: deviceId, ids: ids, state: state, attemptsDelta: attemptsDelta, lastError: lastError)
+    }
+
+    private func applyCommittedSyncMutationsOptimistically(
+        deviceId: String,
+        batch: [SyncOutboxMutation],
+        results: [SyncMutationResult]
+    ) {
+        guard var indexRecords = indexByDevice[deviceId], !indexRecords.isEmpty else { return }
+        let resultById = Dictionary(results.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        var changedRecords: [ArchiveRecord] = []
+        for mut in batch {
+            guard resultById[mut.id]?.status == "applied" else { continue }
+            guard let idx = indexRecords.firstIndex(where: { $0.kind == "session" && $0.id == mut.sessionId }) else { continue }
+            var rec = indexRecords[idx]
+            switch mut.kind {
+            case "read":
+                let target = min(mut.sequence ?? 0, rec.unreadSequence ?? mut.sequence ?? 0)
+                if target > (rec.readSequence ?? 0) { rec.readSequence = target }
+                rec.readAt = max(rec.readAt ?? 0, nowMs)
+                rec.manualUnreadSequence = nil
+            case "unread":
+                rec.manualUnreadSequence = max(rec.unreadSequence ?? 0, 1)
+                rec.clearedSequence = nil
+            case "clear":
+                let seq = max(mut.sequence ?? 1, 1)
+                guard (rec.unreadSequence ?? 0) <= seq else { continue }
+                rec.clearedSequence = max(rec.clearedSequence ?? 0, seq)
+                if let u = rec.unreadSequence, u > (rec.readSequence ?? 0) {
+                    rec.readSequence = u
+                }
+                rec.readAt = max(rec.readAt ?? 0, nowMs)
+                if mut.markRead == true {
+                    rec.manualUnreadSequence = nil
+                }
+            case "restore":
+                rec.clearedSequence = nil
+            case "pin":
+                let ts = mut.pinnedAt ?? 0
+                rec.pinnedAt = ts > 0 ? ts : nil
+            default:
+                break
+            }
+            if rec != indexRecords[idx] {
+                indexRecords[idx] = rec
+                changedRecords.append(rec)
+            }
+        }
+        if !changedRecords.isEmpty {
+            indexByDevice[deviceId] = indexRecords
+            db.upsertRecords(scope: "index:\(deviceId)", records: changedRecords)
+        }
+    }
+
+    private func flushLegacySyncOutboxBatch(deviceId: String, batch: [SyncOutboxMutation]) async -> Bool {
+        var readMarks: [ReadMark] = []
+        var clearMarks: [ClearMark] = []
+        var pinMarks: [PinMark] = []
+        for mut in batch {
+            switch mut.kind {
+            case "read":
+                if let seq = mut.sequence, seq > 0 {
+                    readMarks.append(ReadMark(sessionId: mut.sessionId, sequence: seq))
+                }
+            case "clear":
+                let seq = max(mut.sequence ?? 1, 1)
+                if mut.markRead == true {
+                    readMarks.append(ReadMark(sessionId: mut.sessionId, sequence: seq))
+                }
+                clearMarks.append(ClearMark(sessionId: mut.sessionId, sequence: seq))
+            case "restore":
+                clearMarks.append(ClearMark(sessionId: mut.sessionId, sequence: 0))
+            case "pin":
+                pinMarks.append(PinMark(sessionId: mut.sessionId, pinnedAt: mut.pinnedAt ?? 0))
+            default:
+                break
+            }
+        }
+        var anyDropbox = false
+        do {
+            if !readMarks.isEmpty {
+                let res: CoreWriteResult<JSONValue> = try await bridge.requestWrite(
+                    "POST",
+                    path: "/api/nodes/\(deviceId)/sessions/read",
+                    body: SessionItemsRequest(items: readMarks),
+                    as: JSONValue.self
+                )
+                if case .queuedInDropbox = res { anyDropbox = true }
+            }
+            if !clearMarks.isEmpty {
+                let res: CoreWriteResult<JSONValue> = try await bridge.requestWrite(
+                    "POST",
+                    path: "/api/nodes/\(deviceId)/sessions/cleared",
+                    body: SessionItemsRequest(items: clearMarks),
+                    as: JSONValue.self
+                )
+                if case .queuedInDropbox = res { anyDropbox = true }
+            }
+            if !pinMarks.isEmpty {
+                let res: CoreWriteResult<JSONValue> = try await bridge.requestWrite(
+                    "POST",
+                    path: "/api/nodes/\(deviceId)/sessions/pinned",
+                    body: SessionItemsRequest(items: pinMarks),
+                    as: JSONValue.self
+                )
+                if case .queuedInDropbox = res { anyDropbox = true }
+            }
+        } catch {
+            recordHostWeakNetwork(deviceId: deviceId)
+            markOutboxMutations(deviceId: deviceId, ids: batch.map(\.id), state: "pending", attemptsDelta: 1, lastError: error.localizedDescription)
+            return false
+        }
+
+        let batchIds = batch.map(\.id)
+        if anyDropbox {
+            markOutboxMutations(deviceId: deviceId, ids: batchIds, state: "dropbox", attemptsDelta: 0, lastError: "")
+            return false
+        }
+        clearHostWeakNetwork(deviceId: deviceId)
+        let maxId = batchIds.max() ?? 0
+        if var list = syncOutboxByDevice[deviceId] {
+            list.removeAll { batchIds.contains($0.id) }
+            syncOutboxByDevice[deviceId] = list.isEmpty ? nil : list
+        }
+        db.deleteSyncMutations(deviceId: deviceId, ids: batchIds)
+        applyCommittedSyncMutationsOptimistically(
+            deviceId: deviceId,
+            batch: batch,
+            results: batch.map { SyncMutationResult(id: $0.id, status: "applied", reason: nil, sessionId: $0.sessionId) }
+        )
+        if maxId > (lastAckedMutationIdByDevice[deviceId] ?? 0) {
+            lastAckedMutationIdByDevice[deviceId] = maxId
+            db.saveKV(lastAckedMutationIdByDevice, forKey: "last_acked_mutation_by_device")
+        }
+        return true
+    }
+
+    @discardableResult
+    func reconcileSyncOutboxAfterOverview(
+        deviceId: String,
+        records: [ArchiveRecord],
+        lastMutationId: Int64?
+    ) -> Bool {
+        var changed = false
+        if let ackId = lastMutationId, ackId > 0 {
+            if ackId > (lastAckedMutationIdByDevice[deviceId] ?? 0) {
+                lastAckedMutationIdByDevice[deviceId] = ackId
+                db.saveKV(lastAckedMutationIdByDevice, forKey: "last_acked_mutation_by_device")
+            }
+            if var list = syncOutboxByDevice[deviceId] {
+                let before = list.count
+                list.removeAll { $0.id <= ackId }
+                if list.count != before {
+                    syncOutboxByDevice[deviceId] = list.isEmpty ? nil : list
+                    db.deleteSyncMutations(deviceId: deviceId, throughId: ackId)
+                    changed = true
+                }
+            }
+        }
+        // Also prune mutations whose target session was deleted or (for pre-SyncV2 hosts)
+        // whose state has already converged on the server.
+        if var list = syncOutboxByDevice[deviceId], !list.isEmpty {
+            let sessionsById = Dictionary(
+                records.filter { $0.kind == "session" }.map { ($0.id, $0) },
+                uniquingKeysWith: { _, new in new }
+            )
+            let supportsV2 = deviceSupportsSyncV2(deviceId)
+            var prunedIds: [Int64] = []
+            list.removeAll { mut in
+                guard let sess = sessionsById[mut.sessionId] else {
+                    prunedIds.append(mut.id)
+                    return true
+                }
+                if supportsV2 {
+                    // For SyncV2 hosts, keep pending mutations until lastMutationId confirms them,
+                    // except if a newer unread event superseded a pending clear.
+                    if mut.kind == "clear", (sess.unreadSequence ?? 0) > max(mut.sequence ?? 0, 1) {
+                        prunedIds.append(mut.id)
+                        return true
+                    }
+                    return false
+                }
+                // Pre-SyncV2 fallback convergence checks:
+                switch mut.kind {
+                case "read":
+                    let target = min(mut.sequence ?? 0, sess.unreadSequence ?? 0)
+                    if (sess.readSequence ?? 0) >= target && (sess.manualUnreadSequence ?? 0) == 0 {
+                        prunedIds.append(mut.id)
+                        return true
+                    }
+                case "clear":
+                    let target = max(mut.sequence ?? 1, 1)
+                    if (sess.clearedSequence ?? 0) >= target || (sess.unreadSequence ?? 0) > target || sess.protectedAttention == true {
+                        prunedIds.append(mut.id)
+                        return true
+                    }
+                case "restore":
+                    if (sess.clearedSequence ?? 0) == 0 {
+                        prunedIds.append(mut.id)
+                        return true
+                    }
+                case "pin":
+                    if (sess.pinnedAt ?? 0) == (mut.pinnedAt ?? 0) {
+                        prunedIds.append(mut.id)
+                        return true
+                    }
+                default:
+                    break
+                }
+                return false
+            }
+            if !prunedIds.isEmpty {
+                syncOutboxByDevice[deviceId] = list.isEmpty ? nil : list
+                db.deleteSyncMutations(deviceId: deviceId, ids: prunedIds)
+                changed = true
+            }
+        }
+        if let remaining = syncOutboxByDevice[deviceId], !remaining.isEmpty {
+            let revision = workspaceRevision
+            Task { [weak self] in
+                guard let self, self.workspaceRevision == revision else { return }
+                await self.flushSyncOutbox(deviceId: deviceId)
+            }
+        }
+        return changed
+    }
+
+    // MARK: - Bidirectional Read-State & Cleared-State Sync (Rebased over Outbox)
 
     func effectiveReadCursor(deviceId: String, sessionId: String, serverReadSequence: Int64 = 0) -> Int64 {
-        let localSeq = localReadCursors["\(deviceId):\(sessionId)"] ?? 0
-        return max(serverReadSequence, localSeq)
+        var result = max(serverReadSequence, localReadCursors["\(deviceId):\(sessionId)"] ?? 0)
+        if let mut = outboxMutation(deviceId: deviceId, entityKey: "read:\(sessionId)"),
+           mut.kind == "read",
+           let seq = mut.sequence {
+            result = max(result, seq)
+        }
+        if let clearMut = outboxMutation(deviceId: deviceId, entityKey: "clear:\(sessionId)"),
+           clearMut.kind == "clear" {
+            // Atomic clear advances read cursor alongside clear sequence.
+            result = max(result, clearMut.sequence ?? 1)
+        }
+        return result
     }
 
     func effectiveReadCursor(deviceId: String, session: ArchiveRecord) -> Int64 {
@@ -18,6 +491,19 @@ extension LeverStore {
     }
 
     func effectiveManualUnreadSequence(deviceId: String, session: ArchiveRecord) -> Int64 {
+        if let mut = outboxMutation(deviceId: deviceId, entityKey: "read:\(session.id)") {
+            if mut.kind == "unread" {
+                return max(session.unreadSequence ?? 0, 1)
+            }
+            if mut.kind == "read" {
+                return 0
+            }
+        }
+        if let clearMut = outboxMutation(deviceId: deviceId, entityKey: "clear:\(session.id)"),
+           clearMut.kind == "clear",
+           clearMut.markRead == true {
+            return 0
+        }
         let serverManual = session.manualUnreadSequence ?? 0
         guard serverManual > 0 else { return 0 }
         let key = "\(deviceId):\(session.id)"
@@ -37,11 +523,18 @@ extension LeverStore {
     }
 
     func effectiveClearedCursor(deviceId: String, session: ArchiveRecord) -> Int64 {
-        let key = "\(deviceId):\(session.id)"
         let server = session.clearedSequence ?? 0
+        if let mut = outboxMutation(deviceId: deviceId, entityKey: "clear:\(session.id)") {
+            if mut.kind == "restore" {
+                return 0
+            }
+            if mut.kind == "clear" {
+                return max(mut.sequence ?? 1, server, 1)
+            }
+        }
+        let key = "\(deviceId):\(session.id)"
         if let local = localClearedCursors[key] {
             if local == 0 {
-                // Honor desktop clears that happened *after* the local restore action.
                 let restoreBase = localClearedRestoreBase[key] ?? 0
                 if server > restoreBase {
                     return server
@@ -55,6 +548,12 @@ extension LeverStore {
 
     func resetDeviceLocalCursorsForEpochChange(deviceId: String) {
         let prefix = "\(deviceId):"
+        if syncOutboxByDevice.removeValue(forKey: deviceId) != nil {
+            db.deleteSyncMutations(forDevice: deviceId)
+        }
+        if lastAckedMutationIdByDevice.removeValue(forKey: deviceId) != nil {
+            db.saveKV(lastAckedMutationIdByDevice, forKey: "last_acked_mutation_by_device")
+        }
         let nextRead = localReadCursors.filter { !$0.key.hasPrefix(prefix) }
         if nextRead.count != localReadCursors.count {
             localReadCursors = nextRead
@@ -306,6 +805,9 @@ extension LeverStore {
 
     func effectiveTopicPinnedAt(deviceId: String, topicId: String, serverPinnedAt: Int64? = nil) -> Int64 {
         guard !deviceId.isEmpty, !topicId.isEmpty else { return 0 }
+        if let mut = outboxMutation(deviceId: deviceId, entityKey: "pin:\(topicId)") {
+            return mut.pinnedAt ?? 0
+        }
         let srv: Int64
         if let serverPinnedAt {
             srv = serverPinnedAt
@@ -356,22 +858,8 @@ extension LeverStore {
         guard currentlyPinned != pinned else { return }
 
         Haptics.light()
-        let key = topicPinKey(deviceId: deviceId, topicId: topicId)
-        let serverPinned = mergedIndex(for: deviceId)
-            .first(where: { $0.kind == "session" && $0.id == topicId })?
-            .pinnedAt ?? 0
         let nextPinnedAt: Int64 = pinned ? nextTopicPinTimestamp(deviceId: deviceId) : 0
-        let hasInFlightSync = topicPinSyncTasksByKey[key] != nil
-
-        if nextPinnedAt == serverPinned && !hasInFlightSync {
-            localTopicPinOverrides.removeValue(forKey: key)
-        } else {
-            localTopicPinOverrides[key] = LocalPinOverride(
-                pinnedAt: nextPinnedAt,
-                baseServerPinnedAt: serverPinned
-            )
-        }
-        db.saveKV(localTopicPinOverrides, forKey: "pinned_topics")
+        enqueueSyncMutation(deviceId: deviceId, kind: "pin", sessionId: topicId, pinnedAt: nextPinnedAt)
         invalidateDerivedProjections(deviceId: deviceId)
 
         let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -381,36 +869,11 @@ extension LeverStore {
             showBanner(cleanTitle.isEmpty ? L("已取消置顶", "Unpinned") : L("已取消置顶「\(cleanTitle)」", "Unpinned \"\(cleanTitle)\""))
         }
 
-        guard let sPath = spacePath, hasNativeOwner(deviceId) else { return }
-        pendingPinSyncByDevice[deviceId, default: [:]][topicId] = nextPinnedAt
-        let previousTask = topicPinSyncTasksByKey[key]
-        let payload = PinSyncRequest(
-            deviceId: deviceId,
-            items: [PinMark(sessionId: topicId, pinnedAt: nextPinnedAt)]
-        )
+        guard isPaired, hasNativeOwner(deviceId) else { return }
         let revision = workspaceRevision
-        let task = Task { [weak self] in
-            if let previousTask {
-                await previousTask.value
-            }
-            guard !Task.isCancelled, let self, self.workspaceRevision == revision else { return }
-            do {
-                try await self.bridge.requestVoid("POST", path: "\(sPath)/nodes/\(deviceId)/sessions/pinned", body: SessionItemsRequest(items: payload.items))
-                if self.pendingPinSyncByDevice[deviceId]?[topicId] == nextPinnedAt {
-                    self.pendingPinSyncByDevice[deviceId]?.removeValue(forKey: topicId)
-                    if self.pendingPinSyncByDevice[deviceId]?.isEmpty == true {
-                        self.pendingPinSyncByDevice.removeValue(forKey: deviceId)
-                    }
-                }
-            } catch {
-                // Retained in pendingPinSyncByDevice for retry on next refresh.
-            }
-        }
-        topicPinSyncTasksByKey[key] = task
         Task { [weak self] in
-            await task.value
-            guard let self, self.topicPinSyncTasksByKey[key] == task else { return }
-            self.topicPinSyncTasksByKey.removeValue(forKey: key)
+            guard let self, self.workspaceRevision == revision else { return }
+            await self.flushSyncOutbox(deviceId: deviceId)
         }
     }
 
@@ -488,6 +951,12 @@ extension LeverStore {
 
     func removeTopicPinState(forDevice deviceId: String) {
         let prefix = "\(deviceId):"
+        if syncOutboxByDevice.removeValue(forKey: deviceId) != nil {
+            db.deleteSyncMutations(forDevice: deviceId)
+        }
+        if lastAckedMutationIdByDevice.removeValue(forKey: deviceId) != nil {
+            db.saveKV(lastAckedMutationIdByDevice, forKey: "last_acked_mutation_by_device")
+        }
         let filtered = localTopicPinOverrides.filter { !$0.key.hasPrefix(prefix) }
         if filtered.count != localTopicPinOverrides.count {
             localTopicPinOverrides = filtered
@@ -532,6 +1001,15 @@ extension LeverStore {
         func keepKey(_ key: String) -> Bool {
             guard let colon = key.firstIndex(of: ":") else { return false }
             return retained.contains(String(key[..<colon]))
+        }
+        for devId in Array(syncOutboxByDevice.keys) where !retained.contains(devId) {
+            syncOutboxByDevice.removeValue(forKey: devId)
+            db.deleteSyncMutations(forDevice: devId)
+        }
+        let filteredAcked = lastAckedMutationIdByDevice.filter { retained.contains($0.key) }
+        if filteredAcked.count != lastAckedMutationIdByDevice.count {
+            lastAckedMutationIdByDevice = filteredAcked
+            db.saveKV(lastAckedMutationIdByDevice, forKey: "last_acked_mutation_by_device")
         }
         let filtered = localTopicPinOverrides.filter { keepKey($0.key) }
         if filtered.count != localTopicPinOverrides.count {
@@ -745,16 +1223,11 @@ extension LeverStore {
         overlay: [String: (status: String, pending: Int)]? = nil
     ) -> (status: String, pending: Int, blocked: Bool) {
         let ov = (overlay ?? activeSessionOverlay(for: deviceId))[session.id]
-        if liveRunsByDevice[deviceId] != nil {
-            let status = ov?.status ?? ""
-            let pending = ov?.pending ?? 0
-            let blocked = pending > 0 || blocksClearingRunStatus(status)
-            return (status, pending, blocked)
-        }
-        let baseStatus = session.activeStatus ?? ""
-        let overlayStatus = ov?.status ?? ""
-        let status = runStatusPriority(overlayStatus) > runStatusPriority(baseStatus) ? overlayStatus : baseStatus
-        let pending = max(session.pendingCount ?? 0, ov?.pending ?? 0)
+        // Always derive live running/pending status from the live overlay rather than
+        // stale persisted `session.activeStatus` on disk, so cold starts on weak
+        // networks never freeze completed sessions as "running" or block clearing.
+        let status = ov?.status ?? ""
+        let pending = ov?.pending ?? 0
         let blocked = pending > 0 || blocksClearingRunStatus(status)
         return (status, pending, blocked)
     }
@@ -778,7 +1251,10 @@ extension LeverStore {
         if isActiveRun {
             return false
         }
-        if session.type == "topic" && isTopicPinned(deviceId: deviceId, session: session) {
+        if session.protectedAttention == true {
+            return false
+        }
+        if isTopicPinned(deviceId: deviceId, session: session) {
             return false
         }
         if isSessionProtectedByWatch(deviceId: deviceId, sessionId: session.id) {
@@ -806,20 +1282,26 @@ extension LeverStore {
                 .map { ($0.id, $0) },
             uniquingKeysWith: { _, new in new }
         )
+        let readRequestedIds = Set(readMarks.map(\.sessionId))
         var skippedActive = 0
         var skippedDraft = 0
         var skippedPinned = 0
         var skippedWatched = 0
+        var skippedProtectedAttention = 0
         let normalized = marks.compactMap { m -> ClearMark? in
             guard !m.sessionId.isEmpty else { return nil }
             let blocked: Bool
             let hasDraft: Bool
             let isPinned: Bool
+            let isProtectedAttention: Bool
             let isWatched = isSessionProtectedByWatch(deviceId: deviceId, sessionId: m.sessionId)
+            let isUnreadNow: Bool
             if let sess = sessionsById[m.sessionId] {
                 blocked = effectiveSessionActiveState(deviceId: deviceId, session: sess, overlay: overlay).blocked
                 hasDraft = hasSessionDraft(deviceId: deviceId, session: sess)
                 isPinned = isTopicPinned(deviceId: deviceId, session: sess)
+                isProtectedAttention = sess.protectedAttention == true
+                isUnreadNow = isSessionUnread(deviceId: deviceId, session: sess)
             } else {
                 if let ov = overlay[m.sessionId] {
                     blocked = ov.pending > 0 || blocksClearingRunStatus(ov.status)
@@ -828,6 +1310,8 @@ extension LeverStore {
                 }
                 hasDraft = hasComposerDraftInput(forKey: topicDraftKey(deviceId: deviceId, topicId: m.sessionId))
                 isPinned = isTopicPinned(deviceId: deviceId, topicId: m.sessionId)
+                isProtectedAttention = false
+                isUnreadNow = readRequestedIds.contains(m.sessionId)
             }
             if isPinned {
                 skippedPinned += 1
@@ -835,6 +1319,10 @@ extension LeverStore {
             }
             if isWatched {
                 skippedWatched += 1
+                return nil
+            }
+            if isProtectedAttention {
+                skippedProtectedAttention += 1
                 return nil
             }
             if blocked {
@@ -845,11 +1333,15 @@ extension LeverStore {
                 skippedDraft += 1
                 return nil
             }
-            return ClearMark(sessionId: m.sessionId, sequence: max(m.sequence, 1))
+            let seq = max(m.sequence, sessionsById[m.sessionId]?.unreadSequence ?? 0, 1)
+            let shouldMarkRead = m.markRead == true || isUnreadNow || readRequestedIds.contains(m.sessionId)
+            return ClearMark(sessionId: m.sessionId, sequence: seq, markRead: shouldMarkRead ? true : nil)
         }
         guard !normalized.isEmpty else {
             if skippedActive > 0 {
                 showBanner(L("运行中的会话或话题暂不支持清理", "Cannot clear running sessions or topics"))
+            } else if skippedProtectedAttention > 0 {
+                showBanner(L("此会话有待处理的决策通知或异常，暂不支持清理", "Cannot clear sessions with unresolved attention items"))
             } else if skippedWatched > 0 {
                 showBanner(L("盯盘中的会话暂不支持清理，请先暂停或停止盯盘", "Sessions with active watches can't be cleared. Pause or stop the watch first."))
             } else if skippedDraft > 0 {
@@ -859,83 +1351,25 @@ extension LeverStore {
             }
             return
         }
-        let allowedSessionIds = Set(normalized.map(\.sessionId))
         Haptics.light()
 
-        // Mark unread idle sessions read atomically so Desktop & Mobile agree on readAndIdle + cleared
-        let filteredReadMarks: [ReadMark] = readMarks.compactMap { mark in
-            guard !mark.sessionId.isEmpty, allowedSessionIds.contains(mark.sessionId) else { return nil }
-            let sess = sessionsById[mark.sessionId]
-            let unreadSeq = sess?.unreadSequence ?? 0
-            let manualSeq = sess?.manualUnreadSequence ?? 0
-            let hasManualUnread = manualSeq > 0 && manualSeq >= unreadSeq
-            let key = "\(deviceId):\(mark.sessionId)"
-            let current = max(sess?.readSequence ?? 0, localReadCursors[key] ?? 0)
-            let targetSeq = max(mark.sequence, hasManualUnread ? max(unreadSeq, 1) : 0)
-            guard targetSeq > 0, (targetSeq > current || hasManualUnread) else { return nil }
-            return ReadMark(sessionId: mark.sessionId, sequence: targetSeq)
-        }
-        if !filteredReadMarks.isEmpty {
-            var clearedManualSessionIds = Set<String>()
-            var readCursorsChanged = false
-            var manualClearsChanged = false
-            for mark in filteredReadMarks {
-                let sess = sessionsById[mark.sessionId]
-                let unreadSeq = sess?.unreadSequence ?? 0
-                let key = "\(deviceId):\(mark.sessionId)"
-                if sess == nil || unreadSeq > 0 {
-                    let cursorTarget = sess != nil ? min(mark.sequence, unreadSeq) : mark.sequence
-                    if cursorTarget > (localReadCursors[key] ?? 0) {
-                        localReadCursors[key] = cursorTarget
-                        readCursorsChanged = true
-                    }
-                }
-                if let manualSeq = sess?.manualUnreadSequence, manualSeq > 0 {
-                    clearedManualSessionIds.insert(mark.sessionId)
-                    if manualSeq > (localManualUnreadClears[key] ?? 0) {
-                        localManualUnreadClears[key] = manualSeq
-                        manualClearsChanged = true
-                    }
-                }
-            }
-            if readCursorsChanged {
-                db.saveKV(localReadCursors, forKey: "read_cursors")
-            }
-            if manualClearsChanged {
-                db.saveKV(localManualUnreadClears, forKey: "manual_unread_clears")
-            }
-            if !clearedManualSessionIds.isEmpty, var indexRecords = indexByDevice[deviceId] {
-                var updatedRecords: [ArchiveRecord] = []
-                for i in indexRecords.indices
-                where indexRecords[i].kind == "session"
-                    && clearedManualSessionIds.contains(indexRecords[i].id)
-                    && indexRecords[i].manualUnreadSequence != nil {
-                    indexRecords[i].manualUnreadSequence = nil
-                    updatedRecords.append(indexRecords[i])
-                }
-                if !updatedRecords.isEmpty {
-                    indexByDevice[deviceId] = indexRecords
-                    db.upsertRecords(scope: "index:\(deviceId)", records: updatedRecords)
-                }
-            }
-        }
-
+        // Enqueue a single atomic clear mutation (carrying markRead when needed) into the
+        // durable SQLite outbox so clear & read can never split or reorder across networks.
         for m in normalized {
-            let key = "\(deviceId):\(m.sessionId)"
-            localClearedCursors[key] = max(localClearedCursors[key] ?? 0, m.sequence)
-            localClearedRestoreBase.removeValue(forKey: key)
+            enqueueSyncMutation(
+                deviceId: deviceId,
+                kind: "clear",
+                sessionId: m.sessionId,
+                sequence: m.sequence,
+                markRead: m.markRead
+            )
         }
-        db.saveKV(localClearedCursors, forKey: "cleared_cursors")
-        db.saveKV(localClearedRestoreBase, forKey: "cleared_restore_base")
         invalidateDerivedProjections(deviceId: deviceId)
         guard isPaired else { return }
-        let clearPayload = ClearSyncRequest(deviceId: deviceId, items: normalized)
-        let readPayload = filteredReadMarks.isEmpty ? nil : ReadSyncRequest(deviceId: deviceId, items: filteredReadMarks)
-        Task {
-            if let readPayload {
-                await syncReadMarks(deviceId: deviceId, payload: readPayload)
-            }
-            await syncClearMarks(deviceId: deviceId, payload: clearPayload)
+        let revision = workspaceRevision
+        Task { [weak self] in
+            guard let self, self.workspaceRevision == revision else { return }
+            await self.flushSyncOutbox(deviceId: deviceId)
         }
     }
 
@@ -996,27 +1430,16 @@ extension LeverStore {
         let ids = sessionIds.filter { !$0.isEmpty }
         guard !ids.isEmpty else { return }
         Haptics.light()
-        let serverBySession = Dictionary(
-            mergedIndex(for: deviceId)
-                .filter { $0.kind == "session" }
-                .map { ($0.id, $0.clearedSequence ?? 0) },
-            uniquingKeysWith: max
-        )
-        let marks = ids.map { ClearMark(sessionId: $0, sequence: 0) }
         for id in ids {
-            let key = "\(deviceId):\(id)"
-            let currentServer = serverBySession[id] ?? 0
-            localClearedCursors[key] = 0
-            localClearedRestoreBase[key] = currentServer
+            enqueueSyncMutation(deviceId: deviceId, kind: "restore", sessionId: id, sequence: 0)
         }
-        db.saveKV(localClearedCursors, forKey: "cleared_cursors")
-        db.saveKV(localClearedRestoreBase, forKey: "cleared_restore_base")
         invalidateDerivedProjections(deviceId: deviceId)
         if let banner { showBanner(banner) }
         guard isPaired else { return }
-        let payload = ClearSyncRequest(deviceId: deviceId, items: marks)
-        Task {
-            await syncClearMarks(deviceId: deviceId, payload: payload)
+        let revision = workspaceRevision
+        Task { [weak self] in
+            guard let self, self.workspaceRevision == revision else { return }
+            await self.flushSyncOutbox(deviceId: deviceId)
         }
     }
 
@@ -1025,9 +1448,7 @@ extension LeverStore {
         for rec in mergedIndex(for: deviceId)
         where rec.kind == "session" && rec.chatId == chatId && rec.type == "main" {
             let unreadSeq = rec.unreadSequence ?? 0
-            let serverRead = rec.readSequence ?? 0
-            let key = "\(deviceId):\(rec.id)"
-            let effectiveRead = max(serverRead, localReadCursors[key] ?? 0)
+            let effectiveRead = effectiveReadCursor(deviceId: deviceId, session: rec)
             if unreadSeq > effectiveRead {
                 return unreadSeq
             }
@@ -1037,16 +1458,9 @@ extension LeverStore {
 
     func markSessionsRead(deviceId: String, marks: [ReadMark], banner: String? = nil, forceSync: Bool = false) {
         var sessionById: [String: ArchiveRecord] = [:]
-        var serverReadBySession: [String: Int64] = [:]
         var chatIdBySession: [String: String] = [:]
         for rec in mergedIndex(for: deviceId) where rec.kind == "session" {
             sessionById[rec.id] = rec
-            let readSeq = rec.readSequence ?? 0
-            if let prev = serverReadBySession[rec.id] {
-                if readSeq > prev { serverReadBySession[rec.id] = readSeq }
-            } else {
-                serverReadBySession[rec.id] = readSeq
-            }
             if let cid = rec.chatId, !cid.isEmpty {
                 chatIdBySession[rec.id] = cid
             }
@@ -1055,13 +1469,10 @@ extension LeverStore {
             guard !mark.sessionId.isEmpty else { return nil }
             let sess = sessionById[mark.sessionId]
             let unreadSeq = sess?.unreadSequence ?? 0
-            let manualSeq = sess?.manualUnreadSequence ?? 0
+            let manualSeq = sess.map { effectiveManualUnreadSequence(deviceId: deviceId, session: $0) } ?? 0
             let hasManualUnread = manualSeq > 0 && manualSeq >= unreadSeq
-            let key = "\(deviceId):\(mark.sessionId)"
-            let current = max(
-                serverReadBySession[mark.sessionId] ?? 0,
-                localReadCursors[key] ?? 0
-            )
+            let current = sess.map { effectiveReadCursor(deviceId: deviceId, session: $0) }
+                ?? effectiveReadCursor(deviceId: deviceId, sessionId: mark.sessionId)
             let targetSeq = max(mark.sequence, hasManualUnread ? max(unreadSeq, 1) : 0)
             guard targetSeq > 0, (targetSeq > current || hasManualUnread || forceSync) else { return nil }
             return ReadMark(sessionId: mark.sessionId, sequence: targetSeq)
@@ -1070,51 +1481,15 @@ extension LeverStore {
 
         var affectedChatIds = Set<String>()
         var hasUnresolvedChat = false
-        var clearedManualSessionIds = Set<String>()
-        var readCursorsChanged = false
-        var manualClearsChanged = false
         for mark in filtered {
-            let key = "\(deviceId):\(mark.sessionId)"
             let sess = sessionById[mark.sessionId]
             let unreadSeq = sess?.unreadSequence ?? 0
-            if sess == nil || unreadSeq > 0 {
-                let cursorTarget = sess != nil ? min(mark.sequence, unreadSeq) : mark.sequence
-                if cursorTarget > (localReadCursors[key] ?? 0) {
-                    localReadCursors[key] = cursorTarget
-                    readCursorsChanged = true
-                }
-            }
-            if let manualSeq = sess?.manualUnreadSequence, manualSeq > 0 {
-                clearedManualSessionIds.insert(mark.sessionId)
-                if manualSeq > (localManualUnreadClears[key] ?? 0) {
-                    localManualUnreadClears[key] = manualSeq
-                    manualClearsChanged = true
-                }
-            }
+            let target = (sess != nil && unreadSeq > 0) ? min(mark.sequence, unreadSeq) : mark.sequence
+            enqueueSyncMutation(deviceId: deviceId, kind: "read", sessionId: mark.sessionId, sequence: max(target, 1))
             if let cid = chatIdBySession[mark.sessionId] {
                 affectedChatIds.insert(cid)
             } else {
                 hasUnresolvedChat = true
-            }
-        }
-        if readCursorsChanged {
-            db.saveKV(localReadCursors, forKey: "read_cursors")
-        }
-        if manualClearsChanged {
-            db.saveKV(localManualUnreadClears, forKey: "manual_unread_clears")
-        }
-        if !clearedManualSessionIds.isEmpty, var indexRecords = indexByDevice[deviceId] {
-            var updatedRecords: [ArchiveRecord] = []
-            for i in indexRecords.indices
-            where indexRecords[i].kind == "session"
-                && clearedManualSessionIds.contains(indexRecords[i].id)
-                && indexRecords[i].manualUnreadSequence != nil {
-                indexRecords[i].manualUnreadSequence = nil
-                updatedRecords.append(indexRecords[i])
-            }
-            if !updatedRecords.isEmpty {
-                indexByDevice[deviceId] = indexRecords
-                db.upsertRecords(scope: "index:\(deviceId)", records: updatedRecords)
             }
         }
         invalidateDerivedProjections(
@@ -1127,9 +1502,10 @@ extension LeverStore {
         }
 
         guard isPaired else { return }
-        let payload = ReadSyncRequest(deviceId: deviceId, items: filtered)
-        Task {
-            await syncReadMarks(deviceId: deviceId, payload: payload)
+        let revision = workspaceRevision
+        Task { [weak self] in
+            guard let self, self.workspaceRevision == revision else { return }
+            await self.flushSyncOutbox(deviceId: deviceId)
         }
     }
 
@@ -1176,7 +1552,7 @@ extension LeverStore {
         }
     }
 
-    func flushPendingStateSync(spacePath sPath: String) async {
+    func flushLegacyPendingState() async {
         let readSnapshot = pendingReadSyncByDevice
         for (deviceId, marksMap) in readSnapshot where !marksMap.isEmpty {
             let items = marksMap.map { ReadMark(sessionId: $0.key, sequence: $0.value) }
@@ -1240,7 +1616,7 @@ extension LeverStore {
         markSessionsRead(
             deviceId: row.device.id,
             marks: row.unreadSessionMarks,
-            banner: L("「\(row.name)」已标为已读并同步到桌面", "Marked \(row.name) as read and synced to Desktop")
+            banner: L("「\(row.name)」已标为已读", "Marked \(row.name) as read")
         )
     }
 
@@ -1264,9 +1640,9 @@ extension LeverStore {
         if let included = includedDeviceIds, included.count == 1,
            let onlyId = included.first,
            let name = hostDevices.first(where: { $0.id == onlyId })?.name {
-            showBanner(L("「\(name)」已全部标为已读并同步至桌面", "Marked all in \(name) as read and synced to Desktop"))
+            showBanner(L("「\(name)」已全部标为已读", "Marked all in \(name) as read"))
         } else {
-            showBanner(L("全部已读状态已同步至桌面", "All read states synced to Desktop"))
+            showBanner(L("已全部标为已读", "Marked all as read"))
         }
     }
 

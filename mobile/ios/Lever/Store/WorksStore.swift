@@ -581,6 +581,7 @@ final class WorksStore {
     @ObservationIgnored private var sessionWatchesByDeviceCache: [String: (rev: Int, map: [String: [Automation]])] = [:]
     @ObservationIgnored private var sortedRunsCache: (rev: Int, hostCount: Int, runs: [(device: String, run: AutomationRun)])?
     @ObservationIgnored private var pendingRequestCache: (dataVersion: Int, attentionVersion: Int, reqRev: Int, map: [String: ArchiveRecord])?
+    @ObservationIgnored private var draftCountCache: (device: String, markdown: String, count: Int)?
     @ObservationIgnored private var noteTextCache: [String: (sig: String, plainText: String)] = [:]
     @ObservationIgnored private var lastReminderFingerprint: String? = nil
 
@@ -888,6 +889,7 @@ final class WorksStore {
         localSaveGenerationByKey = localSaveGenerationByKey.filter { keepComposite($0.key) }
         pendingRemoteCheckVersions = pendingRemoteCheckVersions.filter { keepComposite($0.key) }
         indexedNoteMeta = indexedNoteMeta.filter { keepComposite($0.key) }
+        draftCountCache = nil
         noteTextCache = noteTextCache.filter { keepComposite($0.key) }
         inFlightRunRequestKeys = inFlightRunRequestKeys.filter { keepComposite($0) }
 
@@ -4300,7 +4302,7 @@ final class WorksStore {
         let isPinned = store.isTopicPinned(deviceId: deviceId, session: sess)
         let unreadSeq = sess.unreadSequence ?? 0
         let effectiveCleared = store.effectiveClearedCursor(deviceId: deviceId, session: sess)
-        let hasLocalCleared = store.localClearedCursors["\(deviceId):\(sessionId)"] != nil
+        let hasLocalCleared = store.hasPendingClearOverride(deviceId: deviceId, sessionId: sessionId)
         let isCleared = !isPinned && ((effectiveCleared > 0 && unreadSeq <= effectiveCleared) || (!hasLocalCleared && serverCleared))
         let effectiveRead = store.effectiveReadCursor(deviceId: deviceId, session: sess)
         let isExplicitlyRead = (effectiveRead > 0 && effectiveRead >= unreadSeq) || (unreadSeq == 0 && serverRead)
@@ -4745,6 +4747,18 @@ final class WorksStore {
         let key = Self.key(device, noteId)
         if drafts[key] != nil || notes[key] != nil { return }
         _ = await note(device, noteId)
+    }
+
+    // The badge does not depend on session ranking. Read the live note first
+    // so edits and changes of the default note still invalidate the view.
+    func inputDraftCount(for device: String) -> Int {
+        guard let markdown = draftNoteMarkdown(for: device), !markdown.isEmpty else { return 0 }
+        if let hit = draftCountCache, hit.device == device, hit.markdown == markdown {
+            return hit.count
+        }
+        let count = Self.parseInputDraftMarkdown(markdown).count
+        draftCountCache = (device, markdown, count)
+        return count
     }
 
     func parsedInputDrafts(

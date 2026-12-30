@@ -736,25 +736,55 @@ extension LeverStore {
         )
     }
 
-    private func matchesMentionQuery(name: String, description: String, query q: String) -> Bool {
-        guard !q.isEmpty else { return true }
-        let lowerName = name.lowercased()
-        let lowerDesc = description.lowercased()
-        if lowerName.contains(q) || lowerDesc.contains(q) {
-            return true
+    func fetchSecretProviders(deviceId: String) async -> SecretProvidersResponse? {
+        guard let sPath = spacePath, hasNativeOwner(deviceId) else { return nil }
+        return try? await bridge.request("GET", path: "\(sPath)/nodes/\(deviceId)/settings/secrets")
+    }
+
+    func createEphemeralSecret(
+        deviceId: String,
+        chatId: String?,
+        sessionId: String?,
+        name: String?,
+        source: String?,
+        value: String
+    ) async throws -> MessageReference {
+        guard let sPath = spacePath, hasNativeOwner(deviceId) else {
+            throw LeverCoreError.message(L("安全凭据需在线直传宿主机，当前未连接到宿主机", "Secrets require an online connection to the host"))
         }
-        let compactQ = q.components(separatedBy: .whitespacesAndNewlines).joined()
-        if !compactQ.isEmpty {
-            let compactName = lowerName.components(separatedBy: .whitespacesAndNewlines).joined()
-            let compactDesc = lowerDesc.components(separatedBy: .whitespacesAndNewlines).joined()
-            if compactName.contains(compactQ) || compactDesc.contains(compactQ) {
-                return true
-            }
+        if devices.first(where: { $0.id == deviceId })?.online == false {
+            throw LeverCoreError.message(L("宿主机离线，安全凭据暂不支持离线排队", "Host is offline; new secrets cannot be queued offline"))
         }
-        let tokens = q.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        return tokens.count > 1 && tokens.allSatisfy { token in
-            lowerName.contains(token) || lowerDesc.contains(token)
+        let body = CreateEphemeralSecretRequest(
+            chatId: chatId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? chatId : nil,
+            sessionId: sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? sessionId : nil,
+            name: name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? name : nil,
+            source: source,
+            value: value
+        )
+        return try await bridge.request(
+            "POST",
+            path: "\(sPath)/nodes/\(deviceId)/secrets/ephemeral",
+            body: body
+        )
+    }
+
+    func revokeStagedSecret(deviceId: String, secretId: String) async {
+        guard let sPath = spacePath, hasNativeOwner(deviceId), !secretId.isEmpty else { return }
+        _ = try? await bridge.requestVoid(
+            "DELETE",
+            path: "\(sPath)/nodes/\(deviceId)/secrets/ephemeral/\(urlEncode(secretId))"
+        )
+    }
+
+    func revokeSessionSecret(deviceId: String, sessionId: String, secretId: String) async throws {
+        guard let sPath = spacePath, hasNativeOwner(deviceId), !sessionId.isEmpty, !secretId.isEmpty else {
+            throw LeverCoreError.message(L("尚未连接宿主机", "Host not connected"))
         }
+        try await bridge.requestVoid(
+            "DELETE",
+            path: "\(sPath)/nodes/\(deviceId)/sessions/\(urlEncode(sessionId))/secrets/\(urlEncode(secretId))"
+        )
     }
 
     /// Returns grouped `@` mention candidates (Topics, Chats, Agents) for live Composer suggestions.
@@ -765,6 +795,27 @@ extension LeverStore {
         query rawQuery: String
     ) -> [(label: String, items: [MentionCandidate])] {
         let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let compactQ = q.components(separatedBy: .whitespacesAndNewlines).joined()
+        let tokens = q.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        func matchesMentionQuery(name: String, description: String) -> Bool {
+            guard !q.isEmpty else { return true }
+            let lowerName = name.lowercased()
+            let lowerDesc = description.lowercased()
+            if lowerName.contains(q) || lowerDesc.contains(q) {
+                return true
+            }
+            if !compactQ.isEmpty {
+                let compactName = lowerName.components(separatedBy: .whitespacesAndNewlines).joined()
+                let compactDesc = lowerDesc.components(separatedBy: .whitespacesAndNewlines).joined()
+                if compactName.contains(compactQ) || compactDesc.contains(compactQ) {
+                    return true
+                }
+            }
+            return tokens.count > 1 && tokens.allSatisfy { token in
+                lowerName.contains(token) || lowerDesc.contains(token)
+            }
+        }
+
         let records = mergedIndex(for: deviceId)
 
         var agentsById: [String: String] = [:]
@@ -780,13 +831,12 @@ extension LeverStore {
             guard let cid = sess.chatId, let chat = chatsById[cid] else { continue }
             let agentName = sess.agentId.flatMap { agentsById[$0] } ?? chat.agentId.flatMap { agentsById[$0] } ?? ""
             let chatTitle = (chat.title?.isEmpty == false) ? chat.title! : L("主对话", "Main Chat")
-            let activity = sess.latestSessionActivity
-            let t = activity.timestamp
             if sess.type == "topic" {
                 let title = (sess.title?.isEmpty == false) ? sess.title! : L("独立话题", "Topic")
                 let desc = [agentName, chatTitle].filter { !$0.isEmpty }.joined(separator: " · ")
-                if matchesMentionQuery(name: title, description: desc, query: q) {
-                    topicRefs.append((t, MentionCandidate(
+                if matchesMentionQuery(name: title, description: desc) {
+                    let activity = sess.latestSessionActivity
+                    topicRefs.append((activity.timestamp, MentionCandidate(
                         reference: MessageReference(
                             kind: "topic", name: title, refId: sess.id, path: nil,
                             provider: nil, description: desc, argumentHint: nil, start: nil, end: nil
@@ -796,8 +846,9 @@ extension LeverStore {
                 }
             } else if sess.type == "main" {
                 let desc = [agentName, L("主对话", "Main Chat")].filter { !$0.isEmpty }.joined(separator: " · ")
-                if matchesMentionQuery(name: chatTitle, description: desc, query: q) {
-                    chatRefs.append((t, MentionCandidate(
+                if matchesMentionQuery(name: chatTitle, description: desc) {
+                    let activity = sess.latestSessionActivity
+                    chatRefs.append((activity.timestamp, MentionCandidate(
                         reference: MessageReference(
                             kind: "chat", name: chatTitle, refId: sess.id, path: nil,
                             provider: nil, description: desc, argumentHint: nil, start: nil, end: nil
@@ -823,7 +874,7 @@ extension LeverStore {
                 }
                 let name = (r.title?.isEmpty == false) ? r.title! : r.id
                 let desc = r.description ?? r.model ?? ""
-                if matchesMentionQuery(name: name, description: desc, query: q) {
+                if matchesMentionQuery(name: name, description: desc) {
                     agentRefs.append(MentionCandidate(
                         reference: MessageReference(
                             kind: "agent", name: name, refId: r.id, path: nil,
@@ -846,7 +897,7 @@ extension LeverStore {
                     guard seenRemote.insert(remoteKey).inserted else { continue }
                     let descParts = [target.deviceName, target.description ?? target.model ?? ""].filter { !$0.isEmpty }
                     let desc = descParts.joined(separator: " · ")
-                    if matchesMentionQuery(name: target.name, description: desc, query: q) {
+                    if matchesMentionQuery(name: target.name, description: desc) {
                         agentRefs.append(MentionCandidate(
                             reference: MessageReference(
                                 kind: "agent",
@@ -877,7 +928,7 @@ extension LeverStore {
                         guard seenRemote.insert(remoteKey).inserted else { continue }
                         let name = (r.title?.isEmpty == false) ? r.title! : r.id
                         let desc = [otherHost.name, r.description ?? r.model ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
-                        if matchesMentionQuery(name: name, description: desc, query: q) {
+                        if matchesMentionQuery(name: name, description: desc) {
                             agentRefs.append(MentionCandidate(
                                 reference: MessageReference(
                                     kind: "agent",
@@ -1820,9 +1871,23 @@ extension LeverStore {
         let runs = overviewRunsByDevice[deviceId] ?? []
         guard !runs.isEmpty else { return [] }
         let index = mergedIndex(for: deviceId)
-        let agentsById = Dictionary(index.filter { $0.kind == "agent" }.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        let chatsById = Dictionary(index.filter { $0.kind == "chat" }.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        let sessionsById = Dictionary(index.filter { $0.kind == "session" }.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        // Only index records referenced by live runs. Keep offsets instead of
+        // copying complete archive records for every chat and session.
+        let agentIDs = Set(runs.compactMap(\.agentId))
+        let chatIDs = Set(runs.compactMap(\.chatId))
+        let sessionIDs = Set(runs.compactMap(\.sessionId))
+        var agentsById: [String: Int] = [:]
+        var chatsById: [String: Int] = [:]
+        var sessionsById: [String: Int] = [:]
+        for i in index.indices {
+            let id = index[i].id
+            switch index[i].kind {
+            case "agent" where agentIDs.contains(id): agentsById[id] = i
+            case "chat" where chatIDs.contains(id): chatsById[id] = i
+            case "session" where sessionIDs.contains(id): sessionsById[id] = i
+            default: break
+            }
+        }
         let pausedSessions = Set(runs.filter { $0.status == "paused" }.compactMap(\.sessionId))
 
         var excludedRuns = Set<String>()
@@ -1852,9 +1917,9 @@ extension LeverStore {
             if excludedRuns.contains(run.id) { continue }
             if let excludeSessionId, !excludeSessionId.isEmpty, run.sessionId == excludeSessionId { continue }
 
-            let agent = run.agentId.flatMap { agentsById[$0] }
-            let chat = run.chatId.flatMap { chatsById[$0] }
-            let session = run.sessionId.flatMap { sessionsById[$0] }
+            let agent = run.agentId.flatMap { agentsById[$0] }.map { index[$0] }
+            let chat = run.chatId.flatMap { chatsById[$0] }.map { index[$0] }
+            let session = run.sessionId.flatMap { sessionsById[$0] }.map { index[$0] }
             let runPaths: [String] = {
                 if let sp = run.scopePaths, !sp.isEmpty { return sp }
                 return (agent?.workspaceRoots ?? []).map(\.path)
@@ -2165,8 +2230,18 @@ extension LeverStore {
             selection: nil,
             answer: nil
         )
-        let _: InboxItem = try await submit(intent, space: sPath)
-        Haptics.medium()
+        do {
+            _ = try await submit(intent, space: sPath)
+            Haptics.medium()
+        } catch LeverCoreError.connectionLost where kind == "stop" && !Task.isCancelled {
+            // submit already checked the receipt. Refresh without resending the command.
+            refreshAfterRunAction(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, runId: runId)
+            throw LeverCoreError.message(L("暂时无法确认任务是否已停止，正在同步状态", "Stop unconfirmed. Refreshing task status…"))
+        }
+        refreshAfterRunAction(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, runId: runId)
+    }
+
+    private func refreshAfterRunAction(deviceId: String, chatId: String, isPrivate: Bool, runId: String) {
         Task { [weak self] in
             guard let self else { return }
             await self.refreshTargetConversationAfterAction(

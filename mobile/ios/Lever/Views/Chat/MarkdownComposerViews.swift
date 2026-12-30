@@ -489,28 +489,49 @@ enum MarkdownSyntaxStyler {
     /// Applies lossless attribute-only Markdown syntax styling to `textView.textStorage`.
     /// Must only be called when `textView.markedTextRange == nil`.
     @MainActor
-    static func apply(to textView: UITextView, lineSpacing: CGFloat) {
+    static func apply(to textView: LeverMarkdownUITextView, lineSpacing: CGFloat, incremental: Bool = false) {
         guard textView.markedTextRange == nil else { return }
         let storage = textView.textStorage
         let fullLen = storage.length
         let base = baseAttributes(lineSpacing: lineSpacing)
 
+        let ns = storage.string as NSString
+        let fullRange = NSRange(location: 0, length: fullLen)
+        var range = fullRange
+        // Only fences carry state across lines. An edit after the last closed
+        // fence can be styled locally unless it introduces a new fence.
+        if incremental, fullLen <= maxHighlightLength,
+           let localStart = textView.lineLocalStart,
+           let edit = textView.pendingCharacterEdit, NSMaxRange(edit) <= fullLen {
+            // Include both sides of inserted/deleted line breaks, including CRLF.
+            let start = max(0, edit.location - 1)
+            let end = min(fullLen, NSMaxRange(edit) + 1)
+            let lines = ns.lineRange(for: NSRange(location: start, length: end - start))
+            if lines.location >= localStart,
+               ns.range(of: "```", options: .literal, range: lines).location == NSNotFound,
+               ns.range(of: "~~~", options: .literal, range: lines).location == NSNotFound {
+                range = lines
+            }
+        }
+        textView.pendingCharacterEdit = nil
+        if range == fullRange {
+            textView.lineLocalStart = fullLen <= maxHighlightLength ? 0 : nil
+        }
         guard fullLen > 0 else {
             textView.typingAttributes = base
             return
         }
 
-        let ns = storage.string as NSString
         storage.beginEditing()
-        storage.setAttributes(base, range: NSRange(location: 0, length: fullLen))
+        storage.setAttributes(base, range: range)
 
         if fullLen <= maxHighlightLength {
             var inFence = false
             var fenceChar: unichar = 0
             var fenceLen = 0
-            var pos = 0
+            var pos = range.location
 
-            while pos < fullLen {
+            while pos < NSMaxRange(range) {
                 let rawLineRange = ns.lineRange(for: NSRange(location: pos, length: 0))
                 let trimmedLen: Int = {
                     var l = rawLineRange.length
@@ -529,6 +550,7 @@ enum MarkdownSyntaxStyler {
                     let ch = (marker as NSString).character(at: 0)
                     if !inFence {
                         inFence = true
+                        textView.lineLocalStart = nil
                         fenceChar = ch
                         fenceLen = marker.count
                         storage.addAttributes([
@@ -539,6 +561,7 @@ enum MarkdownSyntaxStyler {
                               (lineText as NSString).substring(from: NSMaxRange(fenceMatch.range(at: 1)))
                                 .trimmingCharacters(in: .whitespaces).isEmpty {
                         inFence = false
+                        textView.lineLocalStart = NSMaxRange(rawLineRange)
                         fenceChar = 0
                         fenceLen = 0
                         storage.addAttributes([
@@ -572,6 +595,8 @@ enum MarkdownSyntaxStyler {
         storage.endEditing()
         textView.typingAttributes = base
     }
+
+    private static let inlineMarkers = CharacterSet(charactersIn: "`*_[~@$")
 
     private static func styleLine(_ line: String, at offset: Int, in storage: NSTextStorage) {
         let nsLine = line as NSString
@@ -629,6 +654,7 @@ enum MarkdownSyntaxStyler {
             ], range: shifted(m.range(at: 1)))
         }
 
+        guard nsLine.rangeOfCharacter(from: inlineMarkers).location != NSNotFound else { return }
         // Inline code spans take precedence so markdown punctuation inside code is untouched.
         var codeRanges: [NSRange] = []
         for m in inlineCodeRegex.matches(in: line, range: full) {
@@ -736,7 +762,18 @@ final class MarkdownEditorController {
 
 // MARK: - Native UIKit Markdown UITextView (CJK IME Safe + Auto-Grow + Live Highlight)
 
-final class LeverMarkdownUITextView: UITextView {
+final class LeverMarkdownUITextView: UITextView, NSTextStorageDelegate {
+    fileprivate var pendingCharacterEdit: NSRange?
+    fileprivate var lineLocalStart: Int?
+
+    func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorage.EditActions,
+                     range editedRange: NSRange, changeInLength delta: Int) {
+        guard editedMask.contains(.editedCharacters) else { return }
+        // Multiple edits (e.g. IME composition) may use different coordinates.
+        if pendingCharacterEdit != nil { lineLocalStart = nil }
+        pendingCharacterEdit = editedRange
+    }
+
     let placeholderLabel = UILabel()
     var lineSpacing: CGFloat = 2
     var isExpandedMode: Bool = false
@@ -755,6 +792,7 @@ final class LeverMarkdownUITextView: UITextView {
     private func configure() {
         backgroundColor = .clear
         font = UIFont.systemFont(ofSize: 15)
+        if textStorage.delegate == nil { textStorage.delegate = self }
         textContainer.lineFragmentPadding = 0
         smartQuotesType = .no
         smartDashesType = .no
@@ -1031,7 +1069,7 @@ struct MarkdownComposerTextView: UIViewRepresentable {
 
             let latest = textView.text ?? ""
             if textView.markedTextRange == nil {
-                MarkdownSyntaxStyler.apply(to: markdownView, lineSpacing: markdownView.lineSpacing)
+                MarkdownSyntaxStyler.apply(to: markdownView, lineSpacing: markdownView.lineSpacing, incremental: !needsStylingAfterComposition)
                 needsStylingAfterComposition = false
             } else {
                 needsStylingAfterComposition = true

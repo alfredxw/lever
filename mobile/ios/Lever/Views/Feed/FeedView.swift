@@ -528,6 +528,7 @@ struct FeedView: View {
                     .padding(.vertical, 3.5)
                     .background(LeverTheme.surfaceInset)
                     .clipShape(Capsule())
+                    .layoutPriority(-1)
 
                 Spacer(minLength: 4)
 
@@ -542,7 +543,7 @@ struct FeedView: View {
     @ViewBuilder
     private var reorderHeaderActions: some View {
         if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: 8) {
+            LiquidGlassGroup(spacing: 8) {
                 HStack(spacing: 8) {
                     deviceMenu
 
@@ -555,21 +556,16 @@ struct FeedView: View {
                             .glassEffect(.regular.interactive(), in: Circle())
                     }
 
-                    Button {
-                        Haptics.light()
+                    LiquidGlassIconButton(
+                        systemImage: "checkmark",
+                        accessibilityLabel: L("完成", "Done"),
+                        size: 36,
+                        activeTint: LeverTheme.inkPrimary
+                    ) {
                         withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
                             isReordering = false
                         }
-                    } label: {
-                        Text(L("完成", "Done"))
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(LeverTheme.surface)
-                            .padding(.horizontal, 14)
-                            .frame(height: 36)
-                            .contentShape(Capsule())
-                            .glassEffect(.regular.tint(LeverTheme.inkPrimary).interactive(), in: Capsule())
                     }
-                    .buttonStyle(.plain)
                 }
             }
         } else {
@@ -585,21 +581,16 @@ struct FeedView: View {
                         .clipShape(Circle())
                 }
 
-                Button {
-                    Haptics.light()
+                LiquidGlassIconButton(
+                    systemImage: "checkmark",
+                    accessibilityLabel: L("完成", "Done"),
+                    size: 32,
+                    activeTint: LeverTheme.inkPrimary
+                ) {
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
                         isReordering = false
                     }
-                } label: {
-                    Text(L("完成", "Done"))
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(LeverTheme.surface)
-                        .padding(.horizontal, 13)
-                        .frame(height: 32)
-                        .background(LeverTheme.inkPrimary)
-                        .clipShape(Capsule())
                 }
-                .buttonStyle(.plain)
             }
         }
     }
