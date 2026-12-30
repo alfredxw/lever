@@ -206,11 +206,11 @@ test("Cmd/Ctrl+F searches inline in Chat and Topic while Cmd/Ctrl+K opens global
     await page.keyboard.press("Escape");
     await expect(inlineTopicFind).toHaveCount(0);
     await page.locator(".topic-collapse").first().click();
-    await expect(page.locator(".chat-topic-view")).toHaveCount(0);
+    await expect(page.locator(".chat-topic-view:visible")).toHaveCount(0);
 
     // 7. Open standalone Topic tab and verify Cmd/Ctrl+F searches ONLY inside that topic.
     await page.locator(".topic-thread .topic-reply-button").first().click();
-    await expect(page.locator(".topic-conversation")).toBeVisible();
+    await expect(page.locator(".topic-conversation:visible")).toBeVisible();
 
     await page.keyboard.press(findShortcut);
     const topicFind = page.getByRole("searchbox", {

@@ -55,6 +55,7 @@ import {
   optimisticRunId,
   removeOptimisticRunFromCaches,
   seedOptimisticRunInCaches,
+  seedOptimisticSteerInCaches,
   seedSentRunInCaches,
 } from "@/api/sendCache";
 import { canWriteHostNotes, useHost } from "@/api/hostContext";
@@ -73,6 +74,7 @@ import type {
   ContextResetResult,
   Overview,
   Profile,
+  Reference,
   Run,
   RunDependency,
   Selection,
@@ -99,6 +101,9 @@ import {
 import { useImagePreview } from "./ImagePreview";
 import { ModelPicker } from "./ModelPicker";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
+import { PendingSecretsBar, SecretDialog } from "./SecretDialog";
+import type { PendingSecret } from "./secretDetection";
+import { useSecretProviders } from "@/features/settings/SecretsSettings";
 import {
   extractSideCommand,
   type ComposerBrowser,
@@ -117,6 +122,7 @@ import { ComposerContext, KeepConversationOpen } from "./ComposerContext";
 import {
   clearSubmission,
   hasInput as hasDraftInput,
+  isComparisonInput,
   readSavedComparisonMode,
   recoverTopicLauncherDraft,
   readSubmission,
@@ -222,6 +228,7 @@ import {
 } from "@/features/tasks/useTaskNote";
 
 const MotionInputGroupButton = motion.create(InputGroupButton);
+const emptySubmittedPrompt = textPrompt("");
 
 const followUpActions = {
   queue: { label: "queue.add", shortLabel: "queue.queueLabel", Icon: ListPlus },
@@ -262,6 +269,7 @@ type ComposerProps = {
   defaultToMain?: boolean;
   newSessionOnly?: boolean;
   draftKeyOverride?: string;
+  renderedTopicCommandId?: string;
   topicLauncher?: { topicId: string };
   newTopicToggle?: TopicLauncherToggle;
   topicZoom?: TopicZoom;
@@ -344,6 +352,7 @@ export function areComposerPropsEqual(
     prev.defaultToMain === next.defaultToMain &&
     prev.newSessionOnly === next.newSessionOnly &&
     prev.draftKeyOverride === next.draftKeyOverride &&
+    prev.renderedTopicCommandId === next.renderedTopicCommandId &&
     prev.topicLauncher?.topicId === next.topicLauncher?.topicId &&
     shallowEqualRecord(prev.topicZoom, next.topicZoom) &&
     (prev.newTopicToggle === next.newTopicToggle ||
@@ -379,6 +388,7 @@ export const Composer = memo(function Composer({
   defaultToMain,
   newSessionOnly,
   draftKeyOverride,
+  renderedTopicCommandId,
   topicLauncher,
   newTopicToggle,
   topicZoom,
@@ -409,11 +419,13 @@ export const Composer = memo(function Composer({
     if (!reply && !fixedSession && !newSessionOnly && !draftAgentId)
       recoverTopicLauncherDraft(chatId, scope);
   }, [chatId, draftAgentId, fixedSession, newSessionOnly, reply, scope]);
-  const sending = useIsMutating({ mutationKey: ["message", key] }) > 0;
+  const [stagingSecrets, setStagingSecrets] = useState(false);
+  const sending =
+    useIsMutating({ mutationKey: ["message", key] }) > 0 || stagingSecrets;
   const [draft, setDraft] = useComposerDraft(draftKey, defaultToMain);
   const preferences = useRuntimePreferences(agentId);
   const pending = readSubmission(draftKey);
-  const prompt = serializePrompt(draft.content);
+  const prompt = useMemo(() => serializePrompt(draft.content), [draft.content]);
   const launchTopic = !!topicLauncher && !draft.editing && !pending;
   const canStartSide = Boolean(
     hasHistory &&
@@ -507,6 +519,16 @@ export const Composer = memo(function Composer({
   const replaceRunId = draft.editing?.sent ? draft.editing.runId : undefined;
   const editingSent = !!replaceRunId;
   const [modelOpen, setModelOpen] = useState(false);
+  const [secretDialogOpen, setSecretDialogOpen] = useState(false);
+  const [pendingSecrets, setPendingSecrets] = useState<PendingSecret[]>([]);
+  const secretProvidersQuery = useSecretProviders(secretDialogOpen);
+  const onePasswordEnabled = Boolean(
+    secretProvidersQuery.data?.config.onePassword?.enabled &&
+      secretProvidersQuery.data?.onePassword?.cliInstalled,
+  );
+  useEffect(() => {
+    setPendingSecrets([]);
+  }, [draftKey]);
   const [modelFocus, setModelFocus] = useState<"search" | "effort">("search");
   const [permissionOpen, setPermissionOpen] = useState(false);
   const [actionMenu, setActionMenu] = useState<ComposerBrowser | null>(null);
@@ -773,10 +795,7 @@ export const Composer = memo(function Composer({
   const inputProvider = (
     comparisonSlots ? comparisonOwnerSelection : selection
   ).provider;
-  const pendingComparison =
-    pending && ("contenders" in pending || "agentIds" in pending)
-      ? (pending as ComparisonInput)
-      : undefined;
+  const pendingComparison = isComparisonInput(pending) ? pending : undefined;
   const comparisonLookup = useComparisonModels(
     agents,
     comparisonSlots,
@@ -885,7 +904,10 @@ export const Composer = memo(function Composer({
       string,
       Pick<RunDependency, "runId" | "title" | "status" | "blocked">
     >();
+    if (!afterRunIds?.length) return map;
+    const selected = new Set(afterRunIds);
     for (const run of overview.data?.runs ?? []) {
+      if (!selected.has(run.id)) continue;
       map.set(run.id, {
         runId: run.id,
         title: runDisplayTitle(run, overview.data),
@@ -894,6 +916,7 @@ export const Composer = memo(function Composer({
       });
     }
     for (const item of waitCandidates) {
+      if (!selected.has(item.run.id)) continue;
       map.set(item.run.id, {
         runId: item.run.id,
         title: item.title,
@@ -913,7 +936,7 @@ export const Composer = memo(function Composer({
       }
     }
     return map;
-  }, [waitCandidates, missingAfterIds, resolvedMissing, overview.data]);
+  }, [afterRunIds, waitCandidates, missingAfterIds, resolvedMissing, overview.data]);
   const canStartAfter =
     !archived &&
     !editingSent &&
@@ -1060,13 +1083,14 @@ export const Composer = memo(function Composer({
       launchedFromTopicId?: string;
       preserveDraft?: boolean;
     }): Promise<Run | Comparison> =>
-      "agentIds" in input
+      isComparisonInput(input)
         ? host.api<Comparison>("/comparisons", input)
         : host.api<Run>("/messages", input),
     onMutate: ({ input, preserveDraft }) => {
-      // Optimistically paint normal idle replies/messages on frame 0 so pressing
-      // Enter immediately clears the composer and renders the user's message
-      // without waiting for backend / remote-node POST /messages RTT.
+      // Optimistically paint normal idle sends AND active-turn steers on frame 0
+      // so pressing Enter immediately clears the composer and renders the user's
+      // message directly in the conversation without waiting for POST /messages
+      // RTT or flashing the queued messages tray.
       if (
         preserveDraft ||
         !("operation" in input) ||
@@ -1075,12 +1099,21 @@ export const Composer = memo(function Composer({
         input.replaceRunId ||
         input.handoffFromSessionId ||
         draftAgentId ||
-        input.delivery === "steer" ||
         input.delivery === "queue" ||
-        running ||
         !chatId ||
         !session?.id
       ) {
+        return undefined;
+      }
+      const isOptimisticSteer =
+        input.delivery === "steer" &&
+        Boolean(
+          activeRun &&
+            input.steerRunId === activeRun.id &&
+            (activeRun.status === "starting" ||
+              activeRun.status === "running"),
+        );
+      if (!isOptimisticSteer && (input.delivery === "steer" || running)) {
         return undefined;
       }
       const previousDraft = draft;
@@ -1105,6 +1138,9 @@ export const Composer = memo(function Composer({
             }
           }
         }
+        if (isOptimisticSteer && activeRun) {
+          maxSeq = Math.max(maxSeq, activeRun.sequence);
+        }
         return maxSeq + 1;
       })();
       const optimisticRun: Run = {
@@ -1121,7 +1157,10 @@ export const Composer = memo(function Composer({
         quote: input.quote,
         operation: input.operation,
         handoff: false,
-        status: "starting",
+        status: isOptimisticSteer ? "queued" : "starting",
+        ...(isOptimisticSteer && activeRun
+          ? { steerRunId: activeRun.id }
+          : {}),
         items: [],
         createdAt: new Date().toISOString(),
       };
@@ -1145,7 +1184,11 @@ export const Composer = memo(function Composer({
       };
       if (preview.file) preview.close({ restoreFocus: false });
       notifyManager.batch(() => {
-        seedOptimisticRunInCaches(queryClient, optimisticRun, session);
+        if (isOptimisticSteer) {
+          seedOptimisticSteerInCaches(queryClient, optimisticRun);
+        } else {
+          seedOptimisticRunInCaches(queryClient, optimisticRun, session);
+        }
         setDraft(clearedDraft);
       });
       return {
@@ -1319,6 +1362,12 @@ export const Composer = memo(function Composer({
       onSent(result, launchedFromTopicId);
     },
   });
+  // Do not discard the saved draft until the server response succeeds.
+  const topicAlreadyShown =
+    !!renderedTopicCommandId &&
+    send.isPending &&
+    !send.variables.preserveDraft &&
+    send.variables.input.commandId === renderedTopicCommandId;
   const resetSend = send.reset;
   useEffect(() => {
     resetSend();
@@ -1609,7 +1658,16 @@ export const Composer = memo(function Composer({
     return null;
   })();
   const hasContent =
-    !effectivePromptEmpty || draft.files.length > 0 || !!draft.quote;
+    !effectivePromptEmpty ||
+    draft.files.length > 0 ||
+    pendingSecrets.length > 0 ||
+    !!draft.quote;
+  const bareSecretCommand = Boolean(
+    !draft.files.length &&
+      !draft.quote &&
+      !prompt.references.length &&
+      prompt.text.trim().toLowerCase() === "/secret",
+  );
   const canReadNotesDraft = Boolean(
     host.capabilities.notes && !archived && !sending,
   );
@@ -1957,8 +2015,14 @@ export const Composer = memo(function Composer({
       Boolean(livePrompt.text.trim()) ||
       livePrompt.references.length > 0 ||
       draft.files.length > 0 ||
+      pendingSecrets.length > 0 ||
       Boolean(draft.quote);
     const liveCanSend = liveHasContent && canSubmitChecks;
+    if (bareSecretCommand && !sending && !uploading) {
+      setDraft((d) => ({ ...d, content: textPrompt("") }));
+      setSecretDialogOpen(true);
+      return;
+    }
     if (
       bareContextResetCommand &&
       !sending &&
@@ -1994,6 +2058,76 @@ export const Composer = memo(function Composer({
       return;
     }
     if (!liveCanSend) return;
+    if (pendingSecrets.length > 0) {
+      const secretsToStage = pendingSecrets;
+      const targetChatId = draftAgentId ? "" : chatId;
+      const targetSessionId =
+        !comparisonMessage && operation === "reply" ? session?.id : undefined;
+      setStagingSecrets(true);
+      void (async () => {
+        const uploaded: Reference[] = [];
+        try {
+          for (const item of secretsToStage) {
+            const ref = await host.api<Reference>(
+              "/secrets/ephemeral",
+              {
+                chatId: targetChatId || undefined,
+                sessionId: targetSessionId,
+                name: item.name,
+                source: item.source,
+                value: item.value,
+              },
+              "POST",
+            );
+            uploaded.push(ref);
+          }
+          setPendingSecrets((prev) =>
+            prev.filter(
+              (entry) =>
+                !secretsToStage.some((staged) => staged.localId === entry.localId),
+            ),
+          );
+          dispatchSubmit(alternate, livePrompt, uploaded);
+        } catch (error) {
+          for (const ref of uploaded) {
+            if (!ref.id) continue;
+            if (targetSessionId) {
+              void host
+                .api(
+                  `/sessions/${encodeURIComponent(targetSessionId)}/secrets/${encodeURIComponent(ref.id)}`,
+                  undefined,
+                  "DELETE",
+                )
+                .catch(() => {});
+            } else {
+              void host
+                .api(
+                  `/secrets/ephemeral/${encodeURIComponent(ref.id)}`,
+                  undefined,
+                  "DELETE",
+                )
+                .catch(() => {});
+            }
+          }
+          toast.error(
+            error instanceof Error ? error.message : String(error),
+          );
+        } finally {
+          setStagingSecrets(false);
+        }
+      })();
+      return;
+    }
+    dispatchSubmit(alternate, livePrompt, []);
+  }
+  function dispatchSubmit(
+    alternate: boolean,
+    livePrompt: ReturnType<typeof serializePrompt>,
+    extraReferences: Reference[],
+  ) {
+    const mergedReferences = extraReferences.length
+      ? [...livePrompt.references, ...extraReferences]
+      : livePrompt.references;
     const pending = readSubmission(draftKey);
     if (launchTopic && !draft.topic) setDraft((d) => ({ ...d, topic: true }));
     if (comparisonMessage) {
@@ -2001,9 +2135,7 @@ export const Composer = memo(function Composer({
         commandId: crypto.randomUUID(),
         ...comparisonMessage,
         text: livePrompt.text,
-        ...(livePrompt.references.length
-          ? { references: livePrompt.references }
-          : {}),
+        ...(mergedReferences.length ? { references: mergedReferences } : {}),
         contenders: comparisonContenders ?? [],
       };
       saveSubmission(draftKey, input);
@@ -2052,9 +2184,7 @@ export const Composer = memo(function Composer({
       text: livePrompt.text,
       selection: nextSelection,
       attachmentIds: draft.files.map((file) => file.id),
-      ...(livePrompt.references.length
-        ? { references: livePrompt.references }
-        : {}),
+      ...(mergedReferences.length ? { references: mergedReferences } : {}),
       ...(draft.quote ? { quote: draft.quote } : {}),
     };
     if (
@@ -2395,6 +2525,8 @@ export const Composer = memo(function Composer({
   function chooseCommand(command: ComposerCommand) {
     if (command === "model") {
       setModelOpen(true);
+    } else if (command === "secret") {
+      setSecretDialogOpen(true);
     } else if (command === "side") {
       if (sideMode) {
         cancelSide();
@@ -2697,6 +2829,44 @@ export const Composer = memo(function Composer({
   const handleSaveDraftClick = useEventCallback(() => {
     void saveCurrentDraftToNotes();
   });
+  const handlePasteSecrets = useEventCallback((incoming: PendingSecret[]) => {
+    if (!incoming.length || archived || sending) return;
+    setPendingSecrets((prev) => {
+      const existingValues = new Set(prev.map((item) => item.value));
+      const added = incoming.filter((item) => !existingValues.has(item.value));
+      return added.length ? [...prev, ...added] : prev;
+    });
+    toast(
+      t("secrets.detectedToast", {
+        shortcut: formatShortcut(pasteAsTextShortcut),
+      }),
+    );
+  });
+  const handleRestorePlainTextSecret = useEventCallback(
+    (secret: PendingSecret) => {
+      setPendingSecrets((prev) =>
+        prev.filter((item) => item.localId !== secret.localId),
+      );
+      if (!secret.originalText) return;
+      const incoming = textPrompt(secret.originalText).content ?? [];
+      setDraft((current) => {
+        const existing = current.content.content ?? [];
+        const isEmpty =
+          existing.length === 0 ||
+          (existing.length === 1 &&
+            existing[0]?.type === "paragraph" &&
+            !(existing[0].content?.length ?? 0));
+        return {
+          ...current,
+          content: {
+            type: "doc",
+            content: isEmpty ? incoming : [...existing, ...incoming],
+          },
+        };
+      });
+      requestAnimationFrame(() => textbox.current?.focus("end"));
+    },
+  );
   const inputActions = useMemo(
     () => ({
       id: actionsId,
@@ -2849,6 +3019,7 @@ export const Composer = memo(function Composer({
       >
         {(draft.files.length > 0 ||
           activePending.length > 0 ||
+          pendingSecrets.length > 0 ||
           draft.editing ||
           send.error ||
           unsupported ||
@@ -2860,6 +3031,16 @@ export const Composer = memo(function Composer({
             align="block-start"
             className="flex-col items-stretch gap-3"
           >
+            <PendingSecretsBar
+              secrets={pendingSecrets}
+              disabled={sending}
+              onRemove={(localId) =>
+                setPendingSecrets((prev) =>
+                  prev.filter((item) => item.localId !== localId),
+                )
+              }
+              onRestorePlainText={handleRestorePlainTextSecret}
+            />
             <Attachments
               files={draft.files}
               pending={activePending}
@@ -3143,12 +3324,13 @@ export const Composer = memo(function Composer({
                     ? t("chat.topicPlaceholder")
                     : t("chat.placeholder")
           }
-          value={draft.content}
+          value={topicAlreadyShown ? emptySubmittedPrompt : draft.content}
           onChange={handleInputChange}
           disabled={sending}
           visible={visible}
           onFiles={handleInputFiles}
           onPasteLargeText={foldPastedText}
+          onPasteSecrets={handlePasteSecrets}
           onSubmit={submit}
         />
         <div className="composer-action-space" data-align="block-end">
@@ -3625,6 +3807,15 @@ export const Composer = memo(function Composer({
           </div>
         )}
       </InputGroup>
+      <SecretDialog
+        open={secretDialogOpen}
+        onOpenChange={setSecretDialogOpen}
+        onePasswordEnabled={onePasswordEnabled}
+        onAdd={(secret) => {
+          setPendingSecrets((prev) => [...prev, secret]);
+          requestAnimationFrame(() => textbox.current?.focus());
+        }}
+      />
     </div>
   );
 }, areComposerPropsEqual);

@@ -102,6 +102,7 @@ export type RunContentProps = {
   hideTurnChanges?: boolean;
   showChangeActions?: boolean;
   canRecover?: boolean;
+  inherited?: boolean;
   afterUserMessage?: ReactNode;
   wrapBody?: (body: ReactNode) => ReactNode;
   onRetried?: () => void;
@@ -124,6 +125,7 @@ export const RunContent = memo(function RunContent(props: RunContentProps) {
       data-run-id={run.id}
       data-session-id={props.sourceTopicId}
       data-status={run.status}
+      data-inherited={props.inherited || undefined}
     >
       <RunMessages {...props} />
     </MessageScrollerItem>
@@ -155,6 +157,7 @@ export function RunMessages({
   hideTurnChanges = false,
   showChangeActions = false,
   canRecover = true,
+  inherited = false,
   afterUserMessage,
   wrapBody,
   onRetried,
@@ -232,8 +235,8 @@ export function RunMessages({
     onEdit?.(run);
   }, [onEdit, run]);
   const handleForkAssistantMessage = useCallback(() => {
-    onFork?.(session.id, run.id);
-  }, [onFork, session.id, run.id]);
+    onFork?.(run.sessionId || session.id, run.id);
+  }, [onFork, run.sessionId, session.id, run.id]);
   const assistantActionMessage = useMemo(
     () => ({
       runId: run.id,
@@ -399,7 +402,7 @@ export function RunMessages({
             runId={run.id}
             chatId={run.chatId}
             sessionId={session.id}
-            disabled={run.superseded || agent.archived}
+            disabled={run.superseded || agent.archived || inherited}
           />
           {run.createdAgents?.map(({ agentId, name }) => {
             const created = agents.find((agent) => agent.id === agentId);

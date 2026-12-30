@@ -927,51 +927,179 @@ button.inline-reference > span {
 .topic-composer.composer .prompt-root {
   font-size: 13px;
 }
+/* ── Queued Messages (B1: Borderless Tonal Sheet + Sequence Rail) ── */
 .queued-messages {
+  --queue-sheet-bg: color-mix(in srgb, var(--background) 96%, var(--foreground));
+  --queue-sheet-shadow:
+    inset 0 1px 0 var(--surface-highlight),
+    0 0 0 1px oklch(0 0 0 / 7.5%),
+    0 2px 6px -2px oklch(0 0 0 / 5%),
+    0 12px 28px -12px oklch(0 0 0 / 10%);
+  --queue-pill-shadow:
+    inset 0 1px 0 var(--surface-highlight),
+    0 0 0 1px oklch(0 0 0 / 7%),
+    0 1px 2px -1px oklch(0 0 0 / 6%),
+    0 4px 12px -4px oklch(0 0 0 / 7%);
+  --queue-pill-shadow-hover:
+    inset 0 1px 0 var(--surface-highlight),
+    0 0 0 1px oklch(0 0 0 / 12%),
+    0 2px 4px -1px oklch(0 0 0 / 7%),
+    0 6px 16px -6px oklch(0 0 0 / 9%);
   margin-bottom: 8px;
-  border: 1px solid var(--surface-border);
-  border-radius: 16px;
-  background-color: var(--panel-background);
-  box-shadow: var(--shadow-surface);
   color: var(--muted-foreground);
   font-size: 12px;
-  overflow: hidden;
+}
+.dark .queued-messages {
+  --queue-sheet-bg: color-mix(in srgb, var(--card) 92%, var(--background));
+  --queue-sheet-shadow:
+    inset 0 1px 0 oklch(1 0 0 / 7.5%),
+    0 0 0 1px oklch(1 0 0 / 9.5%),
+    0 12px 28px -12px oklch(0 0 0 / 50%);
+  --queue-pill-shadow:
+    inset 0 1px 0 oklch(1 0 0 / 6.5%),
+    0 0 0 1px oklch(1 0 0 / 9%),
+    0 4px 14px -6px oklch(0 0 0 / 40%);
+  --queue-pill-shadow-hover:
+    inset 0 1px 0 oklch(1 0 0 / 9.5%),
+    0 0 0 1px oklch(1 0 0 / 15%),
+    0 6px 18px -6px oklch(0 0 0 / 48%);
+}
+.queue-sheet {
+  padding: 5px;
+  border-radius: 15px;
+  background-color: var(--queue-sheet-bg);
+  box-shadow: var(--queue-sheet-shadow);
   transition:
-    border-color 140ms ease-out,
+    box-shadow 140ms ease-out,
     background-color 140ms ease-out;
 }
-.composer-dock-floating .queued-messages {
-  border-color: var(--composer-glass-border);
-  box-shadow: var(--composer-tray-shadow);
+.queued-messages[data-state="paused"] .queue-sheet {
+  box-shadow:
+    inset 0 1px 0 var(--surface-highlight),
+    0 0 0 1px color-mix(in oklch, var(--status-attention) 32%, var(--surface-border)),
+    0 10px 24px -12px var(--surface-shadow);
 }
-.queued-messages[data-state="paused"] {
-  border-color: color-mix(in oklch, var(--status-attention) 28%, var(--surface-border));
+.queued-messages[data-state="blocked"] .queue-sheet {
+  box-shadow:
+    inset 0 1px 0 var(--surface-highlight),
+    0 0 0 1px color-mix(in oklch, var(--destructive) 34%, var(--surface-border)),
+    0 10px 24px -12px var(--surface-shadow);
 }
-.queued-messages[data-state="blocked"] {
-  border-color: color-mix(in oklch, var(--destructive) 28%, var(--surface-border));
+.queue-collapsed-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.queue-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 9999px;
+  background-color: var(--queue-sheet-bg);
+  box-shadow: var(--queue-pill-shadow);
+  color: var(--foreground);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    box-shadow 140ms ease;
+}
+.queue-pill:hover {
+  background-color: var(--background);
+  box-shadow: var(--queue-pill-shadow-hover);
+}
+.dark .queue-pill:hover {
+  background-color: var(--card);
+}
+.queue-pill:focus,
+.queue-pill:focus-visible {
+  outline: none;
+}
+.queue-pill:focus-visible {
+  background-color: var(--control-focus);
+}
+.queued-messages[data-state="paused"] .queue-pill {
+  box-shadow:
+    inset 0 1px 0 var(--surface-highlight),
+    0 0 0 1px color-mix(in oklch, var(--status-attention) 34%, var(--surface-border)),
+    0 4px 12px -4px var(--surface-shadow);
+}
+.queued-messages[data-state="blocked"] .queue-pill {
+  box-shadow:
+    inset 0 1px 0 var(--surface-highlight),
+    0 0 0 1px color-mix(in oklch, var(--destructive) 36%, var(--surface-border)),
+    0 4px 12px -4px var(--surface-shadow);
+}
+.queue-pill-label {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-weight: 550;
+  letter-spacing: -0.005em;
+}
+.queue-pill-count {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+.queue-pill-sep {
+  flex-shrink: 0;
+  color: var(--muted-foreground);
+  opacity: 0.5;
+}
+.queue-pill-preview {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+  color: var(--muted-foreground);
+}
+@supports (backdrop-filter: blur(12px)) or (-webkit-backdrop-filter: blur(12px)) {
+  @media not (prefers-reduced-transparency: reduce) {
+    .composer-dock-floating .queued-messages {
+      --queue-sheet-bg: color-mix(in srgb, var(--background) 84%, transparent);
+    }
+    .dark .composer-dock-floating .queued-messages {
+      --queue-sheet-bg: color-mix(in srgb, var(--card) 82%, transparent);
+    }
+    .composer-dock-floating .queue-sheet,
+    .composer-dock-floating .queue-pill {
+      -webkit-backdrop-filter: blur(16px);
+      backdrop-filter: blur(16px);
+    }
+  }
 }
 .queue-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  min-height: 32px;
-  padding: 2px 6px;
+  gap: 6px;
+  padding: 2px 4px 4px;
 }
 .queue-toggle {
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 8px;
   flex: 1;
   min-width: 0;
-  height: 26px;
+  height: 24px;
   padding: 0 6px;
   border: 0;
-  border-radius: 10px;
+  border-radius: 7px;
   background: transparent;
-  color: inherit;
+  color: var(--muted-foreground);
   font-size: 12px;
-  font-weight: 500;
   text-align: left;
   cursor: pointer;
   transition:
@@ -991,47 +1119,78 @@ button.inline-reference > span {
   background: var(--control-focus);
   color: var(--foreground);
 }
+.queue-heading-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.queue-heading-label {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 550;
+  letter-spacing: -0.005em;
+  color: color-mix(in srgb, var(--foreground) 72%, transparent);
+}
+.queue-heading-count {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+}
 .queue-toggle-chevron {
   flex-shrink: 0;
-  opacity: 0.7;
+  opacity: 0.65;
 }
 .queue-status-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
+  background: var(--foreground);
+  opacity: 0.72;
 }
 .queued-messages[data-state="paused"] .queue-status-dot,
 .queued-messages[data-state="waiting"] .queue-status-dot {
   background: var(--status-attention);
+  opacity: 1;
 }
 .queued-messages[data-state="blocked"] .queue-status-dot {
   background: var(--destructive);
+  opacity: 1;
 }
-.queued-messages[data-state="paused"] .queue-heading-label {
+.queued-messages[data-state="paused"] .queue-heading-label,
+.queued-messages[data-state="paused"] .queue-pill-label {
   color: var(--status-attention);
 }
-.queued-messages[data-state="blocked"] .queue-heading-label {
+.queued-messages[data-state="blocked"] .queue-heading-label,
+.queued-messages[data-state="blocked"] .queue-pill-label {
   color: var(--destructive);
 }
-.queue-heading-label {
+.queue-resume-pill {
+  height: 22px;
   flex-shrink: 0;
-  font-variant-numeric: tabular-nums;
+  gap: 4px;
+  padding-inline: 9px;
+  border-radius: 9999px;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-size: 11px;
+  font-weight: 550;
 }
-.queue-heading-preview {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 400;
-  color: var(--muted-foreground);
+.queue-resume-pill:hover {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  opacity: 0.88;
 }
-.queued-messages > ol {
+.queue-list {
   display: flex;
   flex-direction: column;
-  gap: 0;
-  max-height: min(192px, 28vh);
+  gap: 1px;
+  max-height: var(--queue-list-max-height, min(210px, 30vh));
   overflow-y: auto;
   --scrollbar-size: var(--scrollbar-size-thin);
   --scrollbar-inset: 2px;
@@ -1039,39 +1198,202 @@ button.inline-reference > span {
   list-style: none;
   padding: 0;
   margin: 0;
-  border-top: 1px solid var(--surface-border);
 }
-.queued-messages > ol > li {
+.queue-row {
+  position: relative;
   display: flex;
+  flex-shrink: 0;
   align-items: flex-start;
   gap: 8px;
-  padding: 7px 8px 7px 12px;
+  padding: 7px 8px 7px 6px;
+  border-radius: 10px;
   transition: background-color 120ms ease;
 }
-.queued-messages > ol > li + li {
-  border-top: 1px solid var(--surface-border);
+.queue-row:hover {
+  background: var(--control-hover);
 }
-.queued-messages > ol > li[data-editing] {
+.queue-row[data-editing] {
   background: var(--control-selected);
+}
+.queue-rail {
+  width: 16px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 6px;
+  align-self: stretch;
+  position: relative;
+}
+.queue-node {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted-foreground);
+  opacity: 0.42;
+  z-index: 1;
+}
+.queue-row[data-head] .queue-node {
+  width: 7px;
+  height: 7px;
+  background: var(--foreground);
+  opacity: 0.88;
+}
+.queued-messages[data-state="paused"] .queue-row[data-head] .queue-node,
+.queued-messages[data-state="waiting"] .queue-row[data-head] .queue-node {
+  background: var(--status-attention);
+  opacity: 1;
+}
+.queued-messages[data-state="blocked"] .queue-row[data-head] .queue-node {
+  background: var(--destructive);
+  opacity: 1;
+}
+.queue-row:not(:last-child) .queue-rail::after {
+  content: "";
+  position: absolute;
+  top: 16px;
+  bottom: -14px;
+  width: 1px;
+  background: var(--surface-border);
 }
 .queued-message-content {
   flex: 1;
   min-width: 0;
-  padding-top: 1px;
   color: var(--foreground);
+  font-size: 12.5px;
+  line-height: 1.5;
   overflow-wrap: anywhere;
-  white-space: pre-wrap;
-  line-height: 1.45;
+}
+.queue-row:not([data-head]) .queued-message-content {
+  color: color-mix(in srgb, var(--foreground) 78%, transparent);
+}
+.queue-row[data-editing] .queued-message-content,
+.queue-row[data-expanded] .queued-message-content {
+  color: var(--foreground);
+}
+.queue-summary-text {
+  cursor: pointer;
+  text-wrap: pretty;
+}
+.queue-clamp-2 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.queue-clamp-1 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queue-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+.queue-expand-btn:hover,
+.queue-expand-btn:focus-visible {
+  color: var(--foreground);
+}
+.queue-meta-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 6px;
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted-foreground);
+}
+.queue-meta-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+.queue-meta-seg > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+.queue-meta-seg > svg {
+  flex-shrink: 0;
+}
+.queue-meta-trigger {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+.queue-meta-trigger:hover,
+.queue-meta-trigger:focus-visible {
+  color: var(--foreground);
+}
+.queue-meta-editing {
+  color: var(--foreground);
+  font-weight: 500;
+}
+.queue-meta-attention {
+  color: var(--status-attention);
+  font-weight: 500;
+}
+.queue-meta-blocked {
+  color: var(--destructive);
+  font-weight: 500;
+}
+.queue-meta-done {
+  opacity: 0.72;
+}
+.queue-meta-sep {
+  opacity: 0.45;
+  user-select: none;
 }
 .composer .queue-heading {
   min-height: 24px;
   padding: 0 2px;
 }
 .queue-actions {
+  position: sticky;
+  top: 4px;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   flex-shrink: 0;
+  margin-top: -1px;
+  opacity: 0;
+  transition: opacity 110ms ease;
+}
+.queue-row[data-head] .queue-actions {
+  opacity: 0.44;
+}
+.queue-row:hover .queue-actions,
+.queue-row:focus-within .queue-actions,
+.queue-row[data-editing] .queue-actions,
+.queue-row[data-expanded] .queue-actions {
+  opacity: 1;
+}
+@media (hover: none) {
+  .queue-actions,
+  .queue-row[data-head] .queue-actions {
+    opacity: 1;
+  }
+}
+.queue-remove-btn:hover {
+  color: var(--destructive);
 }
 .queue-mode {
   height: 24px;
@@ -1080,9 +1402,11 @@ button.inline-reference > span {
   font-size: 11px;
 }
 @media (prefers-reduced-motion: reduce) {
-  .queued-messages,
+  .queue-sheet,
+  .queue-pill,
   .queue-toggle,
-  .queued-messages > ol > li {
+  .queue-row,
+  .queue-actions {
     transition: none;
   }
 }

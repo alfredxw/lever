@@ -1748,8 +1748,8 @@ button.automation-run-title:focus-visible {
   min-width: 0;
 }
 
-.automation-reader-foot .queued-messages ol {
-  max-height: min(160px, 24vh);
+.automation-reader-foot .queued-messages {
+  --queue-list-max-height: min(160px, 24vh);
 }
 
 /* ── Operations Monitor View ── */

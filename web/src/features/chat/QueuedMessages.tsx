@@ -1,29 +1,33 @@
 import { useMutation } from "@tanstack/react-query";
 import {
   ChevronDown,
-  ChevronRight,
+  ChevronUp,
+  Clock,
   CornerUpRight,
   MessageCircle,
   MessageCirclePlus,
   MessagesCircle,
+  Paperclip,
   Pencil,
   Play,
+  Quote,
   X,
 } from "lucide-react";
-import { memo, useId, useState } from "react";
+import { Fragment, memo, useId, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useHost } from "@/api/hostContext";
-import type { Catalog, Run, SendInput } from "@/api/types.gen";
+import type { Catalog, Overview, Run, SendInput } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import { useProviders } from "@/features/runtime/queries";
 import { Attachments } from "./Attachments";
 import { MessageInput } from "./References";
 import { QuotedMessage } from "./QuotedMessage";
+import { DependencyStatusIcon } from "./WaitRunPicker";
+import { isLongQueuedMessage, queuedSummaryText } from "./queueModel";
 import { steerModelHint } from "./steer";
 import { isLeverReference } from "./prompt";
-import { WaitingDependencies } from "./WaitingDependencies";
-import { dependencyProgress } from "./waitRuns";
+import { dependencyProgress, isDependencyBlocked } from "./waitRuns";
 
 type QueuedMessagesProps = {
   runs: Run[];
@@ -62,7 +66,20 @@ function QueuedMessagesTray({
   const queueId = useId();
   const listId = useId();
   const [collapsed, setCollapsed] = useState(false);
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const providers = useProviders();
+
+  const toggleExpandItem = (runId: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(runId)) next.delete(runId);
+      else next.add(runId);
+      return next;
+    });
+  };
+
   const action = useMutation({
     mutationFn: ({ run, action }: { run: Run; action: string }) => {
       if (action === "resume")
@@ -89,6 +106,20 @@ function QueuedMessagesTray({
         action,
         steerRunId: action === "send" ? activeRun?.id : undefined,
       });
+    },
+    onMutate: ({ run, action }) => {
+      // Optimistically promote a queued item into activeRun's inline pending
+      // steer projection so it leaves the queue immediately without lingering.
+      if (action !== "send" || !activeRun) return undefined;
+      const prevOverview = host.client.getQueryData<Overview>(["overview"]);
+      if (!prevOverview) return undefined;
+      host.client.setQueryData<Overview>(["overview"], {
+        ...prevOverview,
+        runs: prevOverview.runs.map((item) =>
+          item.id === run.id ? { ...item, steerRunId: activeRun.id } : item,
+        ),
+      });
+      return { prevOverview };
     },
     onSuccess: (result, { run, action }) => {
       if (action === "send") {
@@ -120,8 +151,14 @@ function QueuedMessagesTray({
         void host.client.invalidateQueries({ queryKey: ["overview"] });
       }
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error, _vars, context) => {
+      if (context?.prevOverview) {
+        host.client.setQueryData(["overview"], context.prevOverview);
+      }
+      toast.error(error.message);
+    },
   });
+
   const sorted = [...runs].sort((a, b) => a.sequence - b.sequence);
   const head = sorted[0];
   const headDeps = dependencyProgress(head.waitingOn);
@@ -135,71 +172,118 @@ function QueuedMessagesTray({
       : paused
         ? "paused"
         : "queued";
-  const heading = waiting
+  const headingKey = waiting
     ? blocked
-      ? "after.queueBlocked"
-      : "after.queueWaiting"
+      ? "queue.headingBlocked"
+      : "queue.headingWaiting"
     : paused
-      ? "queue.paused"
-      : "queue.count";
-  const headPreview = head.input.replace(/\s+/g, " ").trim();
-  const expanded = !collapsed;
+      ? "queue.headingPaused"
+      : "queue.heading";
+  const headingLabel = t(headingKey);
+  const headPreview =
+    queuedSummaryText(head.input) ||
+    head.quote?.text?.replace(/\s+/g, " ").trim() ||
+    head.attachments[0]?.name ||
+    "";
+
+  if (collapsed) {
+    return (
+      <section
+        className="queued-messages"
+        data-state={state}
+        data-collapsed="true"
+        aria-label={t("queue.title")}
+      >
+        <div className="queue-collapsed-row">
+          <button
+            type="button"
+            className="queue-pill"
+            aria-expanded={false}
+            aria-controls={listId}
+            aria-label={t("queue.expand")}
+            title={t("queue.expand")}
+            onClick={() => setCollapsed(false)}
+          >
+            <span className="queue-status-dot" aria-hidden="true" />
+            <span className="queue-pill-label">{headingLabel}</span>
+            <span className="queue-pill-count">{runs.length}</span>
+            {headPreview && (
+              <>
+                <span className="queue-pill-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="queue-pill-preview">{headPreview}</span>
+              </>
+            )}
+            <ChevronUp
+              size={12}
+              className="queue-toggle-chevron"
+              aria-hidden="true"
+            />
+          </button>
+          {paused && (
+            <Button
+              type="button"
+              size="xs"
+              className="queue-resume-pill"
+              disabled={disabled || action.isPending}
+              onClick={() => action.mutate({ run: head, action: "resume" })}
+            >
+              <Play size={10} fill="currentColor" aria-hidden="true" />
+              {t("queue.resume")}
+            </Button>
+          )}
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section
       className="queued-messages"
       data-state={state}
-      data-collapsed={collapsed || undefined}
       aria-label={t("queue.title")}
     >
-      <div className="queue-heading">
-        <button
-          type="button"
-          className="queue-toggle"
-          aria-expanded={expanded}
-          aria-controls={listId}
-          aria-label={t(collapsed ? "queue.expand" : "queue.collapse")}
-          title={t(collapsed ? "queue.expand" : "queue.collapse")}
-          onClick={() => setCollapsed((prev) => !prev)}
-        >
-          {collapsed ? (
-            <ChevronRight
-              size={13}
-              className="queue-toggle-chevron"
-              aria-hidden="true"
-            />
-          ) : (
-            <ChevronDown
-              size={13}
-              className="queue-toggle-chevron"
-              aria-hidden="true"
-            />
-          )}
-          {state !== "queued" && (
-            <span className="queue-status-dot" aria-hidden="true" />
-          )}
-          <span className="queue-heading-label">
-            {t(heading, { count: runs.length })}
-          </span>
-          {collapsed && headPreview && (
-            <span className="queue-heading-preview">· {headPreview}</span>
-          )}
-        </button>
-        {paused && (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-6 shrink-0 px-2 text-xs"
-            disabled={disabled || action.isPending}
-            onClick={() => action.mutate({ run: head, action: "resume" })}
+      <div className="queue-sheet">
+        <div className="queue-heading">
+          <button
+            type="button"
+            className="queue-toggle"
+            aria-expanded={true}
+            aria-controls={listId}
+            aria-label={t("queue.collapse")}
+            title={t("queue.collapse")}
+            onClick={() => setCollapsed(true)}
           >
-            <Play />
-            {t("queue.resume")}
-          </Button>
-        )}
-      </div>
-      {expanded && (
-      <ol id={listId}>
-        {sorted.map((run) => {
+            <span className="queue-heading-main">
+              <span className="queue-heading-label">{headingLabel}</span>
+              <span className="queue-heading-count">{runs.length}</span>
+            </span>
+            <ChevronDown
+              size={12}
+              className="queue-toggle-chevron"
+              aria-hidden="true"
+            />
+          </button>
+          {paused && (
+            <Button
+              type="button"
+              size="xs"
+              className="queue-resume-pill"
+              disabled={disabled || action.isPending}
+              onClick={() => action.mutate({ run: head, action: "resume" })}
+            >
+              <Play size={10} fill="currentColor" aria-hidden="true" />
+              {t("queue.resume")}
+            </Button>
+          )}
+        </div>
+
+        <ol id={listId} className="queue-list">
+          {sorted.map((run, index) => {
+            const isHead = index === 0;
+            const isEditing = editing === run.id;
+            const isExpanded = expandedIds.has(run.id);
             const busy = disabled || action.isPending;
             const editable = onEdit && !run.comparisonId && !run.channel;
             const runProvider = providers.data?.find(
@@ -239,45 +323,220 @@ function QueuedMessagesTray({
                   ? steerModelHint(t, catalog, currentSelection, run.selection)
                   : undefined);
             const steerHintId = steerHint ? `${queueId}-${run.id}` : undefined;
+            const isLong = isLongQueuedMessage(run.input);
+            const summaryText = isLong ? queuedSummaryText(run.input) : "";
+            const hasRichExtras = Boolean(
+              run.quote || run.attachments.length > 0,
+            );
+            const showFullMarkdown = !isLong || isExpanded;
+
+            // Quiet single-line typographic metadata (no bordered tag-cloud clutter)
+            const metaSegments: { key: string; node: ReactNode }[] = [];
+            if (isEditing) {
+              metaSegments.push({
+                key: "editing",
+                node: (
+                  <span className="queue-meta-seg queue-meta-editing">
+                    <span>{t("queue.editingBadge")}</span>
+                  </span>
+                ),
+              });
+            }
+            if (run.quote && !isExpanded) {
+              const quoteText = run.quote.text.replace(/\s+/g, " ").trim();
+              metaSegments.push({
+                key: "quote",
+                node: (
+                  <button
+                    type="button"
+                    className="queue-meta-seg queue-meta-trigger"
+                    title={quoteText}
+                    onClick={() => toggleExpandItem(run.id)}
+                  >
+                    <Quote size={11} aria-hidden="true" />
+                    <span>{quoteText}</span>
+                  </button>
+                ),
+              });
+            }
+            if (run.attachments.length > 0 && !isExpanded && run.input.trim()) {
+              const firstFile = run.attachments[0].name;
+              const extraCount =
+                run.attachments.length > 1
+                  ? ` +${run.attachments.length - 1}`
+                  : "";
+              metaSegments.push({
+                key: "attachments",
+                node: (
+                  <button
+                    type="button"
+                    className="queue-meta-seg queue-meta-trigger"
+                    title={run.attachments.map((f) => f.name).join(", ")}
+                    onClick={() => toggleExpandItem(run.id)}
+                  >
+                    <Paperclip size={11} aria-hidden="true" />
+                    <span>
+                      {firstFile}
+                      {extraCount}
+                    </span>
+                  </button>
+                ),
+              });
+            }
+            if (run.waitingOn?.length) {
+              for (const dep of run.waitingOn) {
+                const depTitle = dep.title || dep.runId.slice(0, 8);
+                const depBlocked = isDependencyBlocked(dep.status, dep.blocked);
+                const depDone = dep.status === "completed";
+                const depActive =
+                  dep.status === "running" || dep.status === "starting";
+                metaSegments.push({
+                  key: `dep-${dep.runId}`,
+                  node: (
+                    <span
+                      className={
+                        depBlocked
+                          ? "queue-meta-seg queue-meta-blocked"
+                          : depActive
+                            ? "queue-meta-seg queue-meta-attention"
+                            : depDone
+                              ? "queue-meta-seg queue-meta-done"
+                              : "queue-meta-seg"
+                      }
+                      title={depTitle}
+                    >
+                      <DependencyStatusIcon
+                        status={dep.status}
+                        blocked={dep.blocked}
+                      />
+                      <span>{depTitle}</span>
+                    </span>
+                  ),
+                });
+              }
+            }
+            if (steerHint) {
+              metaSegments.push({
+                key: "hint",
+                node: (
+                  <span
+                    id={steerHintId}
+                    className="queue-meta-seg"
+                    title={steerHint}
+                  >
+                    <Clock size={11} aria-hidden="true" />
+                    <span>{steerHint}</span>
+                  </span>
+                ),
+              });
+            }
+            if (run.error) {
+              metaSegments.push({
+                key: "error",
+                node: (
+                  <span
+                    role="status"
+                    className="queue-meta-seg queue-meta-blocked"
+                    title={run.error}
+                  >
+                    <span>{run.error}</span>
+                  </span>
+                ),
+              });
+            }
+
             return (
               <li
                 key={run.id}
+                className="queue-row"
                 data-queued-id={run.id}
-                data-editing={editing === run.id || undefined}
+                data-head={isHead || undefined}
+                data-editing={isEditing || undefined}
+                data-expanded={isExpanded || undefined}
               >
-                <div className="queued-message-content">
-                  {run.quote && <QuotedMessage quote={run.quote} />}
-                  <MessageInput
-                    text={run.input}
-                    references={run.references}
-                    sessionId={run.sessionId}
-                  />
-                  <Attachments files={run.attachments} />
-                  {hasWaiting && (
-                    <WaitingDependencies
-                      run={run}
-                      compact
-                      showActions={false}
-                    />
-                  )}
-                  {activeRun && run.steerRunId === activeRun.id && (
-                    <p
-                      role="status"
-                      className="mt-1 text-xs text-muted-foreground"
-                    >
-                      {t("queue.steerWhenReady")}
-                    </p>
-                  )}
-                  {steerHint && (
-                    <p
-                      id={steerHintId}
-                      className="mt-1 text-xs text-muted-foreground"
-                    >
-                      {steerHint}
-                    </p>
-                  )}
-                  {run.error && <p role="status">{run.error}</p>}
+                <div className="queue-rail" aria-hidden="true">
+                  <span className="queue-node" />
                 </div>
+
+                <div className="queued-message-content">
+                  {showFullMarkdown ? (
+                    <>
+                      {run.quote && isExpanded && (
+                        <QuotedMessage quote={run.quote} />
+                      )}
+                      {run.input.trim() ? (
+                        <MessageInput
+                          text={run.input}
+                          references={run.references}
+                          sessionId={run.sessionId}
+                        />
+                      ) : null}
+                      {(isExpanded || !run.input.trim()) &&
+                        run.attachments.length > 0 && (
+                          <Attachments files={run.attachments} />
+                        )}
+                      {(isLong || (isExpanded && hasRichExtras)) && (
+                        <button
+                          type="button"
+                          className="queue-expand-btn"
+                          aria-expanded={true}
+                          onClick={() => toggleExpandItem(run.id)}
+                        >
+                          <span>{t("queue.collapseItem")}</span>
+                          <ChevronUp size={11} aria-hidden="true" />
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <div
+                        className={
+                          isHead
+                            ? "queue-summary-text queue-clamp-2"
+                            : "queue-summary-text queue-clamp-1"
+                        }
+                        onClick={() => toggleExpandItem(run.id)}
+                      >
+                        {summaryText}
+                      </div>
+                      <button
+                        type="button"
+                        className="queue-expand-btn"
+                        aria-expanded={false}
+                        onClick={() => toggleExpandItem(run.id)}
+                      >
+                        <span>{t("queue.expandItem")}</span>
+                        <ChevronDown size={11} aria-hidden="true" />
+                      </button>
+                    </>
+                  )}
+
+                  {metaSegments.length > 0 && (
+                    <div
+                      className="queue-meta-line"
+                      data-waiting-blocked={
+                        run.waitingOn?.some((d) =>
+                          isDependencyBlocked(d.status, d.blocked),
+                        ) || undefined
+                      }
+                    >
+                      {metaSegments.map((seg, segIdx) => (
+                        <Fragment key={seg.key}>
+                          {segIdx > 0 && (
+                            <span
+                              className="queue-meta-sep"
+                              aria-hidden="true"
+                            >
+                              ·
+                            </span>
+                          )}
+                          {seg.node}
+                        </Fragment>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 <div className="queue-actions">
                   {editable && allowTopicBranch && run.operation !== "reply" && (
                     <Button
@@ -314,37 +573,6 @@ function QueuedMessagesTray({
                       )}
                     </Button>
                   )}
-                  {editable &&
-                    allowTopicBranch &&
-                    (run.operation === "reply" || run.operation === "main") && (
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={t(
-                          run.operation === "reply"
-                            ? "queue.branchFromTopic"
-                            : "queue.branchFromChat",
-                        )}
-                        title={
-                          !supportsReference
-                            ? t("queue.branchRequiresMcp")
-                            : t(
-                                run.operation === "reply"
-                                  ? "queue.branchFromTopic"
-                                  : "queue.branchFromChat",
-                              )
-                        }
-                        disabled={busy || !!editing || !supportsReference}
-                        onClick={() =>
-                          action.mutate({
-                            run,
-                            action: "topic_with_reference",
-                          })
-                        }
-                      >
-                        <MessageCirclePlus />
-                      </Button>
-                    )}
                   {hasWaiting ? (
                     <Button
                       variant="ghost"
@@ -379,6 +607,37 @@ function QueuedMessagesTray({
                       </Button>
                     )
                   )}
+                  {editable &&
+                    allowTopicBranch &&
+                    (run.operation === "reply" || run.operation === "main") && (
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={t(
+                          run.operation === "reply"
+                            ? "queue.branchFromTopic"
+                            : "queue.branchFromChat",
+                        )}
+                        title={
+                          !supportsReference
+                            ? t("queue.branchRequiresMcp")
+                            : t(
+                                run.operation === "reply"
+                                  ? "queue.branchFromTopic"
+                                  : "queue.branchFromChat",
+                              )
+                        }
+                        disabled={busy || !!editing || !supportsReference}
+                        onClick={() =>
+                          action.mutate({
+                            run,
+                            action: "topic_with_reference",
+                          })
+                        }
+                      >
+                        <MessageCirclePlus />
+                      </Button>
+                    )}
                   {editable && (
                     <Button
                       variant="ghost"
@@ -394,6 +653,7 @@ function QueuedMessagesTray({
                   <Button
                     variant="ghost"
                     size="icon-xs"
+                    className="queue-remove-btn"
                     aria-label={t("queue.remove")}
                     title={t("queue.remove")}
                     disabled={busy || editing === run.id}
@@ -405,8 +665,8 @@ function QueuedMessagesTray({
               </li>
             );
           })}
-      </ol>
-      )}
+        </ol>
+      </div>
     </section>
   );
 }

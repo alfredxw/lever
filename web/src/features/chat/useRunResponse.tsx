@@ -4,8 +4,10 @@ import { ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useHost } from "@/api/hostContext";
+import { isOptimisticRunId } from "@/api/sendCache";
 import type { Agent, Item, Request, Run, Session } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
+import { Button } from "@/components/ui/button";
 import {
   Collapsible,
   CollapsibleContent,
@@ -136,6 +138,20 @@ export function useRunResponse({
   const shouldRenderWork = workOpen;
 
   const runPath = `/runs/${encodeURIComponent(run.id)}`;
+  const cancelPendingSteer = useMutation({
+    mutationFn: (steerRunId: string) =>
+      host.api(`/runs/${encodeURIComponent(steerRunId)}/queue`, {
+        action: "remove",
+      }),
+    onSuccess: () => {
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
+      void host.client.invalidateQueries({ queryKey: ["chat", run.chatId] });
+      void host.client.invalidateQueries({
+        queryKey: ["session", run.sessionId],
+      });
+    },
+    onError: (error) => toast.error(error.message),
+  });
   const finishWaiting = useMutation({
     mutationFn: () => host.api(`${runPath}/finish-waiting`, {}),
     onError: (error) => toast.error(error.message),
@@ -204,7 +220,9 @@ export function useRunResponse({
     (item) => item.status === "running",
   ).length;
   const hasPendingSteer = activeItems.some(
-    (item) => item.kind === "user" && item.status === "running",
+    (item) =>
+      item.kind === "user" &&
+      (item.status === "running" || item.status === "pending"),
   );
   const repliedWithBackgroundCommands =
     lastItem?.kind === "text" &&
@@ -278,7 +296,7 @@ export function useRunResponse({
         return null;
       })()
     ) : part.kind === "user" && part.message ? (
-      <div key={part.id}>
+      <div key={part.id} data-steer-run-id={part.id}>
         <UserMessage
           sessionId={run.sessionId}
           message={part.message}
@@ -289,14 +307,34 @@ export function useRunResponse({
             part.status === "completed" ? userLeadingAction : undefined
           }
         />
-        {(part.status === "unknown" || part.status === "running") && (
-          <p role="status" className="text-right text-xs text-muted-foreground">
-            {t(
-              part.status === "running"
-                ? "queue.steering"
-                : "queue.unconfirmed",
-            )}
-          </p>
+        {(part.status === "unknown" ||
+          part.status === "running" ||
+          part.status === "pending") && (
+          <div className="flex items-center justify-end gap-1.5 text-xs text-muted-foreground">
+            <p role="status">
+              {t(
+                part.status === "pending"
+                  ? "queue.steerWhenReady"
+                  : part.status === "running"
+                    ? "queue.steering"
+                    : "queue.unconfirmed",
+              )}
+            </p>
+            {part.status === "pending" &&
+              !agent?.archived &&
+              !isOptimisticRunId(part.id) && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="h-5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                  disabled={cancelPendingSteer.isPending}
+                  onClick={() => cancelPendingSteer.mutate(part.id)}
+                >
+                  {t("common.cancel")}
+                </Button>
+              )}
+          </div>
         )}
       </div>
     ) : (

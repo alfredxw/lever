@@ -24,6 +24,7 @@ export function matchComposerTrigger(
   before: string,
   cursor: number,
 ): ComposerTrigger | null {
+  if (!/[/、@]/.test(before)) return null;
   const match =
     COMMAND_TRIGGER.exec(before) ||
     MENTION_TRIGGER.exec(before) ||
@@ -60,9 +61,10 @@ function matchesDirectQuery(
   name: string,
   description: string,
   search: string,
+  compactSearch: string,
+  tokens: string[],
 ): boolean {
   if (name.includes(search) || description.includes(search)) return true;
-  const compactSearch = search.replace(/\s+/g, "");
   if (
     compactSearch &&
     (name.replace(/\s+/g, "").includes(compactSearch) ||
@@ -70,7 +72,6 @@ function matchesDirectQuery(
   ) {
     return true;
   }
-  const tokens = search.split(/\s+/).filter(Boolean);
   return (
     tokens.length > 1 &&
     tokens.every(
@@ -92,12 +93,14 @@ export function searchComposerOptions<T extends SearchOption>(
   if (!search) return [...options];
 
   if (config?.preserveOrder) {
+    const compactSearch = search.replace(/\s+/g, "");
+    const tokens = search.split(/\s+/).filter(Boolean);
     const direct: T[] = [];
     const fuzzy: T[] = [];
     for (const option of options) {
       const name = option.name.replace(/^\/+/, "").toLowerCase();
       const description = option.description.toLowerCase();
-      if (matchesDirectQuery(name, description, search)) {
+      if (matchesDirectQuery(name, description, search, compactSearch, tokens)) {
         direct.push(option);
       } else if (Number.isFinite(scoreMatch(name, search, "name"))) {
         fuzzy.push(option);

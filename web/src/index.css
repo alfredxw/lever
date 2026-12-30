@@ -5158,7 +5158,13 @@ button.pending-mark:focus-visible {
 .dark .chat-visualization-frame {
   color-scheme: dark;
 }
-.chat-response > .chat-visualization[data-wide="true"] {
+.conversation
+  > .run-content
+  > .agent-message
+  > [data-slot="message-content"]
+  > :is(.message-body, .run-work > .message-body)
+  > .chat-response
+  > .chat-visualization[data-wide="true"] {
   align-self: center;
   width: max(
     100%,
@@ -5182,7 +5188,13 @@ button.pending-mark:focus-visible {
     padding-bottom: 0;
   }
 }
-.conversation > .run-content .chat-response > .response-table-block {
+.conversation
+  > .run-content
+  > .agent-message
+  > [data-slot="message-content"]
+  > :is(.message-body, .run-work > .message-body)
+  > .chat-response
+  > .response-table-block {
   align-self: center;
   width: min(
     max(100%, var(--table-pref-width, 100%)),
@@ -5191,7 +5203,10 @@ button.pending-mark:focus-visible {
 }
 .conversation
   > .run-content
-  .chat-response
+  > .agent-message
+  > [data-slot="message-content"]
+  > :is(.message-body, .run-work > .message-body)
+  > .chat-response
   > [data-slot="code-block"][data-wide="true"] {
   align-self: center;
   width: min(
@@ -5492,7 +5507,8 @@ button.pending-mark:focus-visible {
   );
 }
 .composer-dock-floating .composer,
-.composer-dock-floating .queued-messages,
+.composer-dock-floating .queue-sheet,
+.composer-dock-floating .queue-collapsed-row > *,
 .composer-dock-floating .composer-dock-surface,
 .composer-dock-floating [data-question-panel="docked"],
 .composer-dock-floating .error-notice {
@@ -5575,7 +5591,6 @@ button.pending-mark:focus-visible {
         var(--composer-glass-bg-focus)
       );
     }
-    .composer-dock-floating .queued-messages,
     .composer-dock-floating .composer-dock-surface,
     .composer-dock-floating [data-question-panel="docked"] {
       background-color: var(--composer-tray-bg);
@@ -7530,8 +7545,8 @@ button.topic-work-title:focus-visible {
 .topic-conversation .agent-author {
   flex-wrap: wrap;
 }
-.topic-composer-wrap .queued-messages ol {
-  max-height: min(180px, 25vh);
+.topic-composer-wrap .queued-messages {
+  --queue-list-max-height: min(180px, 25vh);
 }
 .profile-scroll {
   container: agent-profile / inline-size;

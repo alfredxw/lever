@@ -93,6 +93,10 @@ import {
   restoreInputDraftToNote,
   useTaskDraftSummaries,
 } from "@/features/tasks/useTaskNote";
+import {
+  detectPastedSecrets,
+  type PendingSecret,
+} from "./secretDetection";
 import { ComposerContext, ReferenceScopeContext } from "./ComposerContext";
 
 const extensions = [...promptExtensions, ReferenceNode];
@@ -160,6 +164,7 @@ export const ComposerInput = memo(function ComposerInput({
   onSubmit,
   onFiles,
   onPasteLargeText,
+  onPasteSecrets,
   onEscape,
   label,
   placeholder,
@@ -210,6 +215,7 @@ export const ComposerInput = memo(function ComposerInput({
     text: string,
     options: { wouldExceedInputLimit: boolean },
   ) => boolean;
+  onPasteSecrets?: (secrets: PendingSecret[]) => void;
   onEscape?: () => void;
   label: string;
   placeholder: string;
@@ -295,28 +301,34 @@ export const ComposerInput = memo(function ComposerInput({
     enabled: kind === "draft",
     subscribed: kind === "draft",
   });
+  const showDrafts = kind === "draft" || kind === "actions";
+  const noteDrafts = useMemo(
+    () =>
+      showDrafts && activeDraftNoteId && liveDraftNoteMarkdown
+        ? parseNoteInputDraftsFromMarkdown(liveDraftNoteMarkdown)
+        : [],
+    [showDrafts, activeDraftNoteId, liveDraftNoteMarkdown],
+  );
   const parsedNoteDrafts = useMemo(() => {
-    if (!activeDraftNoteId || !liveDraftNoteMarkdown) return [];
-    const entries = parseNoteInputDraftsFromMarkdown(liveDraftNoteMarkdown);
-    if (!entries.length) return [];
+    if (kind !== "draft" || !noteDrafts.length) return [];
     const overviewData =
       draftOverview.data ?? host.client.getQueryData<Overview>(["overview"]);
     const sessionAgentIds = new Map<string, string>();
     for (const conv of overviewData?.conversations ?? []) {
       sessionAgentIds.set(conv.id, conv.agentId);
     }
-    return sortNoteInputDrafts(entries, {
+    return sortNoteInputDrafts(noteDrafts, {
       sessionId,
       agentId: agentId ?? draftAgentId,
       sessionAgentIds,
     });
   }, [
-    activeDraftNoteId,
     agentId,
     draftAgentId,
     draftOverview.data,
     host.client,
-    liveDraftNoteMarkdown,
+    kind,
+    noteDrafts,
     sessionId,
   ]);
   const draftTriggerCanSave = useMemo(() => {
@@ -400,6 +412,7 @@ export const ComposerInput = memo(function ComposerInput({
       );
     },
     enabled: commandList || (kind === "mention" && query === fileQuery),
+    subscribed: commandList || kind === "mention",
     staleTime: kind === "mention" ? 10_000 : 60_000,
     retry: false,
   });
@@ -413,6 +426,7 @@ export const ComposerInput = memo(function ComposerInput({
           ...(canStartComparison || useAgentProfiles ? ["compare"] : []),
           ...(canStartAfter || waitingForRuns ? ["after"] : []),
           ...(canWriteDrafts || canReadDrafts ? ["draft"] : []),
+          "secret",
         ] as ComposerCommand[]
       ).map((command) => ({
         id: `command:${command}`,
@@ -434,7 +448,7 @@ export const ComposerInput = memo(function ComposerInput({
         command,
       }))
     : [];
-  const suggestionsData = lookup.data ?? [];
+  const suggestionsData = commandList || kind === "mention" ? lookup.data ?? [] : [];
   const plainDraft =
     browser &&
     value.content?.every(
@@ -548,7 +562,7 @@ export const ComposerInput = memo(function ComposerInput({
                 ? {
                     canSave: Boolean(canSaveDraft),
                     canRecall: Boolean(canReadDrafts),
-                    draftCount: parsedNoteDrafts.length,
+                    draftCount: noteDrafts.length,
                   }
                 : undefined,
             ),
@@ -882,6 +896,7 @@ export const ComposerInput = memo(function ComposerInput({
     handleKeyDown,
     onFiles,
     onPasteLargeText,
+    onPasteSecrets,
     onChange,
     locate,
     compositionEvents,
@@ -890,6 +905,7 @@ export const ComposerInput = memo(function ComposerInput({
     handleKeyDown,
     onFiles,
     onPasteLargeText,
+    onPasteSecrets,
     onChange,
     locate,
     compositionEvents,
@@ -1041,6 +1057,24 @@ export const ComposerInput = memo(function ComposerInput({
           insertPlainText(view, inCode, text);
           return true;
         }
+        const currentOnPasteSecrets = handlersRef.current.onPasteSecrets;
+        if (
+          !bypassAutoAttachment &&
+          !inCode &&
+          text &&
+          currentOnPasteSecrets &&
+          !hasLeverReferenceHtml(html)
+        ) {
+          const detected = detectPastedSecrets(text);
+          if (detected.secrets.length > 0) {
+            event.preventDefault();
+            currentOnPasteSecrets(detected.secrets);
+            if (detected.remainingText) {
+              insertPlainText(view, false, detected.remainingText);
+            }
+            return true;
+          }
+        }
         // Native HTML paste preserves copied reference identity and formatting.
         // Code stays literal, including Markdown and shell $variables.
         if (html || inCode) return false;
@@ -1139,8 +1173,10 @@ export const ComposerInput = memo(function ComposerInput({
   const ariaActiveDescendant =
     menuOpen && !browser && selected ? `${listId}-${selectedIndex}` : "";
   useEffect(() => {
-    const dom = editor?.view?.dom;
-    if (!dom) return;
+    // A fast panel switch can unmount the view before this passive effect.
+    // Tiptap's detached view proxy throws on DOM access.
+    if (!editor || editor.isDestroyed) return;
+    const dom = editor.view.dom;
     dom.setAttribute("aria-label", label);
     dom.setAttribute("aria-autocomplete", suggestions ? "list" : "none");
     dom.setAttribute("aria-haspopup", suggestions ? "listbox" : "false");
@@ -1435,9 +1471,10 @@ export const ComposerInput = memo(function ComposerInput({
         return;
       }
       dismiss(false);
-      // Opening the model or Agent picker hands keyboard focus to that picker.
+      // Opening the model, secret dialog, or Agent picker hands keyboard focus to that picker.
       if (
         option.command !== "model" &&
+        option.command !== "secret" &&
         (option.command !== "compare" || useAgentProfiles)
       )
         editor.commands.focus();
@@ -1636,7 +1673,10 @@ export const ComposerInput = memo(function ComposerInput({
         onInteractOutside={(event) => {
           if (
             event.target instanceof globalThis.Node &&
-            ((!browser && editor?.view.dom.contains(event.target)) ||
+            ((!browser &&
+              editor &&
+              !editor.isDestroyed &&
+              editor.view.dom.contains(event.target)) ||
               (actions &&
                 document.getElementById(actions.id)?.contains(event.target)))
           )

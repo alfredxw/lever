@@ -325,6 +325,70 @@ test("seedSentRunInCaches updates chat, agent-topics, overview, and session cach
   client.clear();
 });
 
+test("a late send response keeps the topic already completed by the event stream", () => {
+  const client = createQueryClient();
+  const sent = makeRun({ commandId: "fast-topic" });
+  const finished = makeRun({
+    ...sent,
+    status: "completed",
+    items: [{ id: "text", kind: "text", text: "Ready", title: "", status: "completed" }],
+  });
+  const history = appendRunToChatHistory(
+    makeChatHistory(),
+    finished,
+    buildSeedSession({ run: finished, kind: "topic" }),
+  );
+  assert.ok(history);
+  client.setQueryData(["chat", sent.chatId], history);
+  client.setQueryData(["overview"], { runs: [], chats: [], conversations: [] });
+  seedSentRunInCaches(client, { run: sent, agentId: sent.agentId });
+  const overview = client.getQueryData<Overview>(["overview"]);
+  assert.deepEqual(overview?.runs, []);
+  const info = client.getQueryData<SessionView>(["session", sent.sessionId, "info"]);
+  assert.equal(info?.root?.status, "completed");
+  assert.equal(info?.root?.items[0]?.text, "Ready");
+  const saved = client.getQueryData<InfiniteData<ChatView>>(["chat", sent.chatId]);
+  assert.equal(saved?.pages[0].entries.length, 2);
+  client.clear();
+});
+
+test("a late confirmation respects an open Agent topic list or reply without a Chat tab", () => {
+  for (const operation of ["topic", "reply"]) {
+    const client = createQueryClient();
+    const sent = makeRun({ operation });
+    const finished = { ...sent, status: "completed" };
+    const key =
+      operation === "topic"
+        ? ["agent-topics", sent.agentId]
+        : ["session", sent.sessionId, "runs", 12];
+    client.setQueryData(key, {
+      pages: [
+        {
+          sessions: [buildSeedSession({ run: finished, kind: "topic" })],
+          entries: [],
+          chats: [],
+          runs: [finished],
+          cursor: 20,
+        },
+      ],
+      pageParams: [{ before: 0 }],
+    });
+    client.setQueryData(["overview"], {
+      runs: [sent, makeRun({ id: "other" })],
+      chats: [],
+      conversations: [],
+    });
+    seedSentRunInCaches(client, { run: sent, agentId: sent.agentId });
+    const overview = client.getQueryData<Overview>(["overview"]);
+    assert.deepEqual(overview?.runs.map((run) => run.id), ["other"]);
+    if (operation === "topic") {
+      const info = client.getQueryData<SessionView>(["session", sent.sessionId, "info"]);
+      assert.equal(info?.root?.status, "completed");
+    }
+    client.clear();
+  }
+});
+
 test("seedSentRunInCaches bootstraps initial chat cache when sending from a draft chat", () => {
   const client = createQueryClient();
   client.setQueryData<Overview>(["overview"], {

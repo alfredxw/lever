@@ -298,21 +298,29 @@ export function runDisplayTitle(
   const conversation = overview?.conversations.find(
     (item) => item.id === run.sessionId,
   );
-  const chat = overview?.chats.find((item) => item.id === run.chatId);
-  const agent = overview?.agents.find((item) => item.id === run.agentId);
-  const firstLine = run.input
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean);
+  return displayTitle(
+    run,
+    conversation,
+    overview?.chats.find((item) => item.id === run.chatId)?.title,
+    overview?.agents.find((item) => item.id === run.agentId)?.name,
+  );
+}
+
+function displayTitle(
+  run: WaitRunSource,
+  conversation: WaitRunOverview["conversations"][number] | undefined,
+  chatTitle?: string,
+  agentName?: string,
+) {
   const raw =
     (conversation?.kind === "topic" && conversation.title) ||
-    firstLine ||
+    run.input.match(/\S[^\n]*/)?.[0].trim() ||
     conversation?.title ||
     run.quote?.text?.trim() ||
     run.attachments?.[0]?.name ||
     run.references?.[0]?.name ||
-    chat?.title ||
-    agent?.name ||
+    chatTitle ||
+    agentName ||
     run.id;
   return raw.length > 80 ? `${raw.slice(0, 80)}…` : raw;
 }
@@ -348,7 +356,7 @@ export function listWaitableRuns(
   currentScope: Scope,
   options?: { excludeSessionId?: string; excludeRunId?: string },
 ): WaitableRun[] {
-  if (!overview) return [];
+  if (!overview?.runs.length) return [];
   const currentPaths = currentScope.roots.map((root) => root.path);
   const agents = new Map(overview.agents.map((agent) => [agent.id, agent]));
   const chats = new Map(overview.chats.map((chat) => [chat.id, chat]));
@@ -361,6 +369,13 @@ export function listWaitableRuns(
     ? descendantRunIds(options.excludeRunId, overview.runs)
     : undefined;
   const result: WaitableRun[] = [];
+  const conversations = new Map<string, WaitRunOverview["conversations"][number]>();
+  const missing = new Set(overview.runs.map((run) => run.sessionId));
+  for (const conversation of overview.conversations) {
+    if (!missing.delete(conversation.id)) continue;
+    conversations.set(conversation.id, conversation);
+    if (!missing.size) break;
+  }
   for (const run of overview.runs) {
     if (run.quiet || run.superseded || run.steerRunId) continue;
     if (!WAITABLE_STATUSES.has(run.status)) continue;
@@ -380,11 +395,12 @@ export function listWaitableRuns(
         ? run.scopePaths
         : (agent?.profile.roots.map((root) => root.path) ?? []);
     const sameScope = sharesDirectory(currentPaths, runPaths);
+    const chatTitle = chats.get(run.chatId)?.title;
     result.push({
       run,
-      title: runDisplayTitle(run, overview),
+      title: displayTitle(run, conversations.get(run.sessionId), chatTitle, agent?.name),
       agent,
-      chatTitle: chats.get(run.chatId)?.title,
+      chatTitle,
       directoryLabel: directoryBasename(runPaths[0]),
       sameScope,
     });

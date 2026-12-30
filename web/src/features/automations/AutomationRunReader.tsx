@@ -47,6 +47,10 @@ import {
 } from "@/features/chat/queries";
 import { RequestCard } from "@/features/chat/RequestCard";
 import { RunMessages } from "@/features/chat/RunContent";
+import {
+  partitionSessionQueuedRuns,
+  withPendingSteers,
+} from "@/features/chat/queueModel";
 import { canContinueRun } from "@/features/chat/runControls";
 import { TurnChanges } from "@/features/diff/TurnChanges";
 import { directoryName } from "@/lib/paths";
@@ -258,17 +262,15 @@ function AutomationRunReaderContent({
     canContinueRun(latestThreadRun, session)
       ? latestThreadRun
       : undefined);
-  const queuedRuns = useMemo(
+  const { queuedRuns, pendingSteerRuns } = useMemo(
     () =>
-      session
-        ? (activity.data?.runs.filter(
-            (item) =>
-              item.sessionId === session.id &&
-              item.status === "queued" &&
-              !(rootRun?.status === "queued" && item.id === rootRun.id),
-          ) ?? [])
-        : [],
-    [activity.data?.runs, session, rootRun?.id, rootRun?.status],
+      partitionSessionQueuedRuns(
+        activity.data?.runs,
+        session?.id,
+        activeRun,
+        rootRun?.status === "queued" ? rootRun.id : undefined,
+      ),
+    [activity.data?.runs, session?.id, activeRun, rootRun?.id, rootRun?.status],
   );
   const sessionBusy = Boolean(activeRun);
   const canReply = Boolean(
@@ -578,7 +580,11 @@ function AutomationRunReaderContent({
               data-status={rootRun.status}
             >
               <RunMessages
-                run={rootRun}
+                run={
+                  rootRun.id === activeRun?.id
+                    ? withPendingSteers(rootRun, pendingSteerRuns)
+                    : rootRun
+                }
                 agent={agent}
                 agents={allAgents}
                 delegatedRuns={delegations.data?.outgoing[rootRun.id]}
@@ -684,7 +690,11 @@ function AutomationRunReaderContent({
                     data-status={turn.status}
                   >
                     <RunMessages
-                      run={turn}
+                      run={
+                        turn.id === activeRun?.id
+                          ? withPendingSteers(turn, pendingSteerRuns)
+                          : turn
+                      }
                       agent={agent}
                       agents={allAgents}
                       delegatedRuns={delegations.data?.outgoing[turn.id]}

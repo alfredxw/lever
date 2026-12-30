@@ -346,16 +346,19 @@ function restoreComparisonSlots(
   return undefined;
 }
 
+export function isComparisonInput(
+  input: SendInput | ComparisonInput | null | undefined,
+): input is ComparisonInput {
+  return Boolean(input && ("contenders" in input || "agentIds" in input));
+}
+
 function restoreDraft(
   saved: SavedDraft | null,
   pending?: SendInput | ComparisonInput | null,
   legacyText = "",
   defaultTopic = defaultComposerTopic,
 ): Draft {
-  const comparison =
-    pending && ("contenders" in pending || "agentIds" in pending)
-      ? pending
-      : undefined;
+  const comparison = isComparisonInput(pending) ? pending : undefined;
   const send = pending && "operation" in pending ? pending : undefined;
   const comparisonSlots = restoreComparisonSlots(saved, comparison);
   const draft: Draft = {

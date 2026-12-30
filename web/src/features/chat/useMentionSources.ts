@@ -113,14 +113,15 @@ export function useMentionSources(
     placeholderData: keepPreviousData,
     retry: false,
   });
-  const groups = useMemo(() => {
+  const conversationOptions = useMemo<ComposerOption[]>(() => {
     if (!enabled) return [];
     const data = overview.data;
     const agents = new Map(data?.agents.map((agent) => [agent.id, agent.name]));
     const chats = new Map(data?.chats.map((chat) => [chat.id, chat]));
-    const conversationOptions: ComposerOption[] = [
-      ...(data?.conversations ?? []),
-    ]
+    const topicLabel = t("chat.topic");
+    const chatLabel = t("workspace.chat");
+    const newChat = t("workspace.newChat");
+    return (data?.conversations ?? [])
       .filter((session) => session.id !== sessionId)
       .map((session) => {
         const topic = session.kind === "topic";
@@ -131,10 +132,9 @@ export function useMentionSources(
           topic ? undefined : chat,
         );
         const name =
-          (topic ? session.title : chatTitle) ||
-          t(topic ? "chat.topic" : "workspace.newChat");
+          (topic ? session.title : chatTitle) || (topic ? topicLabel : newChat);
         const description = [
-          t(topic ? "chat.topic" : "workspace.chat"),
+          topic ? topicLabel : chatLabel,
           topic && chatTitle,
           agents.get(session.agentId),
         ]
@@ -149,6 +149,7 @@ export function useMentionSources(
         };
         return {
           activityAt,
+          activityMs: Date.parse(activityAt),
           option: {
             id: `${reference.kind}:${reference.id}`,
             name,
@@ -160,10 +161,17 @@ export function useMentionSources(
       })
       .sort(
         (a, b) =>
+          // Parse once per conversation. Keep the nanosecond and invalid
+          // timestamp ordering for ties, including missing timestamps.
+          b.activityMs - a.activityMs ||
           compareIsoTimestamps(b.activityAt, a.activityAt) ||
           a.option.id.localeCompare(b.option.id),
       )
       .map(({ option }) => option);
+  }, [enabled, overview.data, sessionId, t]);
+  const groups = useMemo(() => {
+    if (!enabled) return [];
+    const data = overview.data;
     const collaborators: Reference[] = [
       ...(data?.agents ?? [])
         .filter((agent) => !agent.archived && collaboratorIds?.includes(agent.id))
@@ -281,6 +289,7 @@ export function useMentionSources(
     ];
   }, [
     enabled,
+    conversationOptions,
     query,
     agentId,
     sessionId,

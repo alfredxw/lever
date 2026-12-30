@@ -19,6 +19,7 @@ import type {
   ChatDelegations,
   ChatView,
   ComparisonResult,
+  InheritedRuns,
   Overview,
   Run,
   Session,
@@ -60,10 +61,15 @@ const newerCursor = (page: {
 }): HistoryCursor | undefined =>
   page.nextAfter ? { after: page.nextAfter } : undefined;
 
-export function useChatActivity(chatId: string, enabled: boolean) {
+export function useChatActivity(
+  chatId: string,
+  enabled: boolean,
+  sessionId?: string,
+) {
   const prevRef = useRef<
     | {
         chatId: string;
+        sessionId?: string;
         agents: Overview["agents"];
         chats: Overview["chats"];
         conversations: Overview["conversations"];
@@ -73,6 +79,7 @@ export function useChatActivity(chatId: string, enabled: boolean) {
           chat: Overview["chats"][number] | undefined;
           conversations: Overview["conversations"];
           runs: Overview["runs"];
+          runMeta: LiveRunMeta[];
           requests: Overview["requests"];
         };
       }
@@ -87,10 +94,16 @@ export function useChatActivity(chatId: string, enabled: boolean) {
     select: useCallback(
       (overview: Overview) => {
         const prev = prevRef.current;
-        const runs = overview.runs.filter((run) => run.chatId === chatId);
+        // A topic needs its own live text, but still needs cross-session requests.
+        const runs = overview.runs.filter(
+          (run) =>
+            run.chatId === chatId &&
+            (sessionId === undefined || run.sessionId === sessionId),
+        );
         if (
           prev &&
           prev.chatId === chatId &&
+          prev.sessionId === sessionId &&
           prev.agents === overview.agents &&
           prev.chats === overview.chats &&
           prev.conversations === overview.conversations &&
@@ -107,11 +120,18 @@ export function useChatActivity(chatId: string, enabled: boolean) {
               : overview.chats.find((item) => item.id === chatId),
           conversations: overview.conversations,
           runs,
+          // Topic summaries only consume metadata. Keep their inputs stable
+          // while the timeline receives every text delta.
+          runMeta:
+            sessionId === undefined
+              ? liveRunMetadata(runs, prev?.result.runMeta)
+              : [],
           // Comparison Topics can belong to other Chats. Each reply selects its own run's requests.
           requests: overview.requests,
         };
         prevRef.current = {
           chatId,
+          sessionId,
           agents: overview.agents,
           chats: overview.chats,
           conversations: overview.conversations,
@@ -120,7 +140,7 @@ export function useChatActivity(chatId: string, enabled: boolean) {
         };
         return result;
       },
-      [chatId],
+      [chatId, sessionId],
     ),
   });
 }
@@ -251,6 +271,28 @@ function sameRunMeta(prev: LiveRunMeta, run: Run): boolean {
   return runKeyCount === prevKeys.length;
 }
 
+function liveRunMetadata(
+  runs: Run[],
+  previous?: LiveRunMeta[],
+  agentId?: string,
+): LiveRunMeta[] {
+  let index = 0;
+  let changed: LiveRunMeta[] | undefined;
+  for (const run of runs) {
+    if (agentId !== undefined && run.agentId !== agentId) continue;
+    const prev = previous?.[index];
+    if (!changed && prev && sameRunMeta(prev, run)) {
+      index++;
+      continue;
+    }
+    changed ??= previous?.slice(0, index) ?? [];
+    const { items: _items, ...meta } = run;
+    changed.push(meta);
+  }
+  if (changed) return changed;
+  return previous?.length === index ? previous : previous?.slice(0, index) ?? [];
+}
+
 export function useAgentLiveRunsMeta(agentId: string, enabled: boolean) {
   const prevRef = useRef<{ agentId: string; result: LiveRunMeta[] } | undefined>(
     undefined,
@@ -264,24 +306,12 @@ export function useAgentLiveRunsMeta(agentId: string, enabled: boolean) {
     select: useCallback(
       (overview: Overview): LiveRunMeta[] => {
         const prev = prevRef.current;
-        if (prev && prev.agentId === agentId) {
-          let matchIndex = 0;
-          let same = true;
-          for (const run of overview.runs) {
-            if (run.agentId !== agentId) continue;
-            const prevMeta = prev.result[matchIndex++];
-            if (!prevMeta || !sameRunMeta(prevMeta, run)) {
-              same = false;
-              break;
-            }
-          }
-          if (same && matchIndex === prev.result.length) {
-            return prev.result;
-          }
-        }
-        const result = overview.runs
-          .filter((run) => run.agentId === agentId)
-          .map(({ items: _items, ...meta }) => meta);
+        const result = liveRunMetadata(
+          overview.runs,
+          prev?.agentId === agentId ? prev.result : undefined,
+          agentId,
+        );
+        if (prev?.result === result) return result;
         prevRef.current = { agentId, result };
         return result;
       },
@@ -517,6 +547,48 @@ export function sessionQuery(sessionId: string) {
         signal,
       ),
   });
+}
+
+export function inheritedRunsQuery(sessionId: string) {
+  return queryOptions({
+    queryKey: ["session", sessionId, "inherited-runs"] as const,
+    staleTime: 60_000,
+    queryFn: ({ client, signal }) =>
+      clientApi<InheritedRuns>(
+        client,
+        `/sessions/${encodeURIComponent(sessionId)}/inherited-runs`,
+        undefined,
+        "GET",
+        signal,
+      ),
+  });
+}
+
+const DEFAULT_INHERITED_RUNS_LIMIT = 40;
+
+export function seedOrPrefetchInheritedRuns(
+  client: QueryClient,
+  topic: SessionView,
+  candidates: readonly Run[] | undefined,
+) {
+  const handoff = topic.session.handoffFrom;
+  if (!handoff) return;
+  const query = inheritedRunsQuery(topic.session.id);
+  const expected = handoff.turnCount ?? 0;
+  if (
+    candidates &&
+    expected > 0 &&
+    expected <= DEFAULT_INHERITED_RUNS_LIMIT &&
+    candidates.length === expected
+  ) {
+    client.setQueryData<InheritedRuns>(query.queryKey, {
+      runs: [...candidates],
+      total: candidates.length,
+      truncated: false,
+    });
+    return;
+  }
+  void client.prefetchQuery(query);
 }
 
 export function sessionRunsQuery(
@@ -759,6 +831,12 @@ export function prefetchTopic(
     void client.prefetchInfiniteQuery(query);
   const info = sessionQuery(sessionId);
   if (shouldPrefetch(info.queryKey, client)) void client.prefetchQuery(info);
+  const cachedInfo = client.getQueryData<SessionView>(info.queryKey);
+  if (cachedInfo?.session.handoffFrom) {
+    const inherited = inheritedRunsQuery(sessionId);
+    if (shouldPrefetch(inherited.queryKey, client))
+      void client.prefetchQuery(inherited);
+  }
   if (chatId) {
     const delegations = chatDelegationsQuery(chatId);
     if (shouldPrefetch(delegations.queryKey, client))

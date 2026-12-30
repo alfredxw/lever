@@ -11,6 +11,7 @@ import {
   formatDraftPreview,
   getComposerDraftActivitySnapshot,
   hasStoredComposerInput,
+  isComparisonInput,
   readComposerDraftSummary,
   readComposerDraftUpdatedAt,
   saveComposerDraft,
@@ -553,4 +554,47 @@ test("cleared, sent and conflicting replies cannot redirect later list input", (
     assert.equal(hasStoredComposerInput("one"), false);
     assert.equal(readComposerDraftSummary(list)?.text, "new");
   }
+});
+
+test("isComparisonInput identifies contenders-based and legacy agentIds-based comparisons", () => {
+  assert.equal(
+    isComparisonInput({
+      commandId: "cmd-cmp-new",
+      chatId: "chat-1",
+      mode: "chat",
+      text: "compare",
+      contenders: [
+        {
+          agentId: "agent-1",
+          selection: {
+            provider: "codex",
+            model: "gpt-5",
+            effort: "high",
+            fast: false,
+          },
+        },
+      ],
+    }),
+    true,
+  );
+  assert.equal(
+    isComparisonInput({
+      commandId: "cmd-cmp-legacy",
+      chatId: "chat-1",
+      agentIds: ["agent-1", "agent-2"],
+      text: "compare",
+    }),
+    true,
+  );
+  assert.equal(
+    isComparisonInput({
+      commandId: "cmd-msg",
+      chatId: "chat-1",
+      operation: "main",
+      text: "hello",
+    }),
+    false,
+  );
+  assert.equal(isComparisonInput(null), false);
+  assert.equal(isComparisonInput(undefined), false);
 });

@@ -6,6 +6,7 @@ import {
   isRunWaiting,
   isRunWaitingBlocked,
   listWaitableRuns,
+  runDisplayTitle,
   selectWaitRunOverview,
   sharesDirectory,
 } from "../src/features/chat/waitRuns.ts";
@@ -42,6 +43,33 @@ function makeRun(overrides: Partial<Run> & Pick<Run, "id" | "sessionId" | "chatI
     ...overrides,
   };
 }
+
+test("wait picker and selected dependencies use the same title for multiline inputs", () => {
+  const run = makeRun({
+    id: "run",
+    sessionId: "session",
+    chatId: "chat",
+    agentId: "agent",
+    status: "running",
+    sequence: 1,
+    input: " \r\n\t \n  中文 👋  \r\n" + "long body\n".repeat(2000),
+  });
+  const scope: Scope = { roots: [], primaryRootId: "" };
+  for (const kind of ["main", "topic"] as const) {
+    const overview = {
+      agents: [makeAgent("agent", "Agent", "/repo")],
+      chats: [],
+      conversations: [{ id: "session", kind, title: "Saved title" }],
+      runs: [run],
+    };
+    const title = kind === "main" ? "中文 👋" : "Saved title";
+    assert.equal(runDisplayTitle(run, overview), title);
+    assert.equal(listWaitableRuns(overview, scope)[0].title, title);
+    assert.equal(runDisplayTitle({ ...run, input: " \r\n " }, overview), "Saved title");
+  }
+  assert.equal(runDisplayTitle({ ...run, input: " \t" }), run.id);
+  assert.equal(runDisplayTitle({ ...run, input: "x".repeat(81) }), "x".repeat(80) + "…");
+});
 
 test("sharesDirectory matches exact roots and subpaths without matching sibling worktrees", () => {
   assert.equal(sharesDirectory(["/code/lever"], ["/code/lever/"]), true);

@@ -6,6 +6,7 @@ import {
   CornerDownLeft,
   Eraser,
   GitBranch,
+  Lock,
   MessageCircle,
   NotebookPen,
   Paperclip,
@@ -27,6 +28,7 @@ import { ReferenceIcon } from "./References";
 
 const icons = {
   attach: Paperclip,
+  secret: Lock,
   runApprovals: ShieldCheck,
   mention: AtSign,
   command: Slash,

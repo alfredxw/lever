@@ -3685,9 +3685,37 @@ test("Agent sidebar supports single-row steady actions, whole-row toggle, steady
   await expect(topicARow.locator(".agent-unread")).toHaveCount(0);
   await expect(clear).toBeVisible();
 
-  // Single-row default: Chat is always visible, Clear sits to its LEFT.
+  // Single-row default: selected row keeps quick actions visible, Clear sits to Chat's LEFT.
   await expect(contact).toHaveAttribute("data-layout", "single");
+  await expect(contact).toHaveClass(/selected/);
   await expect(chatButton).toBeVisible();
+  const unselectedContact = sidebar
+    .locator('.agent-contact[data-layout="single"]:not(.selected)')
+    .first();
+  const unselectedQuickActions = unselectedContact.locator(
+    ".agent-quick-actions",
+  );
+  await page.mouse.move(0, 0);
+  await expect(unselectedQuickActions).toHaveCSS("opacity", "0");
+  await expect(unselectedQuickActions).toHaveCSS("pointer-events", "none");
+  const unselectedRestWidth = (await unselectedContact
+    .locator(".agent-select")
+    .boundingBox())!.width;
+  await unselectedContact.hover();
+  await expect(unselectedQuickActions).toHaveCSS("opacity", "1");
+  await expect(unselectedQuickActions).toHaveCSS("pointer-events", "auto");
+  const unselectedHoverWidth = (await unselectedContact
+    .locator(".agent-select")
+    .boundingBox())!.width;
+  expect(unselectedRestWidth).toBeGreaterThan(unselectedHoverWidth + 15);
+  await page.mouse.move(0, 0);
+  await expect(unselectedQuickActions).toHaveCSS("opacity", "0");
+  await unselectedContact.locator(".agent-select").focus();
+  await page.keyboard.press("Tab");
+  await expect(unselectedQuickActions).toHaveCSS("opacity", "1");
+  await expect(unselectedQuickActions).toHaveCSS("pointer-events", "auto");
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await expect(unselectedQuickActions).toHaveCSS("opacity", "0");
   const listBox = (await sidebar.locator(".agent-list:visible").boundingBox())!;
   const filtersBox = (await sidebar.locator(".sidebar-filters").boundingBox())!;
   const contactBox = (await contact.boundingBox())!;
@@ -5733,14 +5761,15 @@ test("Antigravity delivers a startup Steer to the original turn", async ({ page 
     await composer.getByRole("button", { name: "发送", exact: true }).click();
     await input.fill("follow before ready");
     await composer.getByRole("button", { name: "当前执行就绪后追加", exact: true }).click();
-    const queued = page.locator("[data-queued-id]", { hasText: "follow before ready" });
-    await expect(queued.getByRole("status")).toHaveText("当前执行就绪后追加");
-    writeFileSync(join(scope, "allow-steer"), "");
     const turn = page.locator(".chat-panel .conversation > .run-content");
+    const pendingSteer = turn.locator("[data-steer-run-id]", { hasText: "follow before ready" });
+    await expect(pendingSteer.getByRole("status")).toHaveText("当前执行就绪后追加");
+    await expect(page.locator("[data-queued-id]")).toHaveCount(0);
+    writeFileSync(join(scope, "allow-steer"), "");
     await expect(turn).toHaveCount(1);
     await expect(turn).toHaveAttribute("data-status", "completed");
     await expect(turn).toContainText("after: follow before ready");
-    await expect(queued).toHaveCount(0);
+    await expect(page.locator("[data-queued-id]")).toHaveCount(0);
   } finally {
     rmSync(scope, { force: true, recursive: true });
   }
@@ -6487,7 +6516,10 @@ test("message actions omit quote-to and expose context fork alongside copy", asy
   const topicPanel = page.getByRole("region", { name: "话题", exact: true });
   await expect(topicPanel).toBeVisible();
   await expect(
-    topicPanel.getByRole("button", { name: /已继承 1 轮上下文/ }),
+    topicPanel.locator('.run-content[data-inherited="true"]'),
+  ).toHaveCount(1);
+  await expect(
+    topicPanel.locator('[data-fork-divider="true"]'),
   ).toBeVisible();
   await expect(
     topicPanel.getByRole("button", { name: "引用到…" }),

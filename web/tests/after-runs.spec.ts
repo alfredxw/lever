@@ -99,7 +99,12 @@ test("/after hides when idle, preselects same-directory running tasks via + and 
 }) => {
   const { scope, otherScope } = context();
   await createAgent(page, "Repo Worker", scope);
-  const composer = page.locator(".chat-composer-wrap");
+  const composer = page.locator(".chat-composer-wrap:visible").first();
+  // The title also appears on upstream cards as a downstream dependency.
+  const topicCard = (title: string) =>
+    page.locator(".topic-thread:visible", {
+      has: page.getByRole("paragraph").and(page.getByText(title, { exact: true })),
+    });
 
   // Idle state: no persistent wait button in composer toolbar, and /after not shown in + menu.
   await expect(
@@ -156,7 +161,7 @@ test("/after hides when idle, preselects same-directory running tasks via + and 
     .first()
     .click();
   await page.getByRole("button", { name: "定位原消息", exact: true }).click();
-  await expect(page.locator(".topic-thread")).toHaveCount(2);
+  await expect(page.locator(".topic-thread:visible")).toHaveCount(2);
 
   // Trigger /after from the + action menu.
   await composer
@@ -252,9 +257,7 @@ test("/after hides when idle, preselects same-directory running tasks via + and 
   ).toHaveCount(0);
 
   // Waiting Topic card appears in the Chat timeline showing 0 / 2.
-  const waitingTopic = page
-    .locator(".topic-thread", { hasText: "commit and push" })
-    .first();
+  const waitingTopic = topicCard("commit and push");
   await expect(waitingTopic).toBeVisible();
   await expect(waitingTopic).toContainText("等待 0 / 2 个任务执行成功");
 
@@ -285,9 +288,7 @@ test("/after hides when idle, preselects same-directory running tasks via + and 
     .getByRole("button", { name: "等 1 个任务成功后发送", exact: true })
     .click();
 
-  const chainedTopic = page.locator(".topic-thread", {
-    hasText: "tag release",
-  });
+  const chainedTopic = topicCard("tag release");
   await expect(chainedTopic).toBeVisible();
   await expect(chainedTopic).toContainText("等待 0 / 1 个任务执行成功");
   const chainedSidebarItem = repoGroup.locator(".agent-activity-item", {
@@ -337,9 +338,7 @@ test("/after hides when idle, preselects same-directory running tasks via + and 
     .getByRole("button", { name: "等 1 个任务成功后发送", exact: true })
     .click();
 
-  const blockedTopic = page.locator(".topic-thread", {
-    hasText: "push risky refactor",
-  });
+  const blockedTopic = topicCard("push risky refactor");
   await expect(blockedTopic).toContainText("等待 0 / 1 个任务执行成功");
   const blockedSidebarItem = repoGroup.locator(".agent-activity-item", {
     hasText: "push risky refactor",
@@ -356,9 +355,7 @@ test("/after hides when idle, preselects same-directory running tasks via + and 
   await composer
     .getByRole("button", { name: /等 \d+ 个任务成功后发送/ })
     .click();
-  const cancelTopic = page.locator(".topic-thread", {
-    hasText: "cancel me before start",
-  });
+  const cancelTopic = topicCard("cancel me before start");
   const cancelSidebarItem = repoGroup.locator(".agent-activity-item", {
     hasText: "cancel me before start",
   });

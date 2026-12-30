@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { expect, test, type APIRequestContext } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import type { Agent, Run } from "../src/api/types.gen";
 
 function testFixture() {
@@ -32,6 +32,16 @@ async function waitRunStatus(
 test("sending a multi-line topic appears immediately without downward bounce or estimate clipping", async ({
   page,
 }) => {
+  await checkTopicSend(page, false);
+});
+
+test("a topic arriving before send confirmation clears the editor without replaying its initial state", async ({
+  page,
+}) => {
+  await checkTopicSend(page, true);
+});
+
+async function checkTopicSend(page: Page, delayConfirmation: boolean) {
   test.setTimeout(60_000);
   const { url, scope } = testFixture();
   await page.goto(url);
@@ -39,7 +49,7 @@ test("sending a multi-line topic appears immediately without downward bounce or 
 
   const agentRes = await page.request.post("/api/agents", {
     data: {
-      name: "Smooth Topic Agent",
+      name: delayConfirmation ? "Delayed Topic Agent" : "Smooth Topic Agent",
       profile: {
         provider: "codex",
         roots: [{ id: "root", path: scope }],
@@ -68,15 +78,26 @@ test("sending a multi-line topic appears immediately without downward bounce or 
 
   await page.reload();
   await page
+    .getByRole("button", { name: agent.name, exact: true })
+    .first()
+    .hover();
+  await page
     .getByRole("button", { name: `打开 ${agent.name} 的对话`, exact: true })
     .first()
     .click();
 
   const panel = page.locator('.tab-panel[data-visible="true"]').first();
   await expect(panel.locator(".chat-scroll .conversation")).toBeVisible();
-  await panel.locator(".chat-scroll").evaluate((node) => {
-    node.scrollTop = node.scrollHeight;
-  });
+  // The five new replies open at the first unread turn. Use the real control
+  // so the unread anchor cannot move the viewport back while the dock grows.
+  await panel.getByRole("button", { name: "回到最新消息", exact: true }).click();
+  await expect
+    .poll(() =>
+      panel.locator(".chat-scroll").evaluate(
+        (node) => node.scrollHeight - node.clientHeight - node.scrollTop,
+      ),
+    )
+    .toBeLessThanOrEqual(2);
 
   // Switch Composer to Topic mode and type a 3-line draft so clearing shrinks the dock.
   const modeButton = panel.locator(".composer-mode-button").first();
@@ -100,6 +121,17 @@ test("sending a multi-line topic appears immediately without downward bounce or 
     }
     await route.continue();
   });
+
+  // Let the server run normally, holding just the HTTP acknowledgement so
+  // the stream delivers a complete reply first.
+  const createdTopic = panel.locator(".topic-thread").last();
+  if (delayConfirmation) {
+    await page.route("**/api/messages", async (route) => {
+      const response = await route.fetch();
+      await expect(createdTopic).toHaveAttribute("data-status", "completed");
+      await route.fulfill({ response });
+    });
+  }
 
   // Record every animation frame before and during the topic send.
   const baseline = await page.evaluate(() => {
@@ -157,12 +189,13 @@ test("sending a multi-line topic appears immediately without downward bounce or 
   });
 
   expect(baseline.initialDockH).toBeGreaterThan(140);
+  const confirmation = page.waitForResponse("**/api/messages");
   await page.keyboard.press("Enter");
 
   // Topic card appears immediately (well before the 200ms delayed GET /chats).
-  const createdTopic = panel.locator(".topic-thread").last();
   await expect(createdTopic).toBeVisible({ timeout: 5_000 });
   await expect(createdTopic).toContainText("Smooth topic line 1");
+  expect((await confirmation).ok()).toBe(true);
   await page.waitForTimeout(300);
 
   const frames = await page.evaluate(() => {
@@ -183,7 +216,7 @@ test("sending a multi-line topic appears immediately without downward bounce or 
     ).__smoothFrames;
   });
 
-  await page.unroute(`**/api/chats/${chatId}**`);
+  await page.unrouteAll({ behavior: "wait" });
 
   const firstTopicFrame = frames.find((f) => f.topicFound);
   expect(firstTopicFrame).toBeDefined();
@@ -197,6 +230,17 @@ test("sending a multi-line topic appears immediately without downward bounce or 
   expect(firstTopicFrame!.topicBottom!).toBeLessThanOrEqual(
     firstTopicFrame!.dockTop,
   );
+  if (delayConfirmation) {
+    let running = false;
+    let completed = false;
+    for (const { topicStatus } of frames) {
+      if (running) expect(topicStatus).not.toBe("starting");
+      if (completed) expect(topicStatus).toBe("completed");
+      if (topicStatus === "running") running = true;
+      if (topicStatus === "completed") completed = true;
+    }
+    expect(completed).toBe(true);
+  }
 
   // Previous tail message must never bounce downward before the topic appears.
   for (const frame of frames) {
@@ -204,4 +248,4 @@ test("sending a multi-line topic appears immediately without downward bounce or 
       expect(frame.prevTop).toBeLessThanOrEqual(baseline.prevTop + 2);
     }
   }
-});
+}

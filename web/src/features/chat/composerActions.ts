@@ -12,7 +12,8 @@ export type ComposerCommand =
   | "model"
   | "compare"
   | "after"
-  | "draft";
+  | "draft"
+  | "secret";
 export type ComposerPage = "actions" | "command" | "mention" | "goal" | "draft";
 export type ComposerBrowser = { page: ComposerPage; query: string };
 export type ComposerTerminalTarget = {
@@ -116,6 +117,7 @@ const reserved = new Set([
   "compare",
   "after",
   "draft",
+  "secret",
   "clear",
   "effort",
   "fast",
@@ -194,6 +196,7 @@ export function actionOptions(
     "/side",
     "/goal",
     "/model",
+    "/secret",
   ].flatMap((name) => candidates.find((option) => option.name === name) ?? []);
   const remaining = native.filter((option) => option.name !== "/goal");
   const options: ComposerOption[] = [

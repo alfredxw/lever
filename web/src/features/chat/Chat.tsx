@@ -86,6 +86,10 @@ import { ComparisonMessage } from "./ComparisonMessage";
 import { ComposerContext } from "./ComposerContext";
 import { QueuedMessages } from "./QueuedMessages";
 import {
+  partitionSessionQueuedRuns,
+  withPendingSteers,
+} from "./queueModel";
+import {
   PendingQuestionPanel,
   selectSessionQuestions,
 } from "./PendingQuestionPanel";
@@ -101,6 +105,7 @@ import { canContinueRun } from "./runControls";
 import {
   draftChatId,
   hasConversationDraft,
+  readSubmission,
   returnTopicReply,
   transferComposerDraft,
   useDraftScope,
@@ -152,6 +157,7 @@ import {
   chatDelegationsQuery,
   chatQuery,
   prefetchTopic,
+  seedOrPrefetchInheritedRuns,
   sessionQuery,
   useAgentChatsOverview,
   useAgentLiveRunsMeta,
@@ -571,7 +577,21 @@ function ChatContent(props: ChatProps) {
   const botChat = isReadOnlyBotChannel(channel, channelSummaries);
   const isFeishuBot = channel === "feishu";
   const channelSummary = channelSummaryByChannel(channel, channelSummaries);
-  const chatHistoryOverview = agentOverview;
+  const isCanonicalMainChat =
+    !chatMeta ||
+    ((!chatMeta.source || chatMeta.source === "user") &&
+      !chatMeta.channel &&
+      !chatMeta.taskId &&
+      !chatMeta.noteId &&
+      !chatMeta.taskSourceId &&
+      !chatMeta.sharedScope);
+  const singleMainChat = Boolean(
+    defaultToMain && !standalone && !draftActive && isCanonicalMainChat,
+  );
+  // Only the switcher consumes the directory, its counters and sorted groups.
+  const showSwitcher =
+    !inlineTopic && (draftActive ? !defaultToMain : !singleMainChat);
+  const chatHistoryOverview = showSwitcher ? agentOverview : undefined;
   const stripCurrentChatId =
     !standalone && (effectiveMode === "all" || draftActive) ? "" : chatId;
   const chatHistoryEntries = useMemo(() => {
@@ -779,7 +799,7 @@ function ChatContent(props: ChatProps) {
   );
   const activeLiveRunsMetaList = aggregateAll
     ? (agentLiveRunsMeta ?? emptyLiveRunMeta)
-    : (overview?.runs ?? emptyRuns);
+    : (overview?.runMeta ?? emptyLiveRunMeta);
   const activeRunsBySession = useMemo(() => {
     const map = new Map<string, Run[]>();
     if (!aggregateAll) {
@@ -895,7 +915,21 @@ function ChatContent(props: ChatProps) {
       host.api<SessionView>(`/sessions/${encodeURIComponent(sessionId)}/fork`, {
         upToRunId: runId,
       }),
-    onSuccess: (topic) => {
+    onSuccess: (topic, { sessionId, runId }) => {
+      let candidates: Run[] | undefined;
+      const target = runs.get(runId);
+      if (!activeView.hasNextPage && target) {
+        candidates = [...runs.values()]
+          .filter(
+            (item) =>
+              item.sessionId === sessionId &&
+              !item.superseded &&
+              isSettledHistoryStatus(item.status) &&
+              item.sequence <= target.sequence,
+          )
+          .sort((a, b) => a.sequence - b.sequence);
+      }
+      seedOrPrefetchInheritedRuns(host.client, topic, candidates);
       void host.client.invalidateQueries({ queryKey: ["chat", chatId] });
       void host.client.invalidateQueries({ queryKey: ["overview"] });
       onOpenTopic(topic);
@@ -940,6 +974,7 @@ function ChatContent(props: ChatProps) {
   }, [allNotesQuery.data]);
   const {
     topicSummaries,
+    facetMatches,
     topicFilterCounts,
     sourceFacetOptions,
     chatFacetOptions,
@@ -947,7 +982,9 @@ function ChatContent(props: ChatProps) {
     localOnlyFacetCount,
   } = useMemo(() => {
     const convById = new Map(
-      (agentOverview?.conversations ?? []).map((conv) => [conv.id, conv]),
+      hasTopics
+        ? agentOverview?.conversations.map((conv) => [conv.id, conv] as const)
+        : undefined,
     );
     const liveRunsBySession = new Map<string, LiveRunMeta[]>();
     const liveMetaById = new Map<string, LiveRunMeta>();
@@ -1091,6 +1128,7 @@ function ChatContent(props: ChatProps) {
     );
 
     const summaries = new Map<string, TopicListItemSummary>();
+    const facetMatches = new Set<string>();
     const facetMatchedStates: ReturnType<typeof classifyTopicState>[] = [];
     for (const item of prepared) {
       const hf = item.session.handoffFrom;
@@ -1165,6 +1203,7 @@ function ChatContent(props: ChatProps) {
           topicFacets,
         )
       ) {
+        facetMatches.add(item.session.id);
         facetMatchedStates.push(item.state);
       }
     }
@@ -1185,6 +1224,7 @@ function ChatContent(props: ChatProps) {
     );
     return {
       topicSummaries: summaries,
+      facetMatches,
       topicFilterCounts: countTopicFilters(facetMatchedStates),
       sourceFacetOptions: sourceOptions,
       chatFacetOptions: chatOptions,
@@ -1204,6 +1244,7 @@ function ChatContent(props: ChatProps) {
     clearedCursors,
     draftActivity,
     entries,
+    hasTopics,
     notesBySession,
     pinnedTopicIds,
     readCursors,
@@ -1227,38 +1268,13 @@ function ChatContent(props: ChatProps) {
       }
       const summary = topicSummaries.get(entry.sessionId);
       if (!summary || !matchesTopicFilter(summary, topicFilter)) return false;
-      if (!facetsActive) return true;
-      const session = sessions.get(entry.sessionId);
-      if (!session) return false;
-      const sourceChat = aggregateAll
-        ? chatsById.get(session.chatId)
-        : chatMeta;
-      const sourceGroup = classifySessionSource(session, sourceChat).group;
-      const conv = agentOverview?.conversations.find(
-        (c) => c.id === session.id,
-      );
-      const isPinned =
-        pinnedTopicIds.has(session.id) || (conv?.pinnedAt ?? 0) > 0;
-      return matchesTopicFacets(
-        {
-          sourceGroup,
-          pinned: isPinned,
-          localOnly: Boolean(sourceChat?.localOnly),
-          chatId: session.chatId,
-        },
-        topicFacets,
-      );
+      return !facetsActive || facetMatches.has(entry.sessionId);
     });
   }, [
-    agentOverview?.conversations,
     aggregateAll,
-    chatMeta,
-    chatsById,
     entries,
+    facetMatches,
     facetsActive,
-    pinnedTopicIds,
-    sessions,
-    topicFacets,
     topicFilter,
     topicSummaries,
   ]);
@@ -1275,8 +1291,31 @@ function ChatContent(props: ChatProps) {
   const readCursor = view.hasPreviousPage ? undefined : latestPage?.cursor;
   const panel = useRef<HTMLDivElement>(null);
   const [sendSyncSeq, setSendSyncSeq] = useState(0);
+  const draftKeyOverride = aggregateAll ? draftChatId(agent.id) : undefined;
+  const submission = readSubmission(
+    draftScope + (draftKeyOverride ?? sendChatId),
+  );
+  // The event stream can put a topic on screen before POST /messages returns.
+  // Measure the cleared editor in that same commit, using exact send identity.
+  const renderedTopicCommandId =
+    submission &&
+    "operation" in submission &&
+    submission.operation === "topic" &&
+    submission.commandId &&
+    !submission.editRunId &&
+    !submission.replaceRunId &&
+    visibleEntries.some(
+      (entry) =>
+        entry.kind === "topic" &&
+        runs.get(entry.runId)?.commandId === submission.commandId,
+    )
+      ? submission.commandId
+      : undefined;
   const [composerDockRef, composerDockHeight] =
-    useFloatingDockHeight<HTMLDivElement>(undefined, sendSyncSeq);
+    useFloatingDockHeight<HTMLDivElement>(
+      undefined,
+      renderedTopicCommandId ?? sendSyncSeq,
+    );
   const pendingComposerFocus = useRef(false);
   const focusActiveComposerNow = useCallback(() => {
     const editor = panel.current?.querySelector<HTMLElement>(
@@ -1331,7 +1370,12 @@ function ChatContent(props: ChatProps) {
       }
     },
   );
-  const topicToReveal = externalReveal ? revealTopic : returnToTopic;
+  const requestedTopic = externalReveal ? revealTopic : returnToTopic;
+  // In a single Chat every main turn has the same session ID. Matching it
+  // would jump the companion pane to the first row of an arbitrary page.
+  // Only the aggregate list has a card for the main session itself.
+  const topicToReveal =
+    !aggregateAll && requestedTopic === main?.id ? undefined : requestedTopic;
   const mainRuns = useMemo(
     () =>
       chatViewData.entries
@@ -1523,12 +1567,22 @@ function ChatContent(props: ChatProps) {
     !inlineTopic && !find.open && !!activeLatestPage ? focus : false,
     onFocused,
   );
-  const queuedRuns = useMemo(() => {
-    const items = overview?.runs.filter(
-      (r) => r.sessionId === main?.id && r.status === "queued",
+  const activeMainRun = (overview?.runs ?? emptyRuns).find(
+    (r) => r.sessionId === main?.id && active(r.status),
+  );
+  const { queuedRuns, pendingSteerRuns } = useMemo(() => {
+    const result = partitionSessionQueuedRuns(
+      overview?.runs,
+      main?.id,
+      activeMainRun,
     );
-    return items?.length ? items : emptyRuns;
-  }, [overview?.runs, main?.id]);
+    return {
+      queuedRuns: result.queuedRuns.length ? result.queuedRuns : emptyRuns,
+      pendingSteerRuns: result.pendingSteerRuns.length
+        ? result.pendingSteerRuns
+        : emptyRuns,
+    };
+  }, [overview?.runs, main?.id, activeMainRun]);
   useEffect(() => {
     if (find.open || externalReveal || returnToTopic) {
       if (topicFilter !== "all") setTopicFilter("all");
@@ -1712,7 +1766,7 @@ function ChatContent(props: ChatProps) {
   useUnreadStart({
     active: enabled && !inlineTopic && !draftActive && !aggregateAll,
     ready: !!overview && !!latestPage,
-    suppressed: externalReveal || !!returnToTopic || !!anchor || find.open,
+    suppressed: !!(revealRun || revealComparison || topicToReveal || anchor) || find.open,
     sessionKey: main?.id,
     readCursor: lastReadCursor,
     unreadSequence,
@@ -1810,6 +1864,13 @@ function ChatContent(props: ChatProps) {
     },
     onError: (err: Error) => toast.error(err.message),
   });
+  const maxMainSequence = useMemo(
+    () =>
+      main?.contextResets?.length && !aggregateAll
+        ? mainRuns.reduce((max, run) => Math.max(max, run.sequence), 0)
+        : 0,
+    [aggregateAll, main?.contextResets, mainRuns],
+  );
   const timelineItems = useMemo(() => {
     type TimelineRowItem =
       | { rowKind: "entry"; entry: TimelineEntry }
@@ -1830,10 +1891,6 @@ function ChatContent(props: ChatProps) {
       }
       return out;
     }
-    const maxMainSequence = mainRuns.reduce(
-      (max, run) => (run.sequence > max ? run.sequence : max),
-      0,
-    );
     const visibleMainRunIds = new Set(
       visibleEntries.filter((e) => e.kind === "main").map((e) => e.runId),
     );
@@ -1872,7 +1929,7 @@ function ChatContent(props: ChatProps) {
       out.push({ rowKind: "context-reset", reset, isTrailing: true });
     }
     return out;
-  }, [aggregateAll, embedded, find.open, main?.contextResets, mainRuns, visibleEntries]);
+  }, [aggregateAll, embedded, find.open, main?.contextResets, maxMainSequence, visibleEntries]);
   function renderTopic(entry: TimelineEntry, background?: DelegatedRun) {
     const session = sessions.get(entry.sessionId);
     const run = pickFresherRun(
@@ -1942,17 +1999,6 @@ function ChatContent(props: ChatProps) {
     );
   }
 
-  const isCanonicalMainChat =
-    !chatMeta ||
-    ((!chatMeta.source || chatMeta.source === "user") &&
-      !chatMeta.channel &&
-      !chatMeta.taskId &&
-      !chatMeta.noteId &&
-      !chatMeta.taskSourceId &&
-      !chatMeta.sharedScope);
-  const singleMainChat = Boolean(
-    defaultToMain && !standalone && !draftActive && isCanonicalMainChat,
-  );
   if (!hasOverview) {
     return activeView.error ? (
       <ErrorNotice error={activeView.error} retry={() => void activeView.refetch()} />
@@ -1963,7 +2009,7 @@ function ChatContent(props: ChatProps) {
   if (draftActive) {
     return (
       <div className="chat-panel" ref={panel}>
-        {!defaultToMain && (
+        {showSwitcher && (
           <ChatActiveStrip
             agentName={agent.name}
             currentChatId=""
@@ -2244,7 +2290,7 @@ function ChatContent(props: ChatProps) {
           />
         ) : (
           <>
-            {singleMainChat ? null : stripMounted ? (
+            {!showSwitcher ? null : stripMounted ? (
               <ChatActiveStrip
                 agentName={agent.name}
                 currentChatId={chatId}
@@ -2634,7 +2680,11 @@ function ChatContent(props: ChatProps) {
                 return (
                   <RunContent
                     key={runSendKey(run)}
-                    run={run}
+                    run={
+                      run.id === activeRun?.id
+                        ? withPendingSteers(run, pendingSteerRuns)
+                        : run
+                    }
                     agent={agent}
                     session={session}
                     onOpenFile={onOpenFile}
@@ -2790,7 +2840,8 @@ function ChatContent(props: ChatProps) {
             agents={agents}
             chatId={aggregateDraftAgentId ? "" : sendChatId}
             draftAgentId={aggregateDraftAgentId}
-            draftKeyOverride={aggregateAll ? draftChatId(agent.id) : undefined}
+            draftKeyOverride={draftKeyOverride}
+            renderedTopicCommandId={renderedTopicCommandId}
             defaultToMain={defaultToMain && !aggregateAll}
             newSessionOnly={aggregateAll}
             topicZoom={

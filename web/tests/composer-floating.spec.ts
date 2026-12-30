@@ -272,7 +272,8 @@ test("floating glass composer keeps narrow labels visible longer, avoids obscuri
   );
   await queue.getByRole("button", { name: "收起排队消息", exact: true }).click();
   await expect(queue.locator("[data-queued-id]")).toHaveCount(0);
-  await expect(queue).toContainText("2 条排队消息");
+  await expect(queue).toContainText("队列");
+  await expect(queue).toContainText("2");
   await expect(queue).toContainText("排队消息 1");
   const collapsedHeight = await queue.evaluate(
     (el) => el.getBoundingClientRect().height,

@@ -115,6 +115,10 @@ import { canRecoverRun, RunRecoveryButton } from "./RunRecoveryButton";
 import { canContinueRun, interruptReply } from "./runControls";
 import { runSendKey } from "@/api/sendCache";
 import { canEditSentMessage, RunContent } from "./RunContent";
+import {
+  partitionSessionQueuedRuns,
+  withPendingSteers,
+} from "./queueModel";
 import { estimateRunHeight } from "./estimateRunHeight";
 import {
   PendingQuestionPanel,
@@ -140,7 +144,10 @@ import { SubagentInspectorShell } from "./SubagentInspector";
 import { useEventCallback } from "@/hooks/useEventCallback";
 import { useFocusComposer } from "./useFocusComposer";
 import { TopicOpeningContent, TopicSourceContent } from "./TopicSourceContent";
-import { InheritedContextPanel } from "./InheritedContextPanel";
+import {
+  ForkBoundaryDivider,
+  InheritedTruncatedBanner,
+} from "./InheritedContextPanel";
 import {
   PinEvidencePopover,
   SessionEvidencePills,
@@ -161,6 +168,8 @@ import { formatChannelOrigin } from "./conversationTitle";
 import {
   chatDelegationsQuery,
   conversationIntent,
+  inheritedRunsQuery,
+  seedOrPrefetchInheritedRuns,
   sessionQuery,
   topicPreviewQuery,
   topicHistoryQuery,
@@ -663,7 +672,12 @@ export const Topic = memo(function Topic({
   );
   const activeRuns = hasLiveRun ? liveSessionRuns : propActiveRuns;
   const root = useMemo(
-    () => activeRuns.find((run) => run.id === propRoot.id) ?? propRoot,
+    () => {
+      // The overview refetch can still say "starting" after the timeline
+      // has received streaming text or even the entire reply.
+      const live = activeRuns.find((run) => run.id === propRoot.id);
+      return live ? mergeRunSnapshot(live, propRoot) : propRoot;
+    },
     [activeRuns, propRoot],
   );
   const handleOpen = useCallback(
@@ -1744,16 +1758,39 @@ type TopicTimelineRow =
   | Run
   | TopicSource
   | { opening: TopicOpening }
-  | { inherited: SessionHandoff };
+  | {
+      inheritedTruncated: {
+        shown: number;
+        total: number;
+        handoff: SessionHandoff;
+      };
+    }
+  | { inheritedRun: Run }
+  | {
+      forkBoundary: {
+        handoff: SessionHandoff;
+        shownCount?: number;
+        loading: boolean;
+        error?: Error | null;
+      };
+    };
 
+const topicMessageId = (row: TopicTimelineRow) =>
+  "inheritedTruncated" in row
+    ? "topic-inherited-truncated"
+    : "inheritedRun" in row
+      ? `inherited:${row.inheritedRun.id}`
+      : "forkBoundary" in row
+        ? "topic-fork-boundary"
+        : "opening" in row
+          ? "topic-opening"
+          : "message" in row
+            ? row.message.id
+            : row.id;
+
+// Keep the mounted row through send confirmation, but address it by the run ID.
 const topicRowKey = (row: TopicTimelineRow) =>
-  "inherited" in row
-    ? "topic-inherited"
-    : "opening" in row
-      ? "topic-opening"
-      : "message" in row
-        ? row.message.id
-        : runSendKey(row);
+  "id" in row ? runSendKey(row) : topicMessageId(row);
 
 function TopicConversationContent({
   query,
@@ -1803,28 +1840,7 @@ function TopicConversationContent({
   );
   const { session, agent } = props;
   const handoffFrom = session.handoffFrom;
-  const forkFromRun = useMutation({
-    mutationFn: (runId: string) =>
-      host.api<SessionView>(`/sessions/${encodeURIComponent(session.id)}/fork`, {
-        upToRunId: runId,
-      }),
-    onSuccess: (topic) => {
-      void host.client.invalidateQueries({
-        queryKey: ["chat", session.chatId],
-      });
-      void host.client.invalidateQueries({ queryKey: ["overview"] });
-      if (onOpenTopic) {
-        onOpenTopic(topic);
-      } else if (onOpenSiblingTopic) {
-        onOpenSiblingTopic(topic.session.id);
-      }
-    },
-    onError: (error) => toast.error(error.message),
-  });
-  const handleForkRun = useEventCallback((_sessionId: string, runId: string) => {
-    forkFromRun.mutate(runId);
-  });
-  const { data: overview } = useChatActivity(session.chatId, enabled);
+  const { data: overview } = useChatActivity(session.chatId, enabled, session.id);
   const parentChat = overview?.chat;
   const { data: channelSummaries } = useChannelSummaries(
     enabled && Boolean(parentChat?.channel || session.channel),
@@ -1878,6 +1894,61 @@ function TopicConversationContent({
       ),
     [session.id, props.root, query.data?.pages, query.hasNextPage, query.hasPreviousPage, overview?.runs],
   );
+  const inheritedQuery = useQuery({
+    ...inheritedRunsQuery(session.id),
+    enabled: enabled && Boolean(handoffFrom) && !query.hasNextPage,
+    subscribed: enabled && Boolean(handoffFrom) && !query.hasNextPage,
+  });
+  const forkFromRun = useMutation({
+    mutationFn: ({
+      sessionId,
+      runId,
+    }: {
+      sessionId: string;
+      runId: string;
+    }) =>
+      host.api<SessionView>(`/sessions/${encodeURIComponent(sessionId)}/fork`, {
+        upToRunId: runId,
+      }),
+    onSuccess: (topic, { sessionId, runId }) => {
+      let candidates: Run[] | undefined;
+      const inheritedRuns = inheritedQuery.data?.runs;
+      if (sessionId === session.id) {
+        const hasAllAncestors =
+          !query.hasNextPage &&
+          (!handoffFrom || (inheritedQuery.data && !inheritedQuery.data.truncated));
+        const target = runs.find((item) => item.id === runId);
+        if (hasAllAncestors && target) {
+          const ownSettled = runs.filter(
+            (item) =>
+              !item.superseded &&
+              isSettledHistoryStatus(item.status) &&
+              item.sequence <= target.sequence,
+          );
+          candidates = [...(inheritedRuns ?? []), ...ownSettled];
+        }
+      } else if (inheritedRuns && !inheritedQuery.data?.truncated) {
+        const idx = inheritedRuns.findIndex((item) => item.id === runId);
+        if (idx >= 0) {
+          candidates = inheritedRuns.slice(0, idx + 1);
+        }
+      }
+      seedOrPrefetchInheritedRuns(host.client, topic, candidates);
+      void host.client.invalidateQueries({
+        queryKey: ["chat", session.chatId],
+      });
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
+      if (onOpenTopic) {
+        onOpenTopic(topic);
+      } else if (onOpenSiblingTopic) {
+        onOpenSiblingTopic(topic.session.id);
+      }
+    },
+    onError: (error) => toast.error(error.message),
+  });
+  const handleForkRun = useEventCallback((sessionId: string, runId: string) => {
+    forkFromRun.mutate({ sessionId, runId });
+  });
   const gitRoots = useGitRoots(
     enabled ? agent.id : undefined,
     undefined,
@@ -1910,11 +1981,42 @@ function TopicConversationContent({
   const rows = useMemo<TopicTimelineRow[]>(() => {
     if (query.hasNextPage) return runs;
     const head: TopicTimelineRow[] = [];
-    if (session.handoffFrom) head.push({ inherited: session.handoffFrom });
+    if (handoffFrom) {
+      const inheritedRuns = inheritedQuery.data?.runs ?? [];
+      if (inheritedQuery.data?.truncated) {
+        head.push({
+          inheritedTruncated: {
+            shown: inheritedRuns.length,
+            total: inheritedQuery.data.total,
+            handoff: handoffFrom,
+          },
+        });
+      }
+      for (const inheritedRun of inheritedRuns) {
+        head.push({ inheritedRun });
+      }
+      head.push({
+        forkBoundary: {
+          handoff: handoffFrom,
+          shownCount: inheritedQuery.data ? inheritedRuns.length : undefined,
+          loading: inheritedQuery.isPending && !inheritedQuery.data,
+          error: inheritedQuery.error,
+        },
+      });
+    }
     if (props.source) head.push(props.source);
     if (session.opening?.brief.trim()) head.push({ opening: session.opening });
     return head.length > 0 ? [...head, ...runs] : runs;
-  }, [session.handoffFrom, props.source, session.opening, query.hasNextPage, runs]);
+  }, [
+    handoffFrom,
+    inheritedQuery.data,
+    inheritedQuery.isPending,
+    inheritedQuery.error,
+    props.source,
+    session.opening,
+    query.hasNextPage,
+    runs,
+  ]);
   const topicQuestions = useMemo(
     () => selectSessionQuestions(overview?.requests, session.id, runs),
     [overview?.requests, session.id, runs],
@@ -2038,12 +2140,23 @@ function TopicConversationContent({
     () => ({ kind: "topic" as const, sessionId: session.id }),
     [session.id],
   );
-  const loadedOrder = useMemo(() => rows.map(topicRowKey), [rows]);
+  const loadedOrder = useMemo(() => rows.map(topicMessageId), [rows]);
   const computeLocalHits = useCallback(
     (q: string): FindEntryHit[] => {
       const out: FindEntryHit[] = [];
       for (const row of rows) {
-        if ("inherited" in row) {
+        if ("inheritedTruncated" in row || "forkBoundary" in row) {
+          continue;
+        }
+        if ("inheritedRun" in row) {
+          const count = countLocalRunMatches(row.inheritedRun, q);
+          if (count > 0) {
+            out.push({
+              entryId: topicMessageId(row),
+              anchorId: props.root?.id,
+              count,
+            });
+          }
           continue;
         }
         if ("opening" in row) {
@@ -2171,15 +2284,20 @@ function TopicConversationContent({
       : undefined,
   );
   useFocusComposer(panel, find.open ? false : focus, onFocused);
-  const queuedRuns = useMemo(() => {
-    const items = overview?.runs.filter(
-      (run) =>
-        run.sessionId === session.id &&
-        run.status === "queued" &&
-        !(props.root?.status === "queued" && run.id === props.root.id),
+  const { queuedRuns, pendingSteerRuns } = useMemo(() => {
+    const result = partitionSessionQueuedRuns(
+      overview?.runs,
+      session.id,
+      activeRun,
+      props.root?.status === "queued" ? props.root.id : undefined,
     );
-    return items?.length ? items : emptyRuns;
-  }, [overview?.runs, session.id, props.root?.status, props.root?.id]);
+    return {
+      queuedRuns: result.queuedRuns.length ? result.queuedRuns : emptyRuns,
+      pendingSteerRuns: result.pendingSteerRuns.length
+        ? result.pendingSteerRuns
+        : emptyRuns,
+    };
+  }, [overview?.runs, session.id, activeRun, props.root?.status, props.root?.id]);
   const handleSent = useCallback(() => {
     const ack = Math.max(readCursor ?? 0, unreadSequence);
     if (ack > 0) onRead(session.id, ack);
@@ -2275,6 +2393,19 @@ function TopicConversationContent({
   const handoffLabelTitle =
     handoffSourceTitle ||
     (handoffFrom?.kind === "topic" ? t("chat.topic") : t("workspace.chat"));
+  const handleOpenHandoffOrigin = handoffFrom
+    ? () =>
+        onOpenRun(
+          {
+            chatId: session.chatId,
+            sessionId: handoffFrom.sessionId,
+            runId: handoffFrom.upToRunId ?? "",
+            agentId: session.agentId,
+            topic: handoffFrom.kind === "topic",
+          },
+          handoffLabelTitle,
+        )
+    : undefined;
   const delegationSource =
     delegations?.sources?.[session.id] ??
     (session.kind === "main" ? delegations?.source : undefined);
@@ -2326,7 +2457,9 @@ function TopicConversationContent({
   const tailRow = rows.at(-1);
   const tailContentSig =
     tailRow &&
-    !("inherited" in tailRow) &&
+    !("inheritedTruncated" in tailRow) &&
+    !("inheritedRun" in tailRow) &&
+    !("forkBoundary" in tailRow) &&
     !("opening" in tailRow) &&
     !("message" in tailRow)
       ? `${tailRow.id}:${tailRow.status}:${tailRow.finishedAt ?? ""}:${tailRow.items.length}:${tailRow.items.at(-1)?.status ?? ""}:${tailRow.items.at(-1)?.text.length ?? 0}`
@@ -2430,7 +2563,7 @@ function TopicConversationContent({
         <div className="topic-context-bar">
           {hasLeftContextItems && (
             <div className="topic-context-capsules">
-              {handoffFrom && (
+              {handoffFrom && handleOpenHandoffOrigin && (
                 <Button
                   variant="ghost"
                   size="sm"
@@ -2438,18 +2571,7 @@ function TopicConversationContent({
                   title={t("context.handoffFrom", {
                     title: handoffLabelTitle,
                   })}
-                  onClick={() =>
-                    onOpenRun(
-                      {
-                        chatId: session.chatId,
-                        sessionId: handoffFrom.sessionId,
-                        runId: handoffFrom.upToRunId ?? "",
-                        agentId: session.agentId,
-                        topic: handoffFrom.kind === "topic",
-                      },
-                      handoffLabelTitle,
-                    )
-                  }
+                  onClick={handleOpenHandoffOrigin}
                 >
                   <CornerUpLeft data-icon="inline-start" />
                   <span className="truncate">
@@ -2654,7 +2776,12 @@ function TopicConversationContent({
             onClose={find.onClose}
           />
         )}
-        {!query.data ? (
+        {!query.data ||
+        (Boolean(handoffFrom) &&
+          !query.hasNextPage &&
+          runs.length === 0 &&
+          inheritedQuery.isPending &&
+          !inheritedQuery.data) ? (
           <div className="min-h-0 flex-1">
             {query.error ? (
               <ErrorNotice
@@ -2675,8 +2802,10 @@ function TopicConversationContent({
             onVisibleEnd={visible && unreadSequence > lastReadCursor ? acknowledgeTopic : undefined}
             tailContentSig={tailContentSig}
             itemKey={topicRowKey}
+            messageId={topicMessageId}
             estimateItemSize={(row) => {
-              if ("inherited" in row) return 68;
+              if ("inheritedTruncated" in row || "forkBoundary" in row) return 32;
+              if ("inheritedRun" in row) return estimateRunHeight(row.inheritedRun);
               if ("opening" in row) return 200;
               if ("message" in row) return 320;
               return estimateRunHeight(row);
@@ -2716,13 +2845,53 @@ function TopicConversationContent({
             }
           >
             {(run) =>
-              "inherited" in run ? (
-                <InheritedContextPanel
-                  handoff={run.inherited}
-                  session={session}
+              "inheritedTruncated" in run ? (
+                <InheritedTruncatedBanner
+                  shown={run.inheritedTruncated.shown}
+                  total={run.inheritedTruncated.total}
+                  onOpenOrigin={handleOpenHandoffOrigin}
+                />
+              ) : "forkBoundary" in run ? (
+                <ForkBoundaryDivider
+                  handoff={run.forkBoundary.handoff}
+                  shownCount={run.forkBoundary.shownCount}
+                  loading={run.forkBoundary.loading}
+                  error={run.forkBoundary.error}
+                  onRetry={() => void inheritedQuery.refetch()}
+                  onOpenOrigin={handleOpenHandoffOrigin}
+                />
+              ) : "inheritedRun" in run ? (
+                <RunContent
+                  inherited
+                  showRuntimeHandoff={false}
+                  showChangeActions={false}
+                  canRecover={false}
+                  run={run.inheritedRun}
                   agent={agent}
-                  hasOwnRuns={runs.length > 0}
+                  session={session}
                   onOpenFile={onOpenFile}
+                  agents={overview.agents}
+                  delegatedRuns={delegations?.outgoing[run.inheritedRun.id]}
+                  onOpenRun={onOpenRun}
+                  onOpenAgent={onOpenAgent}
+                  requests={emptyRequests}
+                  allRequests={overview.requests}
+                  sessionBusy={!!activeRun}
+                  onQuote={onQuote}
+                  onForward={onForward}
+                  onFork={
+                    !agent.archived &&
+                    run.inheritedRun.status === "completed" &&
+                    !run.inheritedRun.superseded &&
+                    (onOpenTopic || onOpenSiblingTopic)
+                      ? handleForkRun
+                      : undefined
+                  }
+                  forkingRunId={
+                    forkFromRun.isPending
+                      ? forkFromRun.variables?.runId
+                      : undefined
+                  }
                 />
               ) : "opening" in run ? (
                 <TopicOpeningContent
@@ -2752,7 +2921,11 @@ function TopicConversationContent({
                       !session.handoffFrom &&
                       !session.opening?.brief.trim())
                   }
-                  run={run}
+                  run={
+                    run.id === activeRun?.id
+                      ? withPendingSteers(run, pendingSteerRuns)
+                      : run
+                  }
                   agent={agent}
                   session={session}
                   onOpenFile={onOpenFile}
@@ -2780,7 +2953,9 @@ function TopicConversationContent({
                       : undefined
                   }
                   forkingRunId={
-                    forkFromRun.isPending ? forkFromRun.variables : undefined
+                    forkFromRun.isPending
+                      ? forkFromRun.variables?.runId
+                      : undefined
                   }
                 />
               )

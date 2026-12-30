@@ -107,12 +107,14 @@ test("@ conversation mentions display timestamps and stay ordered most-recent-fi
   const bumpARun: Run = await bumpA.json();
   await waitCompleted(page.request, bumpARun.id);
 
-  // Open the agent's main chat so all three topics are eligible @ mention targets.
+  // Compose a new topic so all three topics and the main chat are eligible.
   await page.reload();
   await page.getByRole("button", { name: /Lever 通用机制横向对标审视/ }).first().click();
 
   const input = page.getByRole("textbox", { name: "发送消息", exact: true });
   await expect(input).toBeVisible();
+  const mode = page.getByRole("button", { name: "话题", exact: true });
+  if ((await mode.getAttribute("aria-pressed")) !== "true") await mode.click();
   await input.click();
   await input.fill("@lever通用");
 

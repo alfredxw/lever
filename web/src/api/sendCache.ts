@@ -252,6 +252,17 @@ export function removeOptimisticRunFromCaches(
 ): void {
   const { runId, chatId, sessionId } = target;
   if (!isOptimisticRunId(runId)) return;
+  patchQueriesPreservingInvalidation<Overview>(
+    queryClient,
+    ["overview"],
+    (old) => {
+      if (!old?.runs?.some((r) => r.id === runId)) return undefined;
+      return {
+        ...old,
+        runs: old.runs.filter((r) => r.id !== runId),
+      };
+    },
+  );
   if (chatId) {
     patchQueriesPreservingInvalidation<InfiniteData<ChatView>>(
       queryClient,
@@ -322,6 +333,27 @@ export function seedOptimisticRunInCaches(
       (old) => appendRunToSessionRuns(old, run),
     );
   }
+}
+
+export function seedOptimisticSteerInCaches(
+  queryClient: QueryClient,
+  run: Run,
+): void {
+  const nowMs = Date.now();
+  if (run.chatId) markLiveChatWrite(run.chatId, nowMs);
+  if (run.sessionId) markLiveSessionWrite(run.sessionId, nowMs);
+  patchQueriesPreservingInvalidation<Overview>(
+    queryClient,
+    ["overview"],
+    (old) => {
+      if (!old) return undefined;
+      if (old.runs.some((item) => item.id === run.id)) return undefined;
+      return {
+        ...old,
+        runs: [...old.runs, run],
+      };
+    },
+  );
 }
 
 export const ACTIVE_STATUSES = new Set([
@@ -772,7 +804,7 @@ export function seedSentRunInCaches(
   options: SeedSentRunOptions,
 ): void {
   const {
-    run,
+    run: sent,
     agentId,
     scope,
     projectId,
@@ -781,14 +813,29 @@ export function seedSentRunInCaches(
     isNewChat = false,
     initialTopicPageSize = 12,
   } = options;
-  if (!run.id || !run.chatId || !run.sessionId) return;
+  if (!sent.id || !sent.chatId || !sent.sessionId) return;
+  const isTopic = sent.operation === "topic";
+  const isMain = sent.operation === "main";
+  const isReply = sent.operation === "reply";
+  // A reply can reach the visible timeline before the send response. A
+  // standalone Topic or the Agent's topic list need not have a Chat tab.
+  const cachedRun = (key: readonly unknown[]) =>
+    queryClient
+      .getQueryData<InfiniteData<{ runs: Run[] }>>(key)
+      ?.pages[0]?.runs.find((item) => item.id === sent.id);
+  let run = mergeRunSnapshot(sent, cachedRun(["chat", sent.chatId]));
+  if (isTopic) {
+    run = mergeRunSnapshot(run, cachedRun(["agent-topics", agentId]));
+  } else if (isReply) {
+    run = mergeRunSnapshot(
+      run,
+      cachedRun(["session", sent.sessionId, "runs", initialTopicPageSize]),
+    );
+  }
   const nowMs = Date.now();
   markLiveChatWrite(run.chatId, nowMs);
   markLiveSessionWrite(run.sessionId, nowMs);
 
-  const isTopic = run.operation === "topic";
-  const isMain = run.operation === "main";
-  const isReply = run.operation === "reply";
   const effectiveWorkingCopyId =
     options.workingCopyId ??
     (handoffFromSessionId ? sourceSession?.workingCopyId : undefined);
@@ -843,15 +890,20 @@ export function seedSentRunInCaches(
     (old) => {
       if (!old) return undefined;
       let changed = false;
-      let runs = old.runs;
-      if (isLiveOverviewStatus(run.status)) {
-        const index = runs.findIndex((item) => item.id === run.id);
-        const merged = index >= 0 ? mergeRunSnapshot(run, runs[index]) : run;
+      const stripped = stripMatchingOptimisticRuns(old.runs, run);
+      let runs = stripped;
+      if (stripped !== old.runs) changed = true;
+      const index = runs.findIndex((item) => item.id === run.id);
+      const merged = index >= 0 ? mergeRunSnapshot(run, runs[index]) : run;
+      if (isLiveOverviewStatus(merged.status)) {
         if (index < 0 || merged !== runs[index]) {
           runs = runs.slice();
           runs[index < 0 ? runs.length : index] = merged;
           changed = true;
         }
+      } else if (index >= 0) {
+        runs = runs.filter((item) => item.id !== run.id);
+        changed = true;
       }
       let chats = old.chats;
       if (isNewChat && !chats.some((item) => item.id === run.chatId)) {
