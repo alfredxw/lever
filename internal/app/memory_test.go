@@ -13,6 +13,8 @@ import (
 	"unicode/utf8"
 
 	"lever/internal/model"
+	"lever/internal/plugin"
+	larkbot "lever/internal/plugin/builtin/lark-bot"
 	"lever/internal/store"
 )
 
@@ -313,17 +315,22 @@ func TestMemoryIsolationAndTurnSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !isMemoryIsolatedContext(ctx, a.Store.ReadDB(), model.Chat{Channel: "feishu"}, model.Session{}) {
-		t.Fatal("expected channel chat isolated")
+	if !a.isMemoryIsolatedContext(ctx, a.Store.ReadDB(), model.Chat{Channel: "feishu"}, model.Session{}, false) {
+		t.Fatal("expected bot channel chat isolated")
 	}
-	if !isMemoryIsolatedContext(ctx, a.Store.ReadDB(), model.Chat{}, model.Session{DelegatedFrom: &model.RemoteDelegationSource{DeviceID: "d2"}}) {
+	if !a.isMemoryIsolatedContext(ctx, a.Store.ReadDB(), model.Chat{}, model.Session{DelegatedFrom: &model.RemoteDelegationSource{DeviceID: "d2"}}, false) {
 		t.Fatal("expected remote delegation isolated")
 	}
-	if !isMemoryIsolatedContext(ctx, a.Store.ReadDB(), model.Chat{SharedScope: &model.SharedScope{HubID: "h1", SpaceID: "team-1"}}, model.Session{}) {
+	if !a.isMemoryIsolatedContext(ctx, a.Store.ReadDB(), model.Chat{SharedScope: &model.SharedScope{HubID: "h1", SpaceID: "team-1"}}, model.Session{}, false) {
 		t.Fatal("expected team shared chat isolated")
 	}
-	if isMemoryIsolatedContext(ctx, a.Store.ReadDB(), model.Chat{SharedScope: &model.SharedScope{HubID: "h1", SpaceID: "personal-1"}}, model.Session{}) {
+	if a.isMemoryIsolatedContext(ctx, a.Store.ReadDB(), model.Chat{SharedScope: &model.SharedScope{HubID: "h1", SpaceID: "personal-1"}}, model.Session{}, false) {
 		t.Fatal("expected personal shared chat NOT isolated")
+	}
+	if a.isMemoryIsolatedContext(ctx, a.Store.ReadDB(), model.Chat{Source: "user"}, model.Session{
+		Channel: &model.ChannelOrigin{Channel: "lever.larkx", ChatID: "123", Kind: "group", Command: "/ai"},
+	}, false) {
+		t.Fatal("expected personal channel topic NOT isolated")
 	}
 
 	chat := model.Chat{ID: "chat-1", AgentID: agent.ID, Title: "Local", Source: "local"}
@@ -456,5 +463,259 @@ func TestAgentMemoryCLITools(t *testing.T) {
 	owner.mu.Unlock()
 	if _, err := a.MemoryWriteCLI(ctx, auth, MemoryWriteInput{Action: "append", Text: "- blocked"}); err == nil {
 		t.Fatal("expected read_only MemoryWriteCLI error")
+	}
+}
+
+func TestPersonalChannelAndBotAdminDMMemoryAccess(t *testing.T) {
+	a, agent := openMemoryTestApp(t)
+	ctx := t.Context()
+
+	if _, err := a.SaveAgentMemory(ctx, agent.ID, "- Never wrap @mentions in backticks\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register a Feishu bot (admin = ou_admin) and a personal channel plugin.
+	feishuCfg := feishuStoreConfig{
+		Bots: []storedFeishuBotConfig{{
+			feishuBotConfig: feishuBotConfig{
+				ID: "bot-feishu-1",
+				Settings: model.FeishuBotSettings{
+					DMAccess: "admin",
+					Admins:   []string{"ou_admin"},
+				},
+			},
+		}},
+	}
+	personalPlug := model.Plugin{
+		ID:        "plug-larkx",
+		Installed: true,
+		Enabled:   true,
+		Manifest: model.PluginManifest{
+			Contributes: model.PluginContributions{
+				Channels: []model.ChannelContribution{{Driver: plugin.PersonalChannelDriver}},
+			},
+		},
+	}
+
+	mainChat := model.Chat{ID: "chat-main", AgentID: agent.ID, Title: "Main", Source: "user"}
+	legacyPersonalChat := model.Chat{ID: "chat-legacy-personal", AgentID: agent.ID, Title: "Larkx", Source: "channel", Channel: personalPlug.ID}
+	botChat := model.Chat{ID: "chat-bot", AgentID: agent.ID, Title: "Feishu Bot", Source: "channel", Channel: larkbot.ChannelID}
+
+	personalTopic := model.Session{
+		ID:        "sess-personal-group",
+		ChatID:    mainChat.ID,
+		AgentID:   agent.ID,
+		Kind:      "topic",
+		Title:     "Team Group · /ai",
+		Source:    "channel",
+		Scope:     agent.Profile.Scope,
+		Selection: model.Selection{Provider: agent.Profile.Provider},
+		Channel:   &model.ChannelOrigin{Channel: personalPlug.ID, BotName: "Larkx", ChatID: "grp_1", ChatName: "Team Group", Kind: "group", Command: "/ai"},
+	}
+	botAdminDMSess := model.Session{
+		ID:      "sess-bot-admin-dm",
+		ChatID:  botChat.ID,
+		AgentID: agent.ID,
+		Kind:    "topic",
+		Source:  "channel",
+		Channel: &model.ChannelOrigin{Channel: larkbot.ChannelID, BotID: "bot-feishu-1", ChatID: "dm_admin", Kind: "dm"},
+	}
+	botGuestDMSess := model.Session{
+		ID:      "sess-bot-guest-dm",
+		ChatID:  botChat.ID,
+		AgentID: agent.ID,
+		Kind:    "topic",
+		Source:  "channel",
+		Channel: &model.ChannelOrigin{Channel: larkbot.ChannelID, BotID: "bot-feishu-1", ChatID: "dm_guest", Kind: "dm"},
+	}
+	botGroupSess := model.Session{
+		ID:      "sess-bot-group",
+		ChatID:  botChat.ID,
+		AgentID: agent.ID,
+		Kind:    "topic",
+		Source:  "channel",
+		Channel: &model.ChannelOrigin{Channel: larkbot.ChannelID, BotID: "bot-feishu-1", ChatID: "grp_bot", Kind: "group"},
+	}
+
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec("INSERT INTO channel_connections(kind,data) VALUES(?,?)", larkbot.ChannelID, store.JSON(feishuCfg)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO plugins(id,data) VALUES(?,?)", personalPlug.ID, store.JSON(personalPlug)); err != nil {
+			return err
+		}
+		for _, ch := range []model.Chat{mainChat, legacyPersonalChat, botChat} {
+			if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", ch.ID, ch.AgentID, store.JSON(ch)); err != nil {
+				return err
+			}
+		}
+		for _, s := range []model.Session{personalTopic, botAdminDMSess, botGuestDMSess, botGroupSess} {
+			if _, err := tx.Exec("INSERT INTO sessions(id,chat_id,kind,data) VALUES(?,?,?,?)", s.ID, s.ChatID, s.Kind, store.JSON(s)); err != nil {
+				return err
+			}
+		}
+		seedBotRun := func(runID string, s model.Session, meta feishuDeliveryMeta) error {
+			r := model.Run{ID: runID, SessionID: s.ID, ChatID: s.ChatID, AgentID: agent.ID, Input: "hi", Status: "completed", CreatedAt: now()}
+			if err := store.InsertRun(tx, &r, "cmd-"+runID, "h-"+runID); err != nil {
+				return err
+			}
+			_, err := tx.Exec("INSERT INTO feishu_delivery_meta(run_id,data) VALUES(?,?)", runID, store.JSON(meta))
+			return err
+		}
+		if err := seedBotRun("run-bot-admin-dm", botAdminDMSess, feishuDeliveryMeta{BotID: "bot-feishu-1", RemoteChatID: "dm_admin", RemoteUserID: "ou_admin", ChatType: "dm"}); err != nil {
+			return err
+		}
+		if err := seedBotRun("run-bot-guest-dm", botGuestDMSess, feishuDeliveryMeta{BotID: "bot-feishu-1", RemoteChatID: "dm_guest", RemoteUserID: "ou_stranger", ChatType: "dm"}); err != nil {
+			return err
+		}
+		if err := seedBotRun("run-bot-group", botGroupSess, feishuDeliveryMeta{BotID: "bot-feishu-1", RemoteChatID: "grp_bot", RemoteUserID: "ou_admin", ChatType: "group"}); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy personal channel chat without session.Channel is not isolated.
+	if a.isMemoryIsolatedContext(ctx, a.Store.ReadDB(), legacyPersonalChat, model.Session{ID: "s-legacy", ChatID: legacyPersonalChat.ID, AgentID: agent.ID}, false) {
+		t.Fatal("expected legacy personal channel chat NOT isolated")
+	}
+
+	registerExec := func(tok string, s model.Session, run model.Run) (*execution, func()) {
+		ex := &execution{
+			app:          a,
+			ctx:          ctx,
+			contextToken: tok,
+			profile:      agent.Profile,
+			session:      s,
+			run:          run,
+		}
+		a.mu.Lock()
+		a.active[run.ID] = ex
+		a.mu.Unlock()
+		return ex, func() {
+			a.mu.Lock()
+			delete(a.active, run.ID)
+			a.mu.Unlock()
+		}
+	}
+
+	// 1. Personal channel group /ai turn (with ChannelPrompt) gets turn-1 memory, full builtin skills, context access, and memory CLI writes.
+	personalExec, cleanupPersonal := registerExec("tok-personal", personalTopic, model.Run{
+		ID:            "run-personal-1",
+		SessionID:     personalTopic.ID,
+		ChatID:        mainChat.ID,
+		AgentID:       agent.ID,
+		Status:        "running",
+		ChannelPrompt: "Triggered by /ai in group",
+		Selection:     model.Selection{Permission: "auto"},
+	})
+	defer cleanupPersonal()
+
+	gotCtx, err := personalExec.turnMemoryContext(ctx)
+	if err != nil || !strings.Contains(gotCtx, "Never wrap @mentions in backticks") || !strings.Contains(gotCtx, "GEMINI.md/CLAUDE.md") {
+		t.Fatalf("expected personal channel turn-1 memory snapshot, got %q err=%v", gotCtx, err)
+	}
+	if personalExec.isExternalChannelSession() {
+		t.Fatal("expected personal channel topic to receive full builtin skills (not external channel scope)")
+	}
+	if a.isExecutionContextIsolated(ctx, personalExec) {
+		t.Fatal("expected personal channel topic NOT context-isolated")
+	}
+	if personalExec.canCreateTopicsLocked() {
+		t.Fatal("expected topic creation disabled during active channel prompt turn")
+	}
+	personalExec.run.ChannelPrompt = ""
+	if !personalExec.canCreateTopicsLocked() {
+		t.Fatal("expected Lever desktop follow-up in personal channel topic to allow topic creation")
+	}
+	// Verify newExecution keeps Feishu /ai turns unattended while treating Lever desktop follow-ups in a personal channel topic as interactive.
+	a.mu.Lock()
+	inboundPersonalExec := a.newExecution(model.Run{ID: "run-in-personal", SessionID: personalTopic.ID, ChatID: mainChat.ID, AgentID: agent.ID, ChannelPrompt: "Triggered by /ai"}, personalTopic, agent.Profile, "", model.Provider{ID: "lever.claude", Type: "claude"}, nil)
+	desktopPersonalExec := a.newExecution(model.Run{ID: "run-desk-personal", SessionID: personalTopic.ID, ChatID: mainChat.ID, AgentID: agent.ID}, personalTopic, agent.Profile, "", model.Provider{ID: "lever.claude", Type: "claude"}, nil)
+	a.mu.Unlock()
+	if !inboundPersonalExec.unattended {
+		t.Fatal("expected inbound /ai turn with ChannelPrompt to remain unattended")
+	}
+	if desktopPersonalExec.unattended {
+		t.Fatal("expected Lever desktop follow-up in personal channel topic to be interactive (not unattended)")
+	}
+	if _, err := a.MemoryWriteCLI(ctx, "Bearer tok-personal", MemoryWriteInput{Action: "append", Text: "- Use plain @Name in Feishu"}); err != nil {
+		t.Fatalf("expected MemoryWriteCLI append allowed in personal channel topic, got %v", err)
+	}
+
+	// /remember directly in personal channel topic succeeds.
+	remRun, err := a.Send(ctx, model.SendInput{
+		CommandID: "cmd-rem-personal-topic",
+		ChatID:    mainChat.ID,
+		SessionID: personalTopic.ID,
+		Operation: "reply",
+		Text:      "/remember Always prefix AI replies",
+	})
+	if err != nil || remRun.Status != "completed" {
+		t.Fatalf("expected /remember in personal channel topic to succeed, got run=%+v err=%v", remRun, err)
+	}
+
+	// 2. Feishu Bot Admin DM gets turn-1 memory, full builtin skills, and CLI write access.
+	adminDMExec, cleanupAdminDM := registerExec("tok-admin-dm", botAdminDMSess, model.Run{
+		ID:            "run-bot-admin-dm",
+		SessionID:     botAdminDMSess.ID,
+		ChatID:        botChat.ID,
+		AgentID:       agent.ID,
+		ChannelPrompt: "Feishu DM from admin",
+		Selection:     model.Selection{Permission: "auto"},
+	})
+	defer cleanupAdminDM()
+
+	if got, err := adminDMExec.turnMemoryContext(ctx); err != nil || !strings.Contains(got, "Always prefix AI replies") {
+		t.Fatalf("expected bot admin DM memory snapshot, got %q err=%v", got, err)
+	}
+	if adminDMExec.isExternalChannelSession() {
+		t.Fatal("expected bot admin DM to receive full builtin skills")
+	}
+	if _, err := a.MemoryWriteCLI(ctx, "Bearer tok-admin-dm", MemoryWriteInput{Action: "append", Text: "- Admin DM note"}); err != nil {
+		t.Fatalf("expected MemoryWriteCLI allowed in bot admin DM, got %v", err)
+	}
+
+	// 3. Feishu Bot Guest DM remains isolated.
+	guestDMExec, cleanupGuestDM := registerExec("tok-guest-dm", botGuestDMSess, model.Run{
+		ID:            "run-bot-guest-dm",
+		SessionID:     botGuestDMSess.ID,
+		ChatID:        botChat.ID,
+		AgentID:       agent.ID,
+		ChannelPrompt: "Feishu DM from guest",
+		Selection:     model.Selection{Permission: "full_access"},
+	})
+	defer cleanupGuestDM()
+
+	if got, err := guestDMExec.turnMemoryContext(ctx); err != nil || got != "" {
+		t.Fatalf("expected bot guest DM isolated from memory snapshot, got %q err=%v", got, err)
+	}
+	if !guestDMExec.isExternalChannelSession() {
+		t.Fatal("expected bot guest DM to stay in restricted channel skill scope")
+	}
+	if _, err := a.MemoryWriteCLI(ctx, "Bearer tok-guest-dm", MemoryWriteInput{Action: "append", Text: "- Guest injection"}); err == nil {
+		t.Fatal("expected MemoryWriteCLI rejected in bot guest DM")
+	}
+
+	// 4. Feishu Bot Group remains isolated by default (even when an admin speaks in a shared group).
+	groupExec, cleanupGroup := registerExec("tok-bot-group", botGroupSess, model.Run{
+		ID:            "run-bot-group",
+		SessionID:     botGroupSess.ID,
+		ChatID:        botChat.ID,
+		AgentID:       agent.ID,
+		ChannelPrompt: "Feishu group message",
+		Selection:     model.Selection{Permission: "full_access"},
+	})
+	defer cleanupGroup()
+
+	if got, err := groupExec.turnMemoryContext(ctx); err != nil || got != "" {
+		t.Fatalf("expected bot group isolated from memory snapshot by default, got %q err=%v", got, err)
+	}
+	if !groupExec.isExternalChannelSession() {
+		t.Fatal("expected bot group to stay in restricted channel skill scope")
+	}
+	if _, err := a.MemoryWriteCLI(ctx, "Bearer tok-bot-group", MemoryWriteInput{Action: "append", Text: "- Group injection"}); err == nil {
+		t.Fatal("expected MemoryWriteCLI rejected in bot group by default")
 	}
 }

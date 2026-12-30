@@ -741,9 +741,9 @@ fun AgentProfileSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                            Text(L("外部消息渠道隔离", "Isolate External Channels"), style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
+                            Text(L("第三方与共享会话隔离", "Isolate Third-Party & Shared Sessions"), style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
                             Text(
-                                L("外部渠道、远程委托与团队共享会话不读写记忆。", "External channels, remote delegations, and shared sessions do not read or write memory."),
+                                L("第三方/多人机器人渠道、远程委托与团队共享会话不读写记忆；个人号与管理员私聊不受限。", "Multi-user or non-admin bot channels, remote delegations, and team shared chats do not read or write memory. Personal channels and admin DMs keep access."),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.inkTertiary,
                             )

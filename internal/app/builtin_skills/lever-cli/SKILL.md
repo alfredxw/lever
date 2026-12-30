@@ -1,6 +1,6 @@
 ---
 name: lever-cli
-description: Quick reference for scoped `lever` CLI commands available to this Agent: request user action, login/OAuth codes, secrets, or free-text input (`lever ask`, triggering Lever's attention card & notifications), manage recurring session watches (`lever watch`) and run notifications (`lever run notify`/`silence`), read chat context or `@` references, manage `MEMORY.md`, create Board work items, create a new Agent, or transfer files with paired devices. Use whenever asking the user to sign in, paste an auth code/token/password, confirm a manual step, set up recurring monitoring, or perform any of those Lever workspace actions.
+description: Quick reference for scoped `lever` CLI commands available to this Agent: persist or update this Agent's `MEMORY.md` (`lever memory read|append|replace`), request user action, login/OAuth codes, secrets, or free-text input (`lever ask`, triggering Lever's attention card & notifications), manage recurring session watches (`lever watch`) and run notifications (`lever run notify`/`silence`), read chat context or `@` references, create Board work items, create a new Agent, or transfer files with paired devices. Use whenever the user asks to remember/forget/save a preference or rule to Agent memory, or when asking the user to sign in, paste an auth code/token/password, confirm a manual step, set up recurring monitoring, or perform any of those Lever workspace actions.
 ---
 
 # Lever Agent CLI
@@ -29,7 +29,7 @@ Whenever you need the user to open a sign-in/OAuth link, paste an authorization 
 ## Persistent MEMORY.md (8 KB Agent / 16 KB Automation)
 - Read live `MEMORY.md` before updating or consolidating:
   `lever memory read` (Agent memory) / `lever memory read --scope automation` (this automation's cross-run memory)
-- Agent memory — only write when the user explicitly asks to remember, forget, update, or consolidate memory (or during an authorized auto-write memory review):
+- Agent memory — when the user asks to remember, forget, update, or consolidate a durable preference, convention, or pitfall (e.g. "记住" / "记一下" / "remember"), persist it immediately to this Agent's `MEMORY.md` via `lever memory` instead of only acknowledging in chat or editing runtime-global files (`GEMINI.md`, `CLAUDE.md`, `~/.codex/memories/MEMORY.md`). Do not modify Agent memory proactively outside explicit user requests or an authorized auto-write memory review:
   `lever memory append --text "- concise durable rule"`
   `lever memory replace --old "<exact unique substring>" --new "<replacement or empty to delete>"`
   (Pass `-` for `--text`, `--old`, or `--new` to read from stdin.)

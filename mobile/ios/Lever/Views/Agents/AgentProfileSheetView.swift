@@ -2381,10 +2381,10 @@ struct AgentProfileSheetView: View {
 
             Toggle(isOn: $memoryIsolateExternal) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(L("外部消息渠道隔离", "Isolate External Channels"))
+                    Text(L("第三方与共享会话隔离", "Isolate Third-Party & Shared Sessions"))
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(LeverTheme.inkPrimary)
-                    Text(L("外部渠道、远程委托与团队共享会话不读写记忆。", "External channels, remote delegations, and shared team chats won't read or write memory."))
+                    Text(L("第三方/多人机器人渠道、远程委托与团队共享会话不读写记忆；个人号与管理员私聊不受限。", "Multi-user or non-admin bot channels, remote delegations, and team shared chats won't read or write memory. Personal channels and admin DMs keep access."))
                         .font(.system(size: 12))
                         .foregroundStyle(LeverTheme.inkTertiary)
                 }

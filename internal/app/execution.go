@@ -1067,19 +1067,56 @@ func (e *execution) resolvePendingPermission() error {
 	return err
 }
 
-func (e *execution) isExternalIsolatedLocked() bool {
-	return e.session.Channel != nil || e.session.DelegatedFrom != nil || e.run.Channel != nil || e.run.ChannelPrompt != ""
-}
-
-func (e *execution) isChannelChat() bool {
-	if e.session.Channel != nil || e.run.Channel != nil || e.run.ChannelPrompt != "" {
+func (a *App) isExecutionContextIsolated(ctx context.Context, owner *execution) bool {
+	if a.isOperatorIsolatedExecution(ctx, owner) {
 		return true
 	}
-	var channel string
-	if err := e.app.Store.ReadDB().QueryRowContext(e.ctx, "SELECT COALESCE(json_extract(data,'$.channel'),'') FROM chats WHERE id=?", e.session.ChatID).Scan(&channel); err != nil {
+	owner.mu.Lock()
+	run, session := owner.run, owner.session
+	owner.mu.Unlock()
+	if session.DelegatedFrom != nil {
+		return true
+	}
+	q := a.Store.ReadDB()
+	if session.Channel != nil {
+		if isPersonalChannelOrigin(ctx, q, session.Channel) || a.isOwnerBotDMSession(ctx, q, session, false) {
+			return false
+		}
+		return true
+	}
+	if run.Channel != nil || run.ChannelPrompt != "" {
+		if a.isOwnerBotDMTurn(ctx, q, run.ID, session, false) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// isExternalChannelSession reports whether this session is bound to a
+// third-party or multi-user bot channel (as opposed to a local chat, a
+// single-owner personal channel such as Larkx /ai, or an admin-only bot DM).
+// Kept strictly session-scoped so builtin skill bundling does not flip
+// mid-session or invalidate warm runtime caches.
+func (e *execution) isExternalChannelSession() bool {
+	q := e.app.Store.ReadDB()
+	if e.session.Channel == nil {
+		var channel string
+		if err := q.QueryRowContext(e.ctx, "SELECT COALESCE(json_extract(data,'$.channel'),'') FROM chats WHERE id=?", e.session.ChatID).Scan(&channel); err != nil {
+			return false
+		}
+		if channel == "" {
+			return false
+		}
+		return !isPersonalChannelPluginID(e.ctx, q, channel)
+	}
+	if isPersonalChannelOrigin(e.ctx, q, e.session.Channel) {
 		return false
 	}
-	return channel != ""
+	if e.app.isOwnerBotDMSession(e.ctx, q, e.session, false) {
+		return false
+	}
+	return true
 }
 
 func (e *execution) execute() error {
@@ -1115,7 +1152,7 @@ func (e *execution) execute() error {
 	// not restart warm residents or invalidate prompt caches.
 	builtinScope := builtinSkillsNone
 	if e.session.ParentRunID == "" && e.session.DelegatedFrom == nil {
-		if e.isChannelChat() {
+		if e.isExternalChannelSession() {
 			builtinScope = builtinSkillsChannel
 		} else {
 			builtinScope = builtinSkillsFull
@@ -1240,7 +1277,7 @@ func (e *execution) execute() error {
 					return cancelErr
 				}
 			}
-			if !e.unattended && e.isChannelChat() {
+			if !e.unattended && e.isExternalChannelSession() {
 				e.mu.Lock()
 				e.unattended = true
 				e.mu.Unlock()

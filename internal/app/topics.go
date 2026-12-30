@@ -101,9 +101,8 @@ func (a *App) ListTopicsCLI(ctx context.Context, authHeader string, in ListTopic
 				return nil, err
 			}
 		} else {
-			opIsolated := a.isOperatorIsolatedExecution(ctx, owner)
+			isolated := a.isExecutionContextIsolated(ctx, owner)
 			owner.mu.Lock()
-			isolated := opIsolated || owner.isExternalIsolatedLocked()
 			chatID = owner.run.ChatID
 			owner.mu.Unlock()
 			if isolated {
@@ -172,7 +171,7 @@ func (e *execution) canCreateTopicsLocked() bool {
 		!e.run.Quiet &&
 		e.session.ParentRunID == "" &&
 		e.session.DelegatedFrom == nil &&
-		e.session.Channel == nil &&
+		(e.session.Channel == nil || (e.session.Channel.BotID == "" && e.session.Channel.Command != "")) &&
 		e.run.Channel == nil &&
 		e.run.ChannelPrompt == ""
 }

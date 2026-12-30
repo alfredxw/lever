@@ -569,7 +569,7 @@ func (a *App) lookupMemorySuggestionOrigin(ctx context.Context, agent model.Agen
 	if err != nil || chat.AgentID != agent.ID {
 		return "", "", "", ""
 	}
-	if agent.Profile.EffectiveMemoryIsolateExternal() && isMemoryIsolatedContext(ctx, a.Store.ReadDB(), chat, session) {
+	if agent.Profile.EffectiveMemoryIsolateExternal() && a.isMemoryIsolatedContext(ctx, a.Store.ReadDB(), chat, session, false) {
 		return "", "", "", ""
 	}
 	title := strings.TrimSpace(session.Title)
@@ -1192,7 +1192,7 @@ ORDER BY r.sequence ASC`, agentID, sinceSeq, ceilingSeq, ceilingSeq, excludeRunI
 		if isolate {
 			iso, seen := isolatedCache[session.ID]
 			if !seen {
-				iso = isMemoryIsolatedContext(ctx, q, chat, session)
+				iso = a.isMemoryIsolatedContext(ctx, q, chat, session, false)
 				isolatedCache[session.ID] = iso
 			}
 			if iso {
@@ -1359,17 +1359,22 @@ func (a *App) MemorySuggestCLI(ctx context.Context, authHeader string, input Mem
 
 func (a *App) checkExecutionMemoryReviewWriteAccess(ctx context.Context, owner *execution, requiredMode string) (string, error) {
 	owner.mu.Lock()
-	defer owner.mu.Unlock()
 	if err := owner.ctx.Err(); err != nil {
+		owner.mu.Unlock()
 		return "", err
 	}
 	if owner.permissionChange != nil {
+		owner.mu.Unlock()
 		return "", conflict("Wait for the permission change to finish")
 	}
 	if owner.run.MemoryReview != requiredMode {
+		owner.mu.Unlock()
 		return "", invalid("Memory review write capability is not enabled for this run")
 	}
-	agent, err := store.Get[model.Agent](ctx, a.Store.ReadDB(), "SELECT data FROM agents WHERE id=?", owner.session.AgentID)
+	run, session, inherited := owner.run, owner.session, owner.inheritedIsolated
+	owner.mu.Unlock()
+
+	agent, err := store.Get[model.Agent](ctx, a.Store.ReadDB(), "SELECT data FROM agents WHERE id=?", session.AgentID)
 	if err != nil {
 		return "", err
 	}
@@ -1379,8 +1384,8 @@ func (a *App) checkExecutionMemoryReviewWriteAccess(ctx context.Context, owner *
 	if !agent.Profile.EffectiveMemoryEnabled() {
 		return "", conflict("Persistent memory is disabled for this Agent")
 	}
-	if owner.isMemoryIsolated(ctx, agent.Profile) {
-		return "", invalid("Persistent memory is isolated in external channels, remote delegations, and team shared chats")
+	if a.isExecutionMemoryIsolated(ctx, agent.Profile, run, session, inherited) {
+		return "", invalid(persistentMemoryIsolatedMessage)
 	}
-	return owner.session.AgentID, nil
+	return session.AgentID, nil
 }

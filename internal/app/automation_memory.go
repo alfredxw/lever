@@ -359,26 +359,31 @@ func (a *App) stageAutomationRememberWrite(automationID, arg string) (mem model.
 
 func (a *App) checkExecutionAutomationMemoryAccess(ctx context.Context, owner *execution, write bool) (model.Automation, error) {
 	owner.mu.Lock()
-	defer owner.mu.Unlock()
 	if err := owner.ctx.Err(); err != nil {
+		owner.mu.Unlock()
 		return model.Automation{}, err
 	}
 	if write {
 		if owner.run.DisableWriteTools || owner.run.MemoryReview != "" {
+			owner.mu.Unlock()
 			return model.Automation{}, invalid("This run cannot write automation memory")
 		}
 		if owner.permissionChange != nil {
+			owner.mu.Unlock()
 			return model.Automation{}, conflict("Wait for the permission change to finish")
 		}
 	}
-	agent, err := store.Get[model.Agent](ctx, a.Store.ReadDB(), "SELECT data FROM agents WHERE id=?", owner.session.AgentID)
+	run, session, inherited := owner.run, owner.session, owner.inheritedIsolated
+	owner.mu.Unlock()
+
+	agent, err := store.Get[model.Agent](ctx, a.Store.ReadDB(), "SELECT data FROM agents WHERE id=?", session.AgentID)
 	if err != nil {
 		return model.Automation{}, err
 	}
-	if owner.isMemoryIsolated(ctx, agent.Profile) {
-		return model.Automation{}, invalid("Automation memory is isolated in external channels, remote delegations, and team shared chats")
+	if a.isExecutionMemoryIsolated(ctx, agent.Profile, run, session, inherited) {
+		return model.Automation{}, invalid(automationMemoryIsolatedMessage)
 	}
-	plan, ok, err := a.resolveSessionAutomationForMemory(ctx, a.Store.ReadDB(), owner.run.AutomationID, owner.session)
+	plan, ok, err := a.resolveSessionAutomationForMemory(ctx, a.Store.ReadDB(), run.AutomationID, session)
 	if err != nil {
 		return model.Automation{}, err
 	}

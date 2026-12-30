@@ -152,11 +152,11 @@ func (a *App) FindChatContextCLI(ctx context.Context, authHeader string, in Find
 			}
 			return a.findChatContext(ctx, explicitChat, "", "", findContextInput{Query: in.Query})
 		}
-		isolated := a.isOperatorIsolatedExecution(ctx, owner)
+		isolated := a.isExecutionContextIsolated(ctx, owner)
 		owner.mu.Lock()
 		run := owner.run
 		isolatedSessionID := ""
-		if isolated || owner.isExternalIsolatedLocked() {
+		if isolated {
 			isolatedSessionID = owner.session.ID
 		}
 		owner.mu.Unlock()
@@ -198,11 +198,11 @@ func (a *App) ReadChatContextCLI(ctx context.Context, authHeader string, in Read
 			}
 			return a.readChatContext(ctx, model.Run{ChatID: explicitChat}, "", req)
 		}
-		isolated := a.isOperatorIsolatedExecution(ctx, owner)
+		isolated := a.isExecutionContextIsolated(ctx, owner)
 		owner.mu.Lock()
 		run := owner.run
 		isolatedSessionID := ""
-		if isolated || owner.isExternalIsolatedLocked() {
+		if isolated {
 			isolatedSessionID = owner.session.ID
 		}
 		owner.mu.Unlock()
@@ -340,7 +340,7 @@ WHERE (id=? AND (chat_id=? OR ? OR ?)) OR (chat_id=? AND ?='main' AND kind='main
 			targetID, run.ChatID, mentioned, localDelegated, run.ChatID, targetID).Scan(&sessionID, &chatID, &kind, &sourceID)
 	}
 	if errors.Is(err, sql.ErrNoRows) && isMemoryReview && targetID != "" && targetID != "main" {
-		if allowed, sID, cID, k, srcID, aErr := allowMemoryReviewSessionRead(ctx, tx, run, targetID); aErr != nil {
+		if allowed, sID, cID, k, srcID, aErr := a.allowMemoryReviewSessionRead(ctx, tx, run, targetID); aErr != nil {
 			return out, aErr
 		} else if allowed {
 			sessionID, chatID, kind, sourceID, err = sID, cID, k, srcID, nil
@@ -499,7 +499,7 @@ func memoryReviewContextMessages(run model.Run, kind string) []ContextMessage {
 	return messages
 }
 
-func allowMemoryReviewSessionRead(ctx context.Context, tx *sql.Tx, caller model.Run, targetID string) (bool, string, string, string, string, error) {
+func (a *App) allowMemoryReviewSessionRead(ctx context.Context, tx *sql.Tx, caller model.Run, targetID string) (bool, string, string, string, string, error) {
 	agent, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", caller.AgentID)
 	if err != nil || !agent.Profile.EffectiveMemoryEnabled() {
 		return false, "", "", "", "", nil
@@ -508,7 +508,7 @@ func allowMemoryReviewSessionRead(ctx context.Context, tx *sql.Tx, caller model.
 	if isolate && caller.SessionID != "" && caller.ChatID != "" {
 		callerSession, sErr := store.Get[model.Session](ctx, tx, "SELECT data FROM sessions WHERE id=?", caller.SessionID)
 		callerChat, cErr := store.Get[model.Chat](ctx, tx, "SELECT data FROM chats WHERE id=?", caller.ChatID)
-		if sErr != nil || cErr != nil || isMemoryIsolatedContext(ctx, tx, callerChat, callerSession) {
+		if sErr != nil || cErr != nil || a.isMemoryIsolatedContext(ctx, tx, callerChat, callerSession, false) {
 			return false, "", "", "", "", nil
 		}
 	}
@@ -532,7 +532,7 @@ func allowMemoryReviewSessionRead(ctx context.Context, tx *sql.Tx, caller model.
 	if targetChat.AgentID != caller.AgentID || !isQualifyingMemoryReviewChat(targetChat) || !isQualifyingMemoryReviewSession(targetSession) {
 		return false, "", "", "", "", nil
 	}
-	if isolate && isMemoryIsolatedContext(ctx, tx, targetChat, targetSession) {
+	if isolate && a.isMemoryIsolatedContext(ctx, tx, targetChat, targetSession, false) {
 		return false, "", "", "", "", nil
 	}
 	return true, targetSession.ID, targetChat.ID, targetSession.Kind, targetSession.SourceRunID, nil

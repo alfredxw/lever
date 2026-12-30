@@ -349,11 +349,21 @@ func TestMemoryReviewUtterancesCrossChatReadAndEmptySkip(t *testing.T) {
 		Input: "Please update the handler", Status: "completed",
 		Items: []model.Item{{ID: "i-1", Kind: "text", Status: "completed", Text: "I used a mock database."}},
 	})
-	steerSeq := insertTestSessionRun(t, a, privChat, privSess, model.Run{
+	insertTestSessionRun(t, a, privChat, privSess, model.Run{
 		ID: "r-steer", SessionID: privSess.ID, ChatID: privChat.ID, AgentID: agent.ID,
 		Input: "No, never mock SQLite here", Status: "steered", Delivery: "steer",
 	})
-	// External channel chat must be excluded.
+	// Personal channel topic under the user's chat must be included (owner-triggered).
+	personalSess := model.Session{
+		ID: "s-personal", ChatID: privChat.ID, AgentID: agent.ID, Kind: "topic", Source: "channel",
+		Title:   "Work Group · /ai",
+		Channel: &model.ChannelOrigin{Channel: "lever.larkx", ChatID: "grp-1", Kind: "group", Command: "/ai"},
+	}
+	personalSeq := insertTestSessionRun(t, a, privChat, personalSess, model.Run{
+		ID: "r-personal", SessionID: personalSess.ID, ChatID: privChat.ID, AgentID: agent.ID,
+		Input: "Remember not to wrap @mentions in backticks", Status: "completed",
+	})
+	// External bot channel chat must be excluded.
 	extChat := model.Chat{ID: "c-ext", AgentID: agent.ID, Title: "Feishu Group", Channel: "feishu"}
 	extSess := model.Session{ID: "s-ext", ChatID: extChat.ID, AgentID: agent.ID, Kind: "main", Channel: &model.ChannelOrigin{Channel: "feishu"}}
 	insertTestSessionRun(t, a, extChat, extSess, model.Run{
@@ -368,16 +378,16 @@ func TestMemoryReviewUtterancesCrossChatReadAndEmptySkip(t *testing.T) {
 		Input: "Other agent private message", Status: "completed",
 	})
 
-	// List utterances returns only private non-slash runs of agent with steered tag.
+	// List utterances returns private + personal-channel non-slash runs of agent with steered tag.
 	hasNew, err := a.agentHasNewMemoryReviewUtterances(ctx, agent.ID)
 	if err != nil || !hasNew {
 		t.Fatalf("expected hasNew=true, got %v err=%v", hasNew, err)
 	}
-	out, err := a.listAgentMemoryReviewUtterances(ctx, a.Store.ReadDB(), agent.ID, "", 0, steerSeq, 50)
+	out, err := a.listAgentMemoryReviewUtterances(ctx, a.Store.ReadDB(), agent.ID, "", 0, personalSeq, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.TotalReturned != 2 || len(out.Sessions) != 1 || out.Sessions[0].SessionID != privSess.ID {
+	if out.TotalReturned != 3 || len(out.Sessions) != 2 || out.Sessions[0].SessionID != privSess.ID || out.Sessions[1].SessionID != personalSess.ID {
 		t.Fatalf("unexpected utterances digest: %+v", out)
 	}
 	if len(out.Sessions[0].Messages[1].Tags) != 1 || out.Sessions[0].Messages[1].Tags[0] != "steered" {
@@ -407,6 +417,9 @@ func TestMemoryReviewUtterancesCrossChatReadAndEmptySkip(t *testing.T) {
 	if !strings.Contains(string(rawCtx), "never mock SQLite") || !strings.Contains(string(rawCtx), "mock database") {
 		t.Fatalf("expected both steered message and prior assistant reply, got %s", rawCtx)
 	}
+	if _, err := a.readChatContext(ctx, reviewCaller, "", readContextInput{Target: personalSess.ID}); err != nil {
+		t.Fatalf("expected personal channel session allowed in memoryReview run: %v", err)
+	}
 	if _, err := a.readChatContext(ctx, reviewCaller, "", readContextInput{Target: extSess.ID}); err == nil {
 		t.Fatal("expected external isolated session denied even during memoryReview")
 	}
@@ -415,7 +428,7 @@ func TestMemoryReviewUtterancesCrossChatReadAndEmptySkip(t *testing.T) {
 	}
 
 	// Watermark advances only on completed status.
-	reviewCaller.MemoryReviewCeiling = steerSeq
+	reviewCaller.MemoryReviewCeiling = personalSeq
 	reviewCaller.Status = "failed"
 	if err := a.completeMemoryReviewRun(ctx, reviewCaller); err != nil {
 		t.Fatal(err)
@@ -427,8 +440,8 @@ func TestMemoryReviewUtterancesCrossChatReadAndEmptySkip(t *testing.T) {
 	if err := a.completeMemoryReviewRun(ctx, reviewCaller); err != nil {
 		t.Fatal(err)
 	}
-	if seq, _ := a.agentMemoryLastDreamedSeq(agent.ID); seq != steerSeq {
-		t.Fatalf("expected watermark=%d after completion, got %d", steerSeq, seq)
+	if seq, _ := a.agentMemoryLastDreamedSeq(agent.ID); seq != personalSeq {
+		t.Fatalf("expected watermark=%d after completion, got %d", personalSeq, seq)
 	}
 	hasNew, err = a.agentHasNewMemoryReviewUtterances(ctx, agent.ID)
 	if err != nil || hasNew {

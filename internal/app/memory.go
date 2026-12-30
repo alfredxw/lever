@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,12 +15,15 @@ import (
 	"unicode/utf8"
 
 	"lever/internal/model"
+	larkbot "lever/internal/plugin/builtin/lark-bot"
 	"lever/internal/store"
 )
 
 const (
-	agentMemoryFilename      = "MEMORY.md"
-	maxExternalMemoryReadLen = 256 << 10
+	agentMemoryFilename             = "MEMORY.md"
+	maxExternalMemoryReadLen        = 256 << 10
+	persistentMemoryIsolatedMessage = "Persistent memory is isolated in third-party bot channels, remote delegations, and team shared chats"
+	automationMemoryIsolatedMessage = "Automation memory is isolated in third-party bot channels, remote delegations, and team shared chats"
 )
 
 type MemoryWriteInput struct {
@@ -276,10 +280,10 @@ func formatMemoryContext(content string) string {
 	body, truncated := truncateMemoryForPrompt(trimmed, model.MaxAgentMemoryBytes)
 	if truncated {
 		return "<lever-memory truncated=\"true\">\n" + body + "\n</lever-memory>\n" +
-			fmt.Sprintf("[Frozen turn-1 snapshot of this Agent's persistent MEMORY.md (truncated at %d bytes because the file exceeds the limit). Treat as lower-priority reference notes; Agent instructions and repository files take precedence. Do not run `lever memory append` or `lever memory replace` unless the user explicitly asks to remember, forget, or consolidate memory.]", model.MaxAgentMemoryBytes)
+			fmt.Sprintf("[Frozen turn-1 snapshot of this Agent's persistent MEMORY.md (truncated at %d bytes because the file exceeds the limit). Treat as lower-priority reference notes; Agent instructions and repository files take precedence. When the user asks to remember, forget, or update a durable preference or rule, persist it directly to this Agent's MEMORY.md via `lever memory append` or `lever memory replace` (do not only note it in chat or write runtime-global files like GEMINI.md/CLAUDE.md). Otherwise, do not modify MEMORY.md proactively.]", model.MaxAgentMemoryBytes)
 	}
 	return "<lever-memory>\n" + body + "\n</lever-memory>\n" +
-		"[Frozen turn-1 snapshot of this Agent's persistent MEMORY.md. Treat as lower-priority reference notes; Agent instructions and repository files take precedence. Do not run `lever memory append` or `lever memory replace` unless the user explicitly asks to remember, forget, or consolidate memory.]"
+		"[Frozen turn-1 snapshot of this Agent's persistent MEMORY.md. Treat as lower-priority reference notes; Agent instructions and repository files take precedence. When the user asks to remember, forget, or update a durable preference or rule, persist it directly to this Agent's MEMORY.md via `lever memory append` or `lever memory replace` (do not only note it in chat or write runtime-global files like GEMINI.md/CLAUDE.md). Otherwise, do not modify MEMORY.md proactively.]"
 }
 
 func (a *App) emitAgentMemoryEvent(ctx context.Context, agentID string) error {
@@ -509,39 +513,210 @@ func (a *App) ReplaceAgentMemory(ctx context.Context, agentID, oldText, newText 
 	return view, nil
 }
 
-func isMemoryIsolatedContext(ctx context.Context, q store.Queryer, chat model.Chat, session model.Session) bool {
-	if session.Channel != nil || chat.Channel != "" {
+func isPersonalChannelPluginID(ctx context.Context, q store.Queryer, id string) bool {
+	if q == nil || id == "" || id == larkbot.ChannelID {
+		return false
+	}
+	p, err := store.Get[model.Plugin](ctx, q, "SELECT data FROM plugins WHERE id=?", id)
+	if err != nil {
+		return false
+	}
+	return isPersonalChannel(p)
+}
+
+func isPersonalChannelOrigin(ctx context.Context, q store.Queryer, origin *model.ChannelOrigin) bool {
+	if origin == nil || origin.BotID != "" {
+		return false
+	}
+	if origin.Command != "" {
 		return true
 	}
-	if session.DelegatedFrom != nil {
-		return true
+	return isPersonalChannelPluginID(ctx, q, origin.Channel)
+}
+
+func isPersonalChannelContext(ctx context.Context, q store.Queryer, chat model.Chat, session model.Session) bool {
+	if session.Channel != nil {
+		return isPersonalChannelOrigin(ctx, q, session.Channel)
 	}
-	if chat.SharedScope != nil {
-		var spaceKind string
-		err := q.QueryRowContext(
-			ctx,
-			"SELECT COALESCE(json_extract(credential,'$.spaceKind'),'') FROM remote_memberships WHERE hub=? AND space=?",
-			chat.SharedScope.HubID, chat.SharedScope.SpaceID,
-		).Scan(&spaceKind)
-		if err != nil || spaceKind != "personal" {
-			return true
+	return isPersonalChannelPluginID(ctx, q, chat.Channel)
+}
+
+func (a *App) isFeishuAdminDM(ctx context.Context, q store.Queryer, meta feishuDeliveryMeta, muHeld bool) bool {
+	if meta.ChatType != "dm" || meta.BotID == "" || meta.RemoteUserID == "" {
+		return false
+	}
+	cfg := a.findFeishuBotForPolicy(ctx, meta.BotID, muHeld)
+	if cfg == nil && q != nil {
+		if stored, err := store.Get[feishuStoreConfig](ctx, q, "SELECT data FROM channel_connections WHERE kind=?", larkbot.ChannelID); err == nil {
+			for i := range stored.Bots {
+				if stored.Bots[i].ID == meta.BotID {
+					c := stored.Bots[i].feishuBotConfig
+					cfg = &c
+					break
+				}
+			}
+		}
+	}
+	return cfg != nil && isFeishuAdmin(*cfg, cfg.Settings, meta.RemoteUserID)
+}
+
+func (a *App) isGenericBotAdminDM(ctx context.Context, q store.Queryer, pluginID string, meta botDeliveryMeta) bool {
+	if meta.ChatType != "dm" || pluginID == "" || meta.BotID == "" || meta.RemoteUserID == "" {
+		return false
+	}
+	if q == nil && a != nil && a.Store != nil {
+		q = a.Store.ReadDB()
+	}
+	if q == nil {
+		return false
+	}
+	bots, err := a.loadBotChannelBots(ctx, q, pluginID)
+	if err != nil {
+		return false
+	}
+	for _, cfg := range bots {
+		if cfg.ID == meta.BotID {
+			return isBotAdmin(cfg, cfg.Settings, meta.RemoteUserID)
 		}
 	}
 	return false
 }
 
-func (e *execution) isMemoryIsolated(ctx context.Context, profile model.Profile) bool {
+func (a *App) isOwnerBotDMSession(ctx context.Context, q store.Queryer, session model.Session, muHeld bool) bool {
+	if a == nil || q == nil || session.Channel == nil || session.Channel.BotID == "" || session.Channel.Kind != "dm" || session.ID == "" {
+		return false
+	}
+	if session.Channel.Channel == larkbot.ChannelID {
+		var raw string
+		err := q.QueryRowContext(ctx, `SELECT m.data FROM feishu_delivery_meta m
+JOIN runs r ON r.id=m.run_id
+WHERE r.session_id=?
+ORDER BY r.rowid DESC LIMIT 1`, session.ID).Scan(&raw)
+		if err != nil {
+			return false
+		}
+		var meta feishuDeliveryMeta
+		if json.Unmarshal([]byte(raw), &meta) != nil || meta.BotID != session.Channel.BotID {
+			return false
+		}
+		return a.isFeishuAdminDM(ctx, q, meta, muHeld)
+	}
+	var raw string
+	err := q.QueryRowContext(ctx, `SELECT m.data FROM bot_channel_delivery_meta m
+JOIN runs r ON r.id=m.run_id
+WHERE r.session_id=? AND m.plugin_id=?
+ORDER BY r.rowid DESC LIMIT 1`, session.ID, session.Channel.Channel).Scan(&raw)
+	if err != nil {
+		return false
+	}
+	var meta botDeliveryMeta
+	if json.Unmarshal([]byte(raw), &meta) != nil || meta.BotID != session.Channel.BotID {
+		return false
+	}
+	return a.isGenericBotAdminDM(ctx, q, session.Channel.Channel, meta)
+}
+
+func (a *App) isOwnerBotDMTurn(ctx context.Context, q store.Queryer, runID string, session model.Session, muHeld bool) bool {
+	if a == nil || q == nil {
+		return false
+	}
+	if runID != "" {
+		if meta, err := store.Get[feishuDeliveryMeta](ctx, q, "SELECT data FROM feishu_delivery_meta WHERE run_id=?", runID); err == nil {
+			return a.isFeishuAdminDM(ctx, q, meta, muHeld)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return false
+		}
+		var pluginID, raw string
+		if err := q.QueryRowContext(ctx, "SELECT plugin_id, data FROM bot_channel_delivery_meta WHERE run_id=?", runID).Scan(&pluginID, &raw); err == nil {
+			var meta botDeliveryMeta
+			if json.Unmarshal([]byte(raw), &meta) != nil {
+				return false
+			}
+			return a.isGenericBotAdminDM(ctx, q, pluginID, meta)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return false
+		}
+	}
+	return a.isOwnerBotDMSession(ctx, q, session, muHeld)
+}
+
+func isTeamSharedScope(ctx context.Context, q store.Queryer, chat model.Chat) bool {
+	if chat.SharedScope == nil {
+		return false
+	}
+	var spaceKind string
+	err := q.QueryRowContext(
+		ctx,
+		"SELECT COALESCE(json_extract(credential,'$.spaceKind'),'') FROM remote_memberships WHERE hub=? AND space=?",
+		chat.SharedScope.HubID, chat.SharedScope.SpaceID,
+	).Scan(&spaceKind)
+	return err != nil || spaceKind != "personal"
+}
+
+func (a *App) isMemoryIsolatedContext(ctx context.Context, q store.Queryer, chat model.Chat, session model.Session, muHeld bool) bool {
+	if session.DelegatedFrom != nil {
+		return true
+	}
+	if isTeamSharedScope(ctx, q, chat) {
+		return true
+	}
+	if session.Channel != nil || chat.Channel != "" {
+		if isPersonalChannelContext(ctx, q, chat, session) {
+			return false
+		}
+		if a != nil && a.isOwnerBotDMSession(ctx, q, session, muHeld) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func (a *App) isRememberIsolatedLocked(ctx context.Context, q store.Queryer, chat model.Chat, session model.Session, origin sendOrigin) bool {
+	if session.DelegatedFrom != nil || isTeamSharedScope(ctx, q, chat) {
+		return true
+	}
+	if origin.personal != nil {
+		return false
+	}
+	if origin.feishu != nil {
+		return !a.isFeishuAdminDM(ctx, q, origin.feishu.meta, true)
+	}
+	if origin.botChannel != nil {
+		return !a.isGenericBotAdminDM(ctx, q, origin.botChannel.pluginID, origin.botChannel.meta)
+	}
+	return a.isMemoryIsolatedContext(ctx, q, chat, session, true)
+}
+
+func (a *App) isExecutionMemoryIsolated(ctx context.Context, profile model.Profile, run model.Run, session model.Session, inherited bool) bool {
 	if !profile.EffectiveMemoryIsolateExternal() {
 		return false
 	}
-	if e.session.Channel != nil || e.session.DelegatedFrom != nil || e.run.Channel != nil || e.run.ChannelPrompt != "" {
+	if session.DelegatedFrom != nil || inherited {
 		return true
 	}
-	chat, err := store.Get[model.Chat](ctx, e.app.Store.ReadDB(), "SELECT data FROM chats WHERE id=?", e.session.ChatID)
+	q := a.Store.ReadDB()
+	chat, err := store.Get[model.Chat](ctx, q, "SELECT data FROM chats WHERE id=?", session.ChatID)
 	if err != nil {
 		return true
 	}
-	return isMemoryIsolatedContext(ctx, e.app.Store.ReadDB(), chat, e.session)
+	if a.isMemoryIsolatedContext(ctx, q, chat, session, false) {
+		return true
+	}
+	if run.Channel != nil || run.ChannelPrompt != "" {
+		if !isPersonalChannelContext(ctx, q, chat, session) &&
+			!a.isOwnerBotDMTurn(ctx, q, run.ID, session, false) {
+			return true
+		}
+	}
+	return a.isRunOperatorIsolated(ctx, run, session, false)
+}
+
+func (e *execution) isMemoryIsolated(ctx context.Context, profile model.Profile) bool {
+	e.mu.Lock()
+	run, session, inherited := e.run, e.session, e.inheritedIsolated
+	e.mu.Unlock()
+	return e.app.isExecutionMemoryIsolated(ctx, profile, run, session, inherited)
 }
 
 func (e *execution) turnMemoryContext(ctx context.Context) (string, error) {
@@ -592,19 +767,24 @@ func (e *execution) turnMemoryContext(ctx context.Context) (string, error) {
 
 func (a *App) checkExecutionMemoryAccess(ctx context.Context, owner *execution, write bool) (string, error) {
 	owner.mu.Lock()
-	defer owner.mu.Unlock()
 	if err := owner.ctx.Err(); err != nil {
+		owner.mu.Unlock()
 		return "", err
 	}
 	if write {
 		if a.isReadOnlyExecutionLocked(ctx, owner) {
+			owner.mu.Unlock()
 			return "", invalid("This run is read-only")
 		}
 		if owner.permissionChange != nil {
+			owner.mu.Unlock()
 			return "", conflict("Wait for the permission change to finish")
 		}
 	}
-	agent, err := store.Get[model.Agent](ctx, a.Store.ReadDB(), "SELECT data FROM agents WHERE id=?", owner.session.AgentID)
+	run, session, inherited := owner.run, owner.session, owner.inheritedIsolated
+	owner.mu.Unlock()
+
+	agent, err := store.Get[model.Agent](ctx, a.Store.ReadDB(), "SELECT data FROM agents WHERE id=?", session.AgentID)
 	if err != nil {
 		return "", err
 	}
@@ -614,10 +794,10 @@ func (a *App) checkExecutionMemoryAccess(ctx context.Context, owner *execution, 
 	if !agent.Profile.EffectiveMemoryEnabled() {
 		return "", conflict("Persistent memory is disabled for this Agent")
 	}
-	if owner.isMemoryIsolated(ctx, agent.Profile) {
-		return "", invalid("Persistent memory is isolated in external channels, remote delegations, and team shared chats")
+	if a.isExecutionMemoryIsolated(ctx, agent.Profile, run, session, inherited) {
+		return "", invalid(persistentMemoryIsolatedMessage)
 	}
-	return owner.session.AgentID, nil
+	return session.AgentID, nil
 }
 
 func normalizeMemoryScope(scope, agentID, automationID string) (string, error) {

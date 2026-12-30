@@ -2109,8 +2109,8 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 			}
 		}
 		if isRemember {
-			if agent.Profile.EffectiveMemoryIsolateExternal() && isMemoryIsolatedContext(ctx, tx, chat, session) {
-				return invalid("Persistent memory is isolated in external channels, remote delegations, and team shared chats")
+			if agent.Profile.EffectiveMemoryIsolateExternal() && a.isRememberIsolatedLocked(ctx, tx, chat, session, origin) {
+				return invalid(persistentMemoryIsolatedMessage)
 			}
 			if strings.TrimSpace(rememberCmdArg) == "" {
 				return invalid("Usage: /remember <one sentence to remember>")
@@ -2580,7 +2580,9 @@ func (a *App) newExecution(run model.Run, session model.Session, profile model.P
 		maxDepth = min(session.DelegationMaxDepth, model.MaxDelegationHops)
 	}
 	guardCfg, _ := guardrailSettings(a.ctx, a.Store.ReadDB())
-	unattended := run.AutomationID != "" || session.ParentRunID != "" || run.LocalDelegation || session.DelegatedFrom != nil || session.Channel != nil || run.Channel != nil || run.ChannelPrompt != ""
+	unattended := run.AutomationID != "" || session.ParentRunID != "" || run.LocalDelegation || session.DelegatedFrom != nil ||
+		(session.Channel != nil && !isPersonalChannelOrigin(a.ctx, a.Store.ReadDB(), session.Channel)) ||
+		run.Channel != nil || run.ChannelPrompt != ""
 	var inheritedIsolated bool
 	if session.ParentRunID != "" {
 		if parent := a.active[session.ParentRunID]; parent != nil {
