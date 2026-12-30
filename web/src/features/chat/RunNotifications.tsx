@@ -27,6 +27,7 @@ import type {
   ScriptNotification,
 } from "@/api/types.gen";
 import { ChatMarkdown } from "./ChatResponse";
+import { NotificationMarkdown } from "@/components/notifications/NotificationMarkdown";
 import { Button } from "@/components/ui/button";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
@@ -427,15 +428,32 @@ function RunNotificationCard({
               </div>
             ) : (
               <div
+                data-notice-body="markdown"
                 className={cn(
-                  "mt-1.5 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-muted-foreground select-text",
-                  isLong && !expanded && "line-clamp-3 cursor-pointer",
+                  "mt-1.5 min-w-0 select-text",
+                  isLong &&
+                    !expanded &&
+                    "notification-card-body-clamped cursor-pointer",
                 )}
                 onClick={
-                  isLong && !expanded ? () => setExpanded(true) : undefined
+                  isLong && !expanded
+                    ? (event) => {
+                        if (
+                          event.target instanceof Element &&
+                          event.target.closest("a")
+                        ) {
+                          return;
+                        }
+                        if (window.getSelection()?.toString()) return;
+                        setExpanded(true);
+                      }
+                    : undefined
                 }
               >
-                {body}
+                <NotificationMarkdown
+                  text={body}
+                  className="notification-card-markdown"
+                />
               </div>
             ))}
 

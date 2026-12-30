@@ -638,3 +638,135 @@ test("script-notification toast supports one-click mark-read, actions with paylo
 
   expect(pageErrors).toEqual([]);
 });
+
+test("in-chat run notification cards render Markdown in both collapsed and expanded states", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const { url, scope } = testFixture();
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  const releaseBody = [
+    "Denova **v0.10.0**（commit `19918d7f`）已通过全量 CI（#52467648000）、Windows 迁移回归（#52467595594）及发布流水线（#52467607258），远端附件核验齐全：",
+    "",
+    "- **主 Release（Latest）**：https://github.com/alfredxw/denova/releases/tag/v0.10.0（2 个桌面安装包 + 5 个 WebUI 包 + `checksums.txt`，共 8 个附件）",
+    "- **桌面自动更新通道**：https://github.com/alfredxw/denova/releases/tag/desktop-updates-v0.10.0（macOS / Windows 更新归档与签名 manifest，共 4 个附件）",
+  ].join("\n");
+
+  let injectedNoticeRunId = "";
+
+  await page.goto(url);
+  await page.waitForURL((address) => !address.hash);
+
+  const agentRes = await page.request.post("/api/agents", {
+    data: {
+      name: "Notice Markdown",
+      profile: {
+        provider: "codex",
+        roots: [{ id: "root", path: scope }],
+        primaryRootId: "root",
+      },
+    },
+  });
+  expect(agentRes.ok()).toBeTruthy();
+  const agent: Agent = await agentRes.json();
+
+  const topicRes = await page.request.post("/api/messages", {
+    data: {
+      commandId: crypto.randomUUID(),
+      agentId: agent.id,
+      operation: "topic",
+      text: "发布结果汇总",
+    },
+  });
+  expect(topicRes.ok()).toBeTruthy();
+  const topicRun: Run = await topicRes.json();
+  await waitRunStatus(page.request, topicRun.id, "completed");
+  injectedNoticeRunId = topicRun.id;
+
+  const sampleNotice = {
+    id: "notice-card-md-1",
+    badge: "Release",
+    meta: ["v0.10.0 · Latest", "8 Download Assets", "4 Desktop Update Assets"],
+    title: "Denova v0.10.0 已正式发布",
+    body: releaseBody,
+    severity: "info" as const,
+    createdAt: new Date().toISOString(),
+  };
+
+  await page.route("**/api/sessions/*/runs*", async (route) => {
+    const response = await route.fetch();
+    const json = (await response.json()) as { runs?: Run[] };
+    if (Array.isArray(json.runs)) {
+      json.runs = json.runs.map((run) =>
+        run.id === injectedNoticeRunId
+          ? { ...run, notifications: [sampleNotice] }
+          : run,
+      );
+    }
+    await route.fulfill({ response, json });
+  });
+
+  await page.reload();
+  await page.getByText("发布结果汇总").first().click();
+
+  const card = page.locator('[data-notice-id="notice-card-md-1"]').first();
+  await expect(card).toBeVisible();
+
+  const bodyWrap = card.locator('[data-notice-body="markdown"]');
+  await expect(bodyWrap).toBeVisible();
+  await expect(bodyWrap).toHaveClass(/notification-card-body-clamped/);
+
+  // Markdown should already be rendered while collapsed (no leaked syntax).
+  await expect(
+    bodyWrap.locator("strong", { hasText: "v0.10.0" }),
+  ).toBeVisible();
+  await expect(
+    bodyWrap.locator("code", { hasText: "19918d7f" }),
+  ).toBeVisible();
+  const collapsedHeight = await bodyWrap.evaluate(
+    (el) => el.getBoundingClientRect().height,
+  );
+  expect(collapsedHeight).toBeLessThanOrEqual(80);
+
+  // Expand to verify full Markdown structure (CJK bold, list, inline code, links).
+  await card.getByRole("button", { name: "展开全文" }).click();
+  await expect(bodyWrap).not.toHaveClass(/notification-card-body-clamped/);
+  const expandedHeight = await bodyWrap.evaluate(
+    (el) => el.getBoundingClientRect().height,
+  );
+  expect(expandedHeight).toBeGreaterThan(collapsedHeight + 20);
+
+  await expect(
+    bodyWrap.locator("strong", { hasText: "主 Release（Latest）" }),
+  ).toBeVisible();
+  await expect(
+    bodyWrap.locator("strong", { hasText: "桌面自动更新通道" }),
+  ).toBeVisible();
+  await expect(
+    bodyWrap.locator("code", { hasText: "checksums.txt" }),
+  ).toBeVisible();
+  await expect(bodyWrap.locator("ul > li")).toHaveCount(2);
+
+  const links = bodyWrap.locator('a[target="_blank"]');
+  await expect(links).toHaveCount(2);
+  await expect(links.nth(0)).toHaveAttribute(
+    "href",
+    "https://github.com/alfredxw/denova/releases/tag/v0.10.0",
+  );
+  await expect(links.nth(1)).toHaveAttribute(
+    "href",
+    "https://github.com/alfredxw/denova/releases/tag/desktop-updates-v0.10.0",
+  );
+
+  const renderedText = await bodyWrap.innerText();
+  expect(renderedText).not.toContain("**");
+  expect(renderedText).not.toContain("`");
+
+  // Collapse restores the clamped preview.
+  await card.getByRole("button", { name: "收起" }).click();
+  await expect(bodyWrap).toHaveClass(/notification-card-body-clamped/);
+
+  expect(pageErrors).toEqual([]);
+});

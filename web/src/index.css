@@ -4648,6 +4648,22 @@ button.pending-mark:focus-visible {
     width: calc(100% - var(--mobile-offset-left, 16px) * 2);
   }
 }
+.notification-card-body-clamped {
+  max-height: 4.75rem;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 0,
+    #000 3.35rem,
+    transparent 4.75rem
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    #000 0,
+    #000 3.35rem,
+    transparent 4.75rem
+  );
+}
 .chat-panel {
   flex: 1;
   min-width: 0;
