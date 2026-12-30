@@ -7,12 +7,20 @@ import {
   appendRunToChatHistory,
   appendRunToSessionRuns,
   buildSeedSession,
+  markLiveAgentTopicsWrite,
   markLiveChatWrite,
+  markLiveRunWrite,
   markLiveSessionWrite,
+  mergeTopicRuns,
   optimisticRunId,
+  reconcileAgentTopicsTailPage,
   reconcileChatViewTailPage,
+  reconcileOverviewSnapshot,
   reconcileSessionRunsTailPage,
+  rememberRunSendKey,
   runSendKey,
+  seedOptimisticRunInCaches,
+  seedOptimisticSteerInCaches,
   seedSentRunInCaches,
 } from "../src/api/sendCache.ts";
 import type {
@@ -579,4 +587,391 @@ test("reconcileChatViewTailPage and reconcileSessionRunsTailPage preserve optimi
     reconciledSession.runs.map((r) => r.id),
     [oldRun.id, optRun.id, liveRun.id],
   );
+});
+
+test("reconcileOverviewSnapshot protects optimistic steers, promoted steers, and post-request live runs without resurrecting claimed or ended steers", () => {
+  const requestedAt = 1_700_000_100_000;
+  const activeRun = makeRun({
+    id: "run-active-ov",
+    sessionId: "sess-ov",
+    operation: "main",
+    status: "running",
+    sequence: 10,
+    items: [],
+  });
+  const optSteer = makeRun({
+    id: optimisticRunId("cmd-steer-1"),
+    commandId: "cmd-steer-1",
+    sessionId: "sess-ov",
+    operation: "main",
+    status: "queued",
+    steerRunId: activeRun.id,
+    input: "redirect please",
+    sequence: 11,
+  });
+  const confirmedSteer = makeRun({
+    id: "run-steer-confirmed",
+    commandId: "cmd-steer-2",
+    sessionId: "sess-ov",
+    operation: "main",
+    status: "steering",
+    steerRunId: activeRun.id,
+    input: "second steer",
+    sequence: 12,
+  });
+  const promotedQueued = makeRun({
+    id: "run-queued-promoted",
+    sessionId: "sess-ov",
+    operation: "main",
+    status: "queued",
+    steerRunId: activeRun.id,
+    input: "promoted from tray",
+    sequence: 13,
+  });
+  const staleOldRun = makeRun({
+    id: "run-old-finished",
+    sessionId: "sess-other",
+    operation: "main",
+    status: "running",
+    sequence: 5,
+  });
+  markLiveRunWrite(confirmedSteer.id, requestedAt + 50);
+  markLiveRunWrite(promotedQueued.id, requestedAt + 60);
+
+  const existing: Overview = {
+    agents: [],
+    projects: [],
+    chats: [],
+    conversations: [],
+    runs: [activeRun, optSteer, confirmedSteer, promotedQueued, staleOldRun],
+    requests: [],
+  };
+  const staleIncoming: Overview = {
+    ...existing,
+    runs: [
+      activeRun,
+      { ...promotedQueued, steerRunId: undefined },
+    ],
+  };
+
+  const reconciled = reconcileOverviewSnapshot(existing, staleIncoming, requestedAt);
+  assert.deepEqual(
+    reconciled.runs.map((r) => r.id),
+    [activeRun.id, promotedQueued.id, optSteer.id, confirmedSteer.id],
+  );
+  assert.equal(
+    reconciled.runs.find((r) => r.id === promotedQueued.id)?.steerRunId,
+    activeRun.id,
+  );
+  // Stale completed run not written after requestedAt is NOT resurrected.
+  assert.equal(
+    reconciled.runs.some((r) => r.id === staleOldRun.id),
+    false,
+  );
+
+  // Once the target activeRun claims the steer into its items, do not carry it forward.
+  const claimedIncoming: Overview = {
+    ...existing,
+    runs: [
+      {
+        ...activeRun,
+        items: [
+          {
+            id: confirmedSteer.id,
+            kind: "user",
+            title: "",
+            status: "running",
+            text: confirmedSteer.input,
+            message: {
+              id: confirmedSteer.id,
+              input: confirmedSteer.input,
+              attachments: [],
+              createdAt: confirmedSteer.createdAt,
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const afterClaim = reconcileOverviewSnapshot(existing, claimedIncoming, requestedAt);
+  assert.equal(
+    afterClaim.runs.some((r) => r.id === confirmedSteer.id),
+    false,
+  );
+
+  // When activeRun is gone (completed), optimistic steer is NOT carried forward into queued tray.
+  const endedIncoming: Overview = { ...existing, runs: [] };
+  const afterEnd = reconcileOverviewSnapshot(existing, endedIncoming, requestedAt);
+  assert.deepEqual(afterEnd.runs, []);
+});
+
+test("reconcileAgentTopicsTailPage preserves recently written topics against stale refetches", () => {
+  const requestedAt = 1_700_000_200_000;
+  const oldRun = makeRun({
+    id: "run-topic-old",
+    sessionId: "sess-topic-old",
+    sequence: 1,
+    createdAt: new Date(requestedAt - 60_000).toISOString(),
+  });
+  const newRun = makeRun({
+    id: "run-topic-fresh",
+    sessionId: "sess-topic-fresh",
+    chatId: "chat-fresh",
+    sequence: 2,
+    // Even if remote clock is behind browser clock, liveRunWrites protects it.
+    createdAt: new Date(requestedAt - 120_000).toISOString(),
+  });
+  markLiveAgentTopicsWrite("agent-1", requestedAt + 50);
+  markLiveRunWrite(newRun.id, requestedAt + 50);
+
+  const oldSession = buildSeedSession({ run: oldRun, kind: "topic" });
+  const newSession = buildSeedSession({ run: newRun, kind: "topic" });
+  const existing: InfiniteData<AgentTopicsView> = {
+    pages: [
+      {
+        agentId: "agent-1",
+        chats: [
+          {
+            id: "chat-fresh",
+            agentId: "agent-1",
+            title: "Fresh",
+            source: "user",
+            createdAt: newRun.createdAt,
+            updatedAt: newRun.createdAt,
+          },
+        ],
+        sessions: [oldSession, newSession],
+        entries: [
+          { sessionId: oldSession.id, runId: oldRun.id, kind: "topic", sequence: 1, replyCount: 0 },
+          { sessionId: newSession.id, runId: newRun.id, kind: "topic", sequence: 2, replyCount: 0 },
+        ],
+        runs: [oldRun, newRun],
+        requests: [],
+        cursor: 20,
+        hasMore: false,
+      },
+    ],
+    pageParams: [{ before: 0 }],
+  };
+  const staleIncoming: AgentTopicsView = {
+    agentId: "agent-1",
+    chats: [],
+    sessions: [oldSession],
+    entries: [
+      { sessionId: oldSession.id, runId: oldRun.id, kind: "topic", sequence: 1, replyCount: 0 },
+    ],
+    runs: [oldRun],
+    requests: [],
+    cursor: 10,
+    hasMore: false,
+  };
+
+  const reconciled = reconcileAgentTopicsTailPage(
+    "agent-1",
+    existing,
+    staleIncoming,
+    requestedAt,
+  );
+  assert.deepEqual(
+    reconciled.runs.map((r) => r.id),
+    [oldRun.id, newRun.id],
+  );
+  assert.deepEqual(
+    reconciled.entries.map((e) => e.runId),
+    [oldRun.id, newRun.id],
+  );
+  assert.equal(reconciled.sessions.some((s) => s.id === newSession.id), true);
+  assert.equal(reconciled.chats?.some((c) => c.id === "chat-fresh"), true);
+});
+
+test("mergeTopicRuns deduplicates optimistic replies against higher-sequence server runs and remote sequence updates", () => {
+  const root = makeRun({
+    id: "run-root",
+    sessionId: "sess-topic-merge",
+    sequence: 10,
+    status: "completed",
+  });
+  const optReply = makeRun({
+    id: optimisticRunId("cmd-topic-reply"),
+    commandId: "cmd-topic-reply",
+    sessionId: "sess-topic-merge",
+    operation: "reply",
+    sequence: 11,
+    input: "follow up",
+    status: "starting",
+  });
+  const realReply = makeRun({
+    id: "run-reply-real",
+    commandId: "cmd-topic-reply",
+    sessionId: "sess-topic-merge",
+    operation: "reply",
+    sequence: 42, // Global AUTOINCREMENT jumped past 11 due to other chats.
+    input: "follow up",
+    status: "running",
+  });
+
+  const merged = mergeTopicRuns(
+    "sess-topic-merge",
+    root,
+    [root, optReply],
+    [realReply],
+  );
+  assert.deepEqual(
+    merged.map((r) => r.id),
+    [root.id, realReply.id],
+  );
+
+  // Remote receipt seeded at estimated sequence 11, then WS arrives with same ID at sequence 42.
+  const receiptRun = makeRun({
+    id: "run-remote-receipt",
+    sessionId: "sess-topic-merge",
+    operation: "reply",
+    sequence: 11,
+    status: "starting",
+  });
+  const wsRun = makeRun({
+    id: "run-remote-receipt",
+    sessionId: "sess-topic-merge",
+    operation: "reply",
+    sequence: 42,
+    status: "running",
+  });
+  const mergedRemote = mergeTopicRuns(
+    "sess-topic-merge",
+    root,
+    [root, receiptRun],
+    [wsRun],
+  );
+  assert.deepEqual(
+    mergedRemote.map((r) => ({ id: r.id, seq: r.sequence, status: r.status })),
+    [
+      { id: root.id, seq: 10, status: "completed" },
+      { id: "run-remote-receipt", seq: 42, status: "running" },
+    ],
+  );
+});
+
+test("rememberRunSendKey preserves client UUID send key for inline steer items and remote hub-hashed runs", () => {
+  const clientCmd = "uuid-client-steer-1";
+  const opt = makeRun({
+    id: optimisticRunId(clientCmd),
+    commandId: clientCmd,
+  });
+  assert.equal(runSendKey(opt), `cmd:${clientCmd}`);
+
+  rememberRunSendKey("run-steer-real-1", clientCmd);
+  // Inline steer item only carries item.id (= run.id) without commandId.
+  assert.equal(runSendKey({ id: "run-steer-real-1" }), `cmd:${clientCmd}`);
+  // Remote host's hashed `hub:` commandId must NOT clobber the client UUID key.
+  rememberRunSendKey("run-steer-real-1", "hub:deadbeef1234");
+  assert.equal(
+    runSendKey({ id: "run-steer-real-1", commandId: "hub:deadbeef1234" }),
+    `cmd:${clientCmd}`,
+  );
+});
+
+test("seedSentRunInCaches projects fast steered runs onto activeRun and syncs main runs into open session caches", () => {
+  const client = createQueryClient();
+  const activeRun = makeRun({
+    id: "run-active-fast-steer",
+    chatId: "chat-1",
+    sessionId: "sess-main",
+    operation: "main",
+    status: "running",
+    sequence: 5,
+    items: [],
+  });
+  client.setQueryData<Overview>(["overview"], {
+    agents: [],
+    projects: [],
+    chats: [],
+    conversations: [],
+    runs: [activeRun],
+    requests: [],
+  });
+  const chatHistory = makeChatHistory();
+  chatHistory.pages[0].runs = [activeRun];
+  chatHistory.pages[0].entries = [
+    { sessionId: "sess-main", runId: activeRun.id, kind: "main", sequence: 5, replyCount: 0 },
+  ];
+  client.setQueryData<InfiniteData<ChatView>>(["chat", "chat-1"], chatHistory);
+  client.setQueryData<InfiniteData<SessionRuns>>(["session", "sess-main", "runs", 12], {
+    pages: [{ runs: [activeRun], cursor: 50 }],
+    pageParams: [{ before: 0 }],
+  });
+
+  // Optimistic steer seeded, then POST /messages returns status="steered" immediately.
+  const optSteer = makeRun({
+    id: optimisticRunId("cmd-fast-steer"),
+    commandId: "cmd-fast-steer",
+    chatId: "chat-1",
+    sessionId: "sess-main",
+    operation: "main",
+    status: "queued",
+    steerRunId: activeRun.id,
+    input: "switch approach",
+    sequence: 6,
+  });
+  seedOptimisticSteerInCaches(client, optSteer);
+  const fastSteered = makeRun({
+    id: "run-fast-steered",
+    commandId: "cmd-fast-steer",
+    chatId: "chat-1",
+    sessionId: "sess-main",
+    operation: "main",
+    status: "steered",
+    steerRunId: activeRun.id,
+    input: "switch approach",
+    sequence: 6,
+  });
+  seedSentRunInCaches(client, { run: fastSteered, agentId: "agent-1" });
+
+  const overview = client.getQueryData<Overview>(["overview"]);
+  assert.equal(overview?.runs.some((r) => r.id === optSteer.id), false);
+  const ovActive = overview?.runs.find((r) => r.id === activeRun.id);
+  assert.equal(ovActive?.items.length, 1);
+  assert.equal(ovActive?.items[0].id, fastSteered.id);
+  assert.equal(ovActive?.items[0].kind, "user");
+  assert.equal(ovActive?.items[0].message?.input, "switch approach");
+
+  const chatActive = client
+    .getQueryData<InfiniteData<ChatView>>(["chat", "chat-1"])
+    ?.pages[0].runs.find((r) => r.id === activeRun.id);
+  assert.equal(chatActive?.items[0]?.id, fastSteered.id);
+
+  // Optimistic and confirmed main sends also patch open ["session", mainId, "runs"] caches.
+  const optMain = makeRun({
+    id: optimisticRunId("cmd-main-in-topic"),
+    commandId: "cmd-main-in-topic",
+    chatId: "chat-1",
+    sessionId: "sess-main",
+    operation: "main",
+    status: "starting",
+    input: "main turn via topic pane",
+    sequence: 7,
+  });
+  seedOptimisticRunInCaches(client, optMain);
+  let mainSessRuns = client.getQueryData<InfiniteData<SessionRuns>>([
+    "session",
+    "sess-main",
+    "runs",
+    12,
+  ]);
+  assert.equal(mainSessRuns?.pages[0].runs.some((r) => r.id === optMain.id), true);
+
+  const realMain = makeRun({
+    ...optMain,
+    id: "run-main-in-topic-real",
+    sequence: 8,
+  });
+  seedSentRunInCaches(client, { run: realMain, agentId: "agent-1" });
+  mainSessRuns = client.getQueryData<InfiniteData<SessionRuns>>([
+    "session",
+    "sess-main",
+    "runs",
+    12,
+  ]);
+  assert.equal(mainSessRuns?.pages[0].runs.some((r) => r.id === optMain.id), false);
+  assert.equal(mainSessRuns?.pages[0].runs.some((r) => r.id === realMain.id), true);
+  client.clear();
 });

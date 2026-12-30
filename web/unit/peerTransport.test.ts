@@ -939,3 +939,199 @@ test("preparePeerOverview and peerApi clear finished runs, answered requests, an
   assert.deepEqual(afterSessionRefresh?.requests, []);
   qc.clear();
 });
+
+test("peerApi POST /messages Receipt synthesis preserves tail sequence, commandId, steerRunId, attachments, and fresher WS runs", async () => {
+  const { createQueryClient } = await import("../src/api/client.ts");
+  const { optimisticRunId, runSendKey } = await import("../src/api/sendCache.ts");
+  const qc = createQueryClient();
+  const peer = {
+    nodeId: "node-send-1",
+    spaceId: "space-1",
+    node: {
+      nodeId: "node-send-1",
+      name: "Remote Mac",
+      platform: "darwin",
+      online: true,
+      accessLevel: "admin" as const,
+      canControl: true,
+      features: ["peer_v1"],
+    },
+  } as unknown as PeerNodeConfig;
+
+  const existingRun = {
+    id: "run-existing-1",
+    chatId: "chat-r1",
+    sessionId: "sess-r1",
+    agentId: "agent-r1",
+    sequence: 40,
+    input: "prior turn",
+    selection: { provider: "codex", model: "gpt-5" },
+    attachments: [],
+    handoff: false,
+    status: "completed",
+    items: [],
+    createdAt: "2026-12-30T00:00:00Z",
+    operation: "main",
+  };
+  const optCmdId = "11111111-1111-4111-8111-111111111111";
+  const optRun = {
+    ...existingRun,
+    id: optimisticRunId(optCmdId),
+    commandId: optCmdId,
+    sequence: 41,
+    input: "hello remote",
+    status: "starting",
+    attachments: [
+      { id: "att-1", name: "shot.png", contentType: "image/png", size: 128 },
+    ],
+  };
+
+  qc.setQueryData(["overview"], {
+    cursor: 10,
+    agents: [],
+    projects: [],
+    chats: [{ id: "chat-r1", agentId: "agent-r1", title: "Remote", source: "user", createdAt: "", updatedAt: "" }],
+    conversations: [],
+    runs: [],
+    requests: [],
+  });
+  qc.setQueryData(["chat", "chat-r1"], {
+    pages: [
+      {
+        chat: { id: "chat-r1", agentId: "agent-r1", title: "Remote", source: "user", createdAt: "", updatedAt: "" },
+        sessions: [],
+        entries: [
+          { sessionId: "sess-r1", runId: existingRun.id, kind: "main", sequence: 40, replyCount: 0 },
+          { sessionId: "sess-r1", runId: optRun.id, kind: "main", sequence: 41, replyCount: 0 },
+        ],
+        runs: [existingRun, optRun],
+        requests: [],
+        cursor: 10,
+        hasMore: false,
+      },
+    ],
+    pageParams: [{ before: 0 }],
+  });
+
+  // 1. Idle remote main send: Receipt synthesizes sequence=41 (NOT 0), keeps commandId, agentId, attachments.
+  const sent = await peerApi<{
+    id: string;
+    commandId?: string;
+    agentId: string;
+    sequence: number;
+    status: string;
+    attachments: Array<{ id: string }>;
+  }>(
+    peer,
+    "/messages",
+    {
+      commandId: optCmdId,
+      chatId: "chat-r1",
+      operation: "main",
+      text: "hello remote",
+      attachmentIds: ["att-1"],
+      selection: { provider: "codex", model: "gpt-5" },
+    },
+    "POST",
+    undefined,
+    async () =>
+      ({
+        id: optCmdId,
+        status: "accepted",
+        chatId: "chat-r1",
+        sessionId: "sess-r1",
+        runId: "run-remote-real-1",
+      }) as never,
+    qc,
+  );
+  assert.equal(sent.id, "run-remote-real-1");
+  assert.equal(sent.sequence, 41);
+  assert.equal(sent.commandId, optCmdId);
+  assert.equal(sent.agentId, "agent-r1");
+  assert.equal(sent.status, "starting");
+  assert.deepEqual(sent.attachments.map((a) => a.id), ["att-1"]);
+  // Even after the remote host later returns a `hub:` hashed commandId, runSendKey stays stable.
+  assert.equal(
+    runSendKey({ id: "run-remote-real-1", commandId: "hub:hashed999" }),
+    `cmd:${optCmdId}`,
+  );
+
+  // 2. Remote steer send: Receipt status="accepted" still yields status="queued" + steerRunId.
+  const steerCmdId = "22222222-2222-4222-8222-222222222222";
+  const steered = await peerApi<{
+    id: string;
+    status: string;
+    steerRunId?: string;
+    sequence: number;
+  }>(
+    peer,
+    "/messages",
+    {
+      commandId: steerCmdId,
+      chatId: "chat-r1",
+      operation: "main",
+      delivery: "steer",
+      steerRunId: "run-remote-real-1",
+      text: "actually change it",
+    },
+    "POST",
+    undefined,
+    async () =>
+      ({
+        id: steerCmdId,
+        status: "accepted",
+        chatId: "chat-r1",
+        sessionId: "sess-r1",
+        runId: "run-remote-steer-2",
+      }) as never,
+    qc,
+  );
+  assert.equal(steered.status, "queued");
+  assert.equal(steered.steerRunId, "run-remote-real-1");
+  assert.equal(steered.sequence, 41);
+
+  // 3. If WS already delivered the canonical run with real sequence=88 before Receipt, return it directly.
+  const wsCmdId = "33333333-3333-4333-8333-333333333333";
+  qc.setQueryData(["overview"], {
+    cursor: 20,
+    agents: [],
+    projects: [],
+    chats: [{ id: "chat-r1", agentId: "agent-r1", title: "Remote", source: "user", createdAt: "", updatedAt: "" }],
+    conversations: [],
+    runs: [
+      {
+        ...existingRun,
+        id: "run-ws-ahead",
+        sequence: 88,
+        status: "running",
+        items: [{ id: "txt-1", kind: "text", title: "", status: "running", text: "streaming..." }],
+      },
+    ],
+    requests: [],
+  });
+  const fromWs = await peerApi<{ id: string; sequence: number; status: string; items: unknown[] }>(
+    peer,
+    "/messages",
+    {
+      commandId: wsCmdId,
+      chatId: "chat-r1",
+      operation: "main",
+      text: "fast ws",
+    },
+    "POST",
+    undefined,
+    async () =>
+      ({
+        id: wsCmdId,
+        status: "accepted",
+        chatId: "chat-r1",
+        sessionId: "sess-r1",
+        runId: "run-ws-ahead",
+      }) as never,
+    qc,
+  );
+  assert.equal(fromWs.sequence, 88);
+  assert.equal(fromWs.status, "running");
+  assert.equal(fromWs.items.length, 1);
+  qc.clear();
+});

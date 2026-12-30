@@ -1882,3 +1882,121 @@ test("remote node-overview skips redundant refetch when overview cursor is curre
     setRealtimeSubscribeOverride(null);
   }
 });
+
+test("WS steering event preserves pending steer in overview until steered/claimed and WS reply replaces optimistic topic reply", async () => {
+  const stream = mockRunStream();
+  const activeTurn: Run = {
+    ...run,
+    id: "run-active-ws",
+    chatId: "chat-ws",
+    sessionId: "sess-ws",
+    sequence: 10,
+    operation: "main",
+    status: "running",
+    items: [],
+  };
+  const optSteer: Run = {
+    ...run,
+    id: "optimistic:cmd-ws-steer",
+    commandId: "cmd-ws-steer",
+    chatId: "chat-ws",
+    sessionId: "sess-ws",
+    sequence: 11,
+    operation: "main",
+    status: "queued",
+    steerRunId: activeTurn.id,
+    input: "adjust plan",
+  };
+  queryClient.setQueryData<Overview>(["overview"], {
+    cursor: 10,
+    agents: [],
+    projects: [],
+    chats: [],
+    conversations: [],
+    runs: [activeTurn, optSteer],
+    requests: [],
+  });
+  queryClient.setQueryData(["session", "sess-topic-ws", "runs", 12], {
+    pages: [
+      {
+        runs: [
+          {
+            ...run,
+            id: "optimistic:cmd-ws-reply",
+            commandId: "cmd-ws-reply",
+            chatId: "chat-ws",
+            sessionId: "sess-topic-ws",
+            sequence: 21,
+            operation: "reply",
+            status: "starting",
+            input: "topic follow-up",
+          },
+        ],
+        cursor: 20,
+      },
+    ],
+    pageParams: [{ before: 0 }],
+  });
+
+  try {
+    // 1. Event #1 from NextSteer(): status="steering" arrives before activeRun.items updates.
+    const steeringEvRun: Run = {
+      ...optSteer,
+      id: "run-steer-ws",
+      status: "steering",
+    };
+    stream.send({ type: "run", sequence: 11, chatId: "chat-ws", run: steeringEvRun });
+
+    const ovAfterSteering = queryClient.getQueryData<Overview>(["overview"])!;
+    // Optimistic steer replaced by confirmed steering run without vanishing!
+    assert.deepEqual(
+      ovAfterSteering.runs.map((r) => ({ id: r.id, status: r.status })),
+      [
+        { id: activeTurn.id, status: "running" },
+        { id: "run-steer-ws", status: "steering" },
+      ],
+    );
+    assert.equal(queryClient.getQueryState(["overview"])?.isInvalidated, false);
+
+    // 2. If status="steered" arrives before activeRun's own update, user item is still projected.
+    stream.send({
+      type: "run",
+      sequence: 12,
+      chatId: "chat-ws",
+      run: { ...steeringEvRun, status: "steered" },
+    });
+    const ovAfterSteered = queryClient.getQueryData<Overview>(["overview"])!;
+    assert.deepEqual(
+      ovAfterSteered.runs.map((r) => r.id),
+      [activeTurn.id],
+    );
+    assert.equal(ovAfterSteered.runs[0].items[0]?.id, "run-steer-ws");
+    assert.equal(ovAfterSteered.runs[0].items[0]?.kind, "user");
+
+    // 3. WS reply run appends directly into ["session", id, "runs"] and strips optimistic duplicate.
+    const realReply: Run = {
+      ...run,
+      id: "run-reply-ws-real",
+      commandId: "cmd-ws-reply",
+      chatId: "chat-ws",
+      sessionId: "sess-topic-ws",
+      sequence: 55,
+      operation: "reply",
+      status: "starting",
+      input: "topic follow-up",
+    };
+    stream.send({ type: "run", sequence: 13, chatId: "chat-ws", run: realReply });
+    const topicRuns = queryClient.getQueryData<{ pages: SessionRuns[] }>([
+      "session",
+      "sess-topic-ws",
+      "runs",
+      12,
+    ])!;
+    assert.deepEqual(
+      topicRuns.pages[0].runs.map((r) => r.id),
+      ["run-reply-ws-real"],
+    );
+  } finally {
+    stream.close();
+  }
+});

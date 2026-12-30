@@ -265,7 +265,7 @@ type ChatProps = {
 };
 
 const timelineKey = (entry: TimelineEntry) => entry.comparisonId || entry.runId;
-const chatTimelineItemKey = (
+const chatTimelineMessageId = (
   item: { rowKind: "context-reset"; reset: ContextReset } | { rowKind: "entry"; entry: TimelineEntry },
 ) =>
   item.rowKind === "context-reset"
@@ -1342,6 +1342,23 @@ function ChatContent(props: ChatProps) {
           ) {
             setTopicFilter("all");
           }
+          if (anchor) {
+            const targetKey = aggregateAll
+              ? agentTopicsQuery(agent.id).queryKey
+              : chatQuery(chatId).queryKey;
+            const anchoredData = activeView.data;
+            if (
+              anchoredData?.pages?.length &&
+              !anchoredData.pages[0]?.nextAfter &&
+              !host.client.getQueryData(targetKey)
+            ) {
+              host.client.setQueryData(targetKey, anchoredData);
+              host.client
+                .getQueryCache()
+                .find({ queryKey: targetKey, exact: true })
+                ?.setState({ isInvalidated: true });
+            }
+          }
           setAnchor(undefined);
           setSendSyncSeq((seq) => seq + 1);
         }
@@ -1930,6 +1947,21 @@ function ChatContent(props: ChatProps) {
     }
     return out;
   }, [aggregateAll, embedded, find.open, main?.contextResets, maxMainSequence, visibleEntries]);
+  const chatTimelineRowKey = useCallback(
+    (
+      item:
+        | { rowKind: "context-reset"; reset: ContextReset }
+        | { rowKind: "entry"; entry: TimelineEntry },
+    ) => {
+      if (item.rowKind === "context-reset") {
+        return `context-reset:${item.reset.id}`;
+      }
+      if (item.entry.comparisonId) return item.entry.comparisonId;
+      const run = runs.get(item.entry.runId) ?? liveRuns?.get(item.entry.runId);
+      return run ? runSendKey(run) : runSendKey({ id: item.entry.runId });
+    },
+    [runs, liveRuns],
+  );
   function renderTopic(entry: TimelineEntry, background?: DelegatedRun) {
     const session = sessions.get(entry.sessionId);
     const run = pickFresherRun(
@@ -2465,7 +2497,8 @@ function ChatContent(props: ChatProps) {
                         ? `${tailRun.id}:${tailRun.status}:${tailRun.finishedAt ?? ""}:${tailRun.items.length}:${tailRun.items.at(-1)?.status ?? ""}:${tailRun.items.at(-1)?.text.length ?? 0}`
                         : tailEntry.runId;
                     })()}
-                    itemKey={chatTimelineItemKey}
+                    itemKey={chatTimelineRowKey}
+                    messageId={chatTimelineMessageId}
                     estimateItemSize={(item) => {
                       if (item.rowKind === "context-reset") return 44;
                       const entry = item.entry;

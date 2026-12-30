@@ -33,7 +33,18 @@ import {
 import {
   appendRunToAgentTopicsHistory,
   appendRunToChatHistory,
+  appendRunToSessionRuns,
   buildSeedSession,
+  ensureSteeredUserItem,
+  isLiveOverviewRun,
+  markLiveAgentTopicsWrite,
+  markLiveChatWrite,
+  markLiveRunWrite,
+  markLiveSessionWrite,
+  patchSteeredTargetInHistory,
+  reconcileOverviewSnapshot,
+  rememberRunSendKey,
+  stripMatchingOptimisticRuns,
 } from "./sendCache.ts";
 import { subscribeChannel } from "./realtime.ts";
 import {
@@ -464,15 +475,18 @@ function hasStaleCachedCursor(
     });
 }
 
-export function fetchLocalOverview(context?: { signal?: AbortSignal; client?: QueryClient }) {
+export async function fetchLocalOverview(context?: { signal?: AbortSignal; client?: QueryClient }) {
   const client = context?.client ?? localQueryClient;
-  return clientApi<Overview>(
+  const requestedAt = Date.now();
+  const raw = await clientApi<Overview>(
     client,
     "/overview?scope=local&toolOutput=lazy",
     undefined,
     "GET",
     context?.signal,
   );
+  const existing = client.getQueryData<Overview>(["overview"]);
+  return reconcileOverviewSnapshot(existing, raw, requestedAt);
 }
 
 function sameReadRanges(
@@ -1406,7 +1420,16 @@ export function connectEvents(
         void queryClient.invalidateQueries({ queryKey: ["issues"] });
       }
       // An older snapshot must not hide a pending request or a final outcome.
-      const needsRefresh = !active(run.status) || run.status === "waiting_user";
+      const needsRefresh =
+        (!active(run.status) && run.status !== "steering") ||
+        run.status === "waiting_user";
+      if (run.commandId) {
+        rememberRunSendKey(run.id, run.commandId);
+      }
+      const eventNowMs = Date.now();
+      if (!run.superseded) {
+        markLiveRunWrite(run.id, eventNowMs);
+      }
       if (needsRefresh) {
         void queryClient.invalidateQueries({ queryKey: ["run-steps", run.id] });
         void queryClient.invalidateQueries({
@@ -1426,18 +1449,36 @@ export function connectEvents(
       queryClient.setQueryData<Overview>(["overview"], (old) => {
         if (!old) return;
         const base = withAdvancedOverviewCursor(old, event.sequence);
-        const index = old.runs.findIndex((item) => item.id === run.id);
-        if (!active(run.status) && !["queued", "paused"].includes(run.status)) {
-          if (index < 0) return base === old ? undefined : base;
-          return {
-            ...base,
-            runs: old.runs.filter((item) => item.id !== run.id),
-          };
+        let runs = stripMatchingOptimisticRuns(old.runs, run);
+        let changed = runs !== old.runs;
+        const index = runs.findIndex((item) => item.id === run.id);
+        if (!isLiveOverviewRun(run)) {
+          if (index >= 0) {
+            runs = runs.filter((item) => item.id !== run.id);
+            changed = true;
+          }
+          if (run.status === "steered" && run.steerRunId) {
+            const targetIdx = runs.findIndex((item) => item.id === run.steerRunId);
+            if (targetIdx >= 0) {
+              const patchedTarget = ensureSteeredUserItem(runs[targetIdx], run);
+              if (patchedTarget !== runs[targetIdx]) {
+                runs = runs.slice();
+                runs[targetIdx] = patchedTarget;
+                changed = true;
+              }
+            }
+          }
+          if (!changed) return base === old ? undefined : base;
+          return { ...base, runs };
         }
         const merged =
-          index >= 0 ? mergeRunSnapshot(run, old.runs[index]) : run;
-        const runs = old.runs.slice();
-        runs[index < 0 ? runs.length : index] = merged;
+          index >= 0 ? mergeRunSnapshot(run, runs[index]) : run;
+        if (index < 0 || merged !== runs[index]) {
+          runs = runs.slice();
+          runs[index < 0 ? runs.length : index] = merged;
+          changed = true;
+        }
+        if (!changed) return base === old ? undefined : base;
         return { ...base, runs };
       });
       patchHistoryQueries<InfiniteData<ChatView>>(
@@ -1455,6 +1496,18 @@ export function connectEvents(
         ["session", run.sessionId, "runs"],
         (old) => updateHistoryRun(old, run),
       );
+      if (run.status === "steered" && run.steerRunId) {
+        patchHistoryQueries<InfiniteData<ChatView>>(
+          queryClient,
+          ["chat", run.chatId],
+          (old) => patchSteeredTargetInHistory(old, run),
+        );
+        patchHistoryQueries<InfiniteData<SessionRuns>>(
+          queryClient,
+          ["session", run.sessionId, "runs"],
+          (old) => patchSteeredTargetInHistory(old, run),
+        );
+      }
       const isLiveOrQueuedRun =
         !["steering", "steered"].includes(run.status) &&
         (active(run.status) ||
@@ -1526,6 +1579,8 @@ export function connectEvents(
           projectId: agentProfile?.projectId,
           conversation: event.conversation,
         });
+        if (run.chatId) markLiveChatWrite(run.chatId, eventNowMs);
+        if (run.agentId) markLiveAgentTopicsWrite(run.agentId, eventNowMs);
         patchHistoryQueries<InfiniteData<ChatView>>(
           queryClient,
           ["chat", run.chatId],
@@ -1535,6 +1590,20 @@ export function connectEvents(
           queryClient,
           ["agent-topics", run.agentId],
           (old) => appendRunToAgentTopicsHistory(old, run, seedSession),
+        );
+      }
+      if (
+        !run.superseded &&
+        !["steering", "steered", "cancelled"].includes(run.status) &&
+        (run.operation === "reply" ||
+          run.operation === "topic" ||
+          (run.operation === "main" && run.status !== "queued"))
+      ) {
+        if (run.sessionId) markLiveSessionWrite(run.sessionId, eventNowMs);
+        patchHistoryQueries<InfiniteData<SessionRuns>>(
+          queryClient,
+          ["session", run.sessionId, "runs"],
+          (old) => appendRunToSessionRuns(old, run),
         );
       }
       if (needsRefresh) {

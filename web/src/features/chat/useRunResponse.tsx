@@ -4,7 +4,7 @@ import { ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useHost } from "@/api/hostContext";
-import { isOptimisticRunId } from "@/api/sendCache";
+import { isOptimisticRunId, runSendKey } from "@/api/sendCache";
 import type { Agent, Item, Request, Run, Session } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -296,7 +296,7 @@ export function useRunResponse({
         return null;
       })()
     ) : part.kind === "user" && part.message ? (
-      <div key={part.id} data-steer-run-id={part.id}>
+      <div key={runSendKey({ id: part.id })} data-steer-run-id={part.id}>
         <UserMessage
           sessionId={run.sessionId}
           message={part.message}

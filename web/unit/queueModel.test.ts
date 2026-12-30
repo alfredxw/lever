@@ -189,6 +189,78 @@ test("withPendingSteers projects pending/running inline user items and deduplica
   assert.equal(withPendingSteers(activeReady, [claimed]), activeReady);
 });
 
+test("in-flight steering run stays in pendingSteerRuns while active and never leaks into queuedRuns", () => {
+  const activeRun = makeRun({
+    id: "run-active",
+    status: "running",
+    canSteer: true,
+    sequence: 1,
+  });
+  const steeringRun = makeRun({
+    id: "run-steering",
+    status: "steering",
+    steerRunId: "run-active",
+    input: "mid-handoff steer",
+    sequence: 2,
+  });
+  assert.equal(isPendingSteerForActiveRun(steeringRun, activeRun), true);
+  const whileActive = partitionSessionQueuedRuns(
+    [activeRun, steeringRun],
+    "sess-1",
+    activeRun,
+  );
+  assert.equal(whileActive.queuedRuns.length, 0);
+  assert.deepEqual(
+    whileActive.pendingSteerRuns.map((r) => r.id),
+    ["run-steering"],
+  );
+
+  // If activeRun has already completed, a steering run must NOT leak into queuedRuns.
+  const completed = makeRun({ id: "run-active", status: "completed" });
+  const afterComplete = partitionSessionQueuedRuns(
+    [steeringRun],
+    "sess-1",
+    completed,
+  );
+  assert.equal(afterComplete.queuedRuns.length, 0);
+  assert.equal(afterComplete.pendingSteerRuns.length, 0);
+});
+
+test("partitionSessionQueuedRuns deduplicates optimistic steer against remote hub-hashed server run", () => {
+  const activeRun = makeRun({
+    id: "run-active",
+    status: "running",
+    canSteer: true,
+  });
+  const optimistic = makeRun({
+    id: optimisticRunId("client-uuid-steer"),
+    commandId: "client-uuid-steer",
+    status: "queued",
+    steerRunId: "run-active",
+    input: "remote steer text",
+    sequence: 2,
+  });
+  const remoteConfirmed = makeRun({
+    id: "run-remote-steer",
+    commandId: "hub:abcdef123456",
+    status: "queued",
+    steerRunId: "run-active",
+    input: "remote steer text",
+    sequence: 50,
+  });
+
+  const { queuedRuns, pendingSteerRuns } = partitionSessionQueuedRuns(
+    [optimistic, remoteConfirmed],
+    "sess-1",
+    activeRun,
+  );
+  assert.equal(queuedRuns.length, 0);
+  assert.deepEqual(
+    pendingSteerRuns.map((r) => r.id),
+    ["run-remote-steer"],
+  );
+});
+
 test("queuedSummaryText and isLongQueuedMessage classify short vs multi-line prompts", () => {
   assert.equal(isLongQueuedMessage("简短补充一句"), false);
   assert.equal(isLongQueuedMessage("line 1\nline 2"), true);

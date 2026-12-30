@@ -30,6 +30,12 @@ import type {
   TopicSource,
 } from "./types.gen.ts";
 import { mergeRunSnapshot, syncOverviewRunItems } from "./runProgress.ts";
+import {
+  ACTIVE_STATUSES,
+  isOptimisticRunId,
+  optimisticRunId,
+  rememberRunSendKey,
+} from "./sendCache.ts";
 
 export type PeerNodeConfig = {
   nodeId: string;
@@ -1056,21 +1062,138 @@ export async function peerApi<T>(
     if ("sequence" in res) return res as T;
     const receipt = res as Receipt;
     const now = new Date().toISOString();
+    const commandId =
+      typeof payload.commandId === "string" ? payload.commandId : "";
     const runId = receipt.runId || receipt.id;
+    if (runId && commandId) {
+      rememberRunSendKey(runId, commandId);
+    }
     const chatId =
       receipt.chatId || (typeof payload.chatId === "string" ? payload.chatId : "");
     const sessionId =
       receipt.sessionId ||
       (typeof payload.sessionId === "string" ? payload.sessionId : "");
+    const overview =
+      typeof queryClient.getQueryData === "function"
+        ? queryClient.getQueryData<Overview>(["overview"])
+        : undefined;
+    const agentId =
+      (typeof payload.agentId === "string" && payload.agentId) ||
+      (chatId ? knownChatAgents.get(chatId) : undefined) ||
+      overview?.chats?.find((c) => c.id === chatId)?.agentId ||
+      "";
+    const optId = commandId ? optimisticRunId(commandId) : "";
+
+    let existingReal: Run | undefined = cachedRuns.get(runId);
+    if (existingReal && existingReal.sequence <= 0) existingReal = undefined;
+    let optimisticMatch: Run | undefined;
+    let maxSeq = 0;
+    const inspectRun = (r: Run) => {
+      if (r.id === runId && r.sequence > 0) {
+        existingReal = existingReal ? mergeRunSnapshot(r, existingReal) : r;
+      } else if (optId && r.id === optId) {
+        optimisticMatch = r;
+      }
+      if (!isOptimisticRunId(r.id) && r.sequence > maxSeq) {
+        maxSeq = r.sequence;
+      }
+    };
+    for (const r of overview?.runs ?? []) {
+      if (
+        (chatId && r.chatId === chatId) ||
+        (sessionId && r.sessionId === sessionId) ||
+        r.id === runId ||
+        (optId && r.id === optId)
+      ) {
+        inspectRun(r);
+      }
+    }
+    if (typeof queryClient.getQueryCache === "function") {
+      const scanPages = (
+        queryKey: readonly unknown[],
+        includeEntries = false,
+      ) => {
+        for (const q of queryClient.getQueryCache().findAll({ queryKey })) {
+          const data = q.state.data as
+            | InfiniteData<{
+                runs?: Run[];
+                entries?: Array<{ sequence: number; runId?: string }>;
+              }>
+            | undefined;
+          for (const page of data?.pages ?? []) {
+            for (const r of page.runs ?? []) inspectRun(r);
+            if (includeEntries) {
+              for (const entry of page.entries ?? []) {
+                if (
+                  !isOptimisticRunId(entry.runId) &&
+                  entry.sequence > maxSeq
+                ) {
+                  maxSeq = entry.sequence;
+                }
+              }
+            }
+          }
+        }
+      };
+      if (chatId) scanPages(["chat", chatId], true);
+      if (sessionId) scanPages(["session", sessionId, "runs"]);
+      if (agentId) scanPages(["agent-topics", agentId], true);
+    }
+
+    if (existingReal) {
+      return (
+        commandId && !existingReal.commandId
+          ? { ...existingReal, commandId }
+          : existingReal
+      ) as T;
+    }
+
+    const operation =
+      typeof payload.operation === "string" && payload.operation
+        ? payload.operation
+        : undefined;
+    const delivery =
+      typeof payload.delivery === "string" && payload.delivery
+        ? payload.delivery
+        : undefined;
+    const steerRunId =
+      typeof payload.steerRunId === "string" && payload.steerRunId
+        ? payload.steerRunId
+        : undefined;
+    const afterRunIds =
+      Array.isArray(payload.afterRunIds) && payload.afterRunIds.length > 0
+        ? (payload.afterRunIds as string[])
+        : undefined;
+    const sessionBusyInOverview =
+      operation !== "topic" &&
+      Boolean(sessionId) &&
+      Boolean(
+        overview?.runs?.some(
+          (r) =>
+            r.sessionId === sessionId &&
+            !isOptimisticRunId(r.id) &&
+            (ACTIVE_STATUSES.has(r.status) || r.status === "queued"),
+        ),
+      );
+    const status =
+      receipt.status === "queued" ||
+      Boolean(steerRunId) ||
+      delivery === "steer" ||
+      delivery === "queue" ||
+      Boolean(afterRunIds?.length) ||
+      sessionBusyInOverview
+        ? "queued"
+        : "starting";
     const normalized: Run = {
       id: runId,
+      ...(commandId ? { commandId } : {}),
       chatId,
       sessionId,
-      agentId: typeof payload.agentId === "string" ? payload.agentId : "",
-      status: receipt.status === "queued" ? "queued" : "starting",
-      sequence: 0,
+      agentId,
+      status,
+      sequence: maxSeq + 1,
       input: typeof payload.text === "string" ? payload.text : "",
-      attachments: [],
+      attachments: optimisticMatch?.attachments ?? [],
       handoff: false,
       selection: (payload.selection as Run["selection"]) ?? {
         provider: "",
@@ -1079,9 +1202,13 @@ export async function peerApi<T>(
         fast: false,
       },
       items: [],
-      createdAt: now,
-      ...(typeof payload.operation === "string"
-        ? { operation: payload.operation }
+      createdAt: optimisticMatch?.createdAt || now,
+      ...(operation ? { operation } : {}),
+      ...(delivery ? { delivery } : {}),
+      ...(steerRunId ? { steerRunId } : {}),
+      ...(afterRunIds ? { afterRunIds } : {}),
+      ...(Array.isArray(payload.references) && payload.references.length > 0
+        ? { references: payload.references as Reference[] }
         : {}),
       ...(payload.quote ? { quote: payload.quote as MessageQuote } : {}),
       ...(payload.quiet ? { quiet: true } : {}),

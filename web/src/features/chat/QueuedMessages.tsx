@@ -17,6 +17,7 @@ import { Fragment, memo, useId, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useHost } from "@/api/hostContext";
+import { markLiveRunWrite } from "@/api/sendCache";
 import type { Catalog, Overview, Run, SendInput } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import { useProviders } from "@/features/runtime/queries";
@@ -113,6 +114,7 @@ function QueuedMessagesTray({
       if (action !== "send" || !activeRun) return undefined;
       const prevOverview = host.client.getQueryData<Overview>(["overview"]);
       if (!prevOverview) return undefined;
+      markLiveRunWrite(run.id);
       host.client.setQueryData<Overview>(["overview"], {
         ...prevOverview,
         runs: prevOverview.runs.map((item) =>

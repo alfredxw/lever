@@ -1,5 +1,8 @@
 import type { Item, Run } from "../../api/types.gen.ts";
-import { isOptimisticRunId, optimisticRunId } from "../../api/sendCache.ts";
+import {
+  isOptimisticRunId,
+  matchesOptimisticRun,
+} from "../../api/sendCache.ts";
 
 const STEER_TARGET_STATUSES = new Set([
   "starting",
@@ -8,15 +11,15 @@ const STEER_TARGET_STATUSES = new Set([
 ]);
 
 /**
- * Returns true when a queued run is already committed to steer into `activeRun`
- * and should render directly inside the active turn's conversation stream rather
- * than flashing inside the queued messages tray.
+ * Returns true when a queued or in-flight steering run is committed to steer
+ * into `activeRun` and should render directly inside the active turn's
+ * conversation stream rather than disappearing or flashing in the queue tray.
  */
 export function isPendingSteerForActiveRun(
   run: Pick<Run, "status" | "steerRunId">,
   activeRun?: Pick<Run, "id" | "status">,
 ): boolean {
-  if (run.status !== "queued") return false;
+  if (run.status !== "queued" && run.status !== "steering") return false;
   if (!activeRun || !run.steerRunId || run.steerRunId !== activeRun.id) {
     return false;
   }
@@ -24,23 +27,7 @@ export function isPendingSteerForActiveRun(
 }
 
 function matchesOptimisticSteer(optimistic: Run, real: Run): boolean {
-  if (!isOptimisticRunId(optimistic.id) || isOptimisticRunId(real.id)) {
-    return false;
-  }
-  if (real.commandId) {
-    if (
-      optimistic.commandId === real.commandId ||
-      optimistic.id === optimisticRunId(real.commandId)
-    ) {
-      return true;
-    }
-    if (optimistic.commandId) return false;
-  }
-  return (
-    optimistic.sessionId === real.sessionId &&
-    optimistic.steerRunId === real.steerRunId &&
-    optimistic.input === real.input
-  );
+  return matchesOptimisticRun(optimistic, real);
 }
 
 export function partitionSessionQueuedRuns(
@@ -55,11 +42,11 @@ export function partitionSessionQueuedRuns(
   const queuedRuns: Run[] = [];
   const rawSteers: Run[] = [];
   for (const run of runs) {
-    if (run.sessionId !== sessionId || run.status !== "queued") continue;
+    if (run.sessionId !== sessionId) continue;
     if (excludeRunId && run.id === excludeRunId) continue;
     if (isPendingSteerForActiveRun(run, activeRun)) {
       rawSteers.push(run);
-    } else {
+    } else if (run.status === "queued") {
       queuedRuns.push(run);
     }
   }

@@ -113,7 +113,7 @@ import { Separator } from "@/components/ui/separator";
 import { UserMessage } from "./UserMessage";
 import { canRecoverRun, RunRecoveryButton } from "./RunRecoveryButton";
 import { canContinueRun, interruptReply } from "./runControls";
-import { runSendKey } from "@/api/sendCache";
+import { mergeTopicRuns, runSendKey } from "@/api/sendCache";
 import { canEditSentMessage, RunContent } from "./RunContent";
 import {
   partitionSessionQueuedRuns,
@@ -197,42 +197,6 @@ type TopicProps = {
   previewUpdatedAt?: number;
   enabled: boolean;
 };
-
-function mergeTopicRuns(
-  sessionId: string,
-  root: Run | undefined,
-  history: Run[],
-  activeRuns: Run[],
-) {
-  // A replacement can reach the runs query before the root metadata refreshes.
-  const runs = new Map<number, Run>(
-    root && !root.superseded ? [[root.sequence, root]] : [],
-  );
-  for (const run of history) {
-    const existing = runs.get(run.sequence);
-    runs.set(
-      run.sequence,
-      existing && existing.id === run.id ? mergeRunSnapshot(run, existing) : run,
-    );
-  }
-  for (const run of activeRuns) {
-    if (
-      run.sessionId === sessionId &&
-      (active(run.status) ||
-        run.status === "paused" ||
-        (run.status === "queued" && run.id === root?.id))
-    ) {
-      const existing = runs.get(run.sequence);
-      runs.set(
-        run.sequence,
-        existing && existing.id === run.id
-          ? mergeRunSnapshot(run, existing)
-          : run,
-      );
-    }
-  }
-  return [...runs.values()].sort((a, b) => a.sequence - b.sequence);
-}
 
 function TopicUserAvatar() {
   return (
@@ -2301,9 +2265,24 @@ function TopicConversationContent({
   const handleSent = useCallback(() => {
     const ack = Math.max(readCursor ?? 0, unreadSequence);
     if (ack > 0) onRead(session.id, ack);
+    if (anchor) {
+      const targetKey = topicHistoryQuery(session.id).queryKey;
+      const anchoredData = query.data;
+      if (
+        anchoredData?.pages?.length &&
+        !anchoredData.pages[0]?.nextAfter &&
+        !host.client.getQueryData(targetKey)
+      ) {
+        host.client.setQueryData(targetKey, anchoredData);
+        host.client
+          .getQueryCache()
+          .find({ queryKey: targetKey, exact: true })
+          ?.setState({ isInvalidated: true });
+      }
+    }
     setAnchor(undefined);
     setTopicSendSyncSeq((seq) => seq + 1);
-  }, [onRead, readCursor, session.id, setAnchor, unreadSequence]);
+  }, [anchor, host.client, onRead, query.data, readCursor, session.id, setAnchor, unreadSequence]);
   const handleOpenHandoffTopic = useEventCallback((run: Run) => {
     if (onOpenSiblingTopic) onOpenSiblingTopic(run.sessionId);
     else

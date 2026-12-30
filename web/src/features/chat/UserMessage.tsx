@@ -10,7 +10,8 @@ import {
 import { ChevronDown } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useHost } from "@/api/hostContext";
-import type { Message as MessageData } from "@/api/types.gen";
+import { runSendKey } from "@/api/sendCache";
+import type { Message as MessageData, Run } from "@/api/types.gen";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Message, MessageContent } from "@/components/ui/message";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
@@ -309,7 +310,7 @@ export const UserMessage = memo(function UserMessage({
               {run.quote && <QuotedMessage quote={run.quote} />}
               {hasPromptContent && (
                 <CollapsibleUserMessageBody
-                  messageKey={run.id}
+                  messageKey={runSendKey(run as Pick<Run, "id" | "commandId">)}
                   mayOverflow={
                     Boolean(run.references?.length) ||
                     run.input.length > 80 ||

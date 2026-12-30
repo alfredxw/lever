@@ -17,12 +17,52 @@ import { mergeRunSnapshot } from "./runProgress.ts";
 
 export const OPTIMISTIC_RUN_PREFIX = "optimistic:";
 
+const MAX_KNOWN_SEND_KEYS = 256;
+const knownSendKeys = new Map<string, string>();
+
+const MAX_LIVE_RUN_WRITES = 256;
+const liveRunWrites = new Map<string, number>();
+
 export function optimisticRunId(commandId: string): string {
   return `${OPTIMISTIC_RUN_PREFIX}${commandId}`;
 }
 
 export function isOptimisticRunId(runId: string | undefined): boolean {
   return Boolean(runId?.startsWith(OPTIMISTIC_RUN_PREFIX));
+}
+
+function optimisticCommandIdOf(run: Pick<Run, "id" | "commandId">): string {
+  if (run.commandId) return run.commandId;
+  if (isOptimisticRunId(run.id)) {
+    return run.id.slice(OPTIMISTIC_RUN_PREFIX.length);
+  }
+  return "";
+}
+
+/**
+ * Remembers the stable `cmd:<commandId>` UI key for a confirmed run ID so
+ * inline steer items (which only carry `item.id = run.id`) and remote runs
+ * (whose server-side `commandId` is hashed to `hub:<digest>`) keep the exact
+ * same React/virtualizer key as their optimistic frame-0 bubble.
+ */
+export function rememberRunSendKey(
+  runId: string | undefined,
+  commandId: string | undefined,
+): void {
+  if (!runId || !commandId || isOptimisticRunId(runId)) return;
+  const sendKey = `cmd:${commandId}`;
+  const existing = knownSendKeys.get(runId);
+  // Keep a previously bound client UUID key rather than overwriting it with a
+  // remote host's hashed `hub:` commandId.
+  if (existing && commandId.startsWith("hub:") && !existing.startsWith("cmd:hub:")) {
+    return;
+  }
+  if (existing === sendKey) return;
+  if (knownSendKeys.size >= MAX_KNOWN_SEND_KEYS) {
+    const oldest = knownSendKeys.keys().next().value;
+    if (oldest !== undefined) knownSendKeys.delete(oldest);
+  }
+  knownSendKeys.set(runId, sendKey);
 }
 
 /**
@@ -35,25 +75,33 @@ export function runSendKey(
   run: Pick<Run, "id" | "commandId"> | undefined,
 ): string {
   if (!run) return "";
-  if (run.commandId) return `cmd:${run.commandId}`;
   if (isOptimisticRunId(run.id)) {
     return `cmd:${run.id.slice(OPTIMISTIC_RUN_PREFIX.length)}`;
   }
+  const remembered = knownSendKeys.get(run.id);
+  if (remembered) return remembered;
+  if (run.commandId) return `cmd:${run.commandId}`;
   return run.id;
 }
 
-function matchesOptimisticRun(optimistic: Run, realRun: Run): boolean {
-  if (!isOptimisticRunId(optimistic.id)) return false;
+export function matchesOptimisticRun(optimistic: Run, realRun: Run): boolean {
+  if (!isOptimisticRunId(optimistic.id) || isOptimisticRunId(realRun.id)) {
+    return false;
+  }
+  const optCmd = optimisticCommandIdOf(optimistic);
   if (realRun.commandId) {
     if (
-      optimistic.commandId === realRun.commandId ||
+      (optCmd && optCmd === realRun.commandId) ||
       optimistic.id === optimisticRunId(realRun.commandId)
     ) {
       return true;
     }
-    // When both sides carry explicit commandIds that differ, never coalesce
-    // two distinct sends even if they share the same short prompt text.
-    if (optimistic.commandId) return false;
+    // Remote hosts hash client commandIds to `hub:<digest>` in ApplyPeer; allow
+    // payload+recency matching in that case, while keeping distinct local UUIDs
+    // strictly separated even when prompt texts match.
+    const isRemoteHashed =
+      realRun.commandId.startsWith("hub:") && !optCmd.startsWith("hub:");
+    if (optCmd && !isRemoteHashed) return false;
   }
   if (
     optimistic.sessionId !== realRun.sessionId ||
@@ -61,8 +109,15 @@ function matchesOptimisticRun(optimistic: Run, realRun: Run): boolean {
   ) {
     return false;
   }
-  // Legacy fallback (hosts without run.commandId): never let an older turn with
-  // identical text (e.g. a previous "continue") swallow a freshly sent bubble.
+  if (
+    (optimistic.steerRunId || realRun.steerRunId) &&
+    optimistic.steerRunId !== realRun.steerRunId
+  ) {
+    return false;
+  }
+  // Fallback (remote `hub:` or legacy hosts without run.commandId): never let an
+  // older turn with identical text (e.g. a previous "continue") swallow a
+  // freshly sent bubble.
   const optMs = Date.parse(optimistic.createdAt || "");
   const realMs = Date.parse(realRun.createdAt || "");
   if (Number.isFinite(optMs) && Number.isFinite(realMs) && realMs < optMs - 15_000) {
@@ -76,6 +131,7 @@ function matchesOptimisticRun(optimistic: Run, realRun: Run): boolean {
 // turns when it resolves later.
 const liveChatWrites = new Map<string, number>();
 const liveSessionWrites = new Map<string, number>();
+const liveAgentTopicsWrites = new Map<string, number>();
 
 export function markLiveChatWrite(chatId: string, at = Date.now()): void {
   if (!chatId) return;
@@ -87,6 +143,45 @@ export function markLiveSessionWrite(sessionId: string, at = Date.now()): void {
   if (!sessionId) return;
   const prev = liveSessionWrites.get(sessionId) ?? 0;
   if (at >= prev) liveSessionWrites.set(sessionId, at);
+}
+
+export function markLiveAgentTopicsWrite(agentId: string, at = Date.now()): void {
+  if (!agentId) return;
+  const prev = liveAgentTopicsWrites.get(agentId) ?? 0;
+  if (at >= prev) liveAgentTopicsWrites.set(agentId, at);
+}
+
+export function markLiveRunWrite(runId: string, at = Date.now()): void {
+  if (!runId) return;
+  const prev = liveRunWrites.get(runId) ?? 0;
+  if (at < prev) return;
+  if (!liveRunWrites.has(runId) && liveRunWrites.size >= MAX_LIVE_RUN_WRITES) {
+    const oldest = liveRunWrites.keys().next().value;
+    if (oldest !== undefined) liveRunWrites.delete(oldest);
+  }
+  liveRunWrites.set(runId, at);
+}
+
+function matchAndBindOptimisticRun(
+  optimistic: Run,
+  incomingRuns: readonly Run[],
+): boolean {
+  const matched = incomingRuns.find((realRun) =>
+    matchesOptimisticRun(optimistic, realRun),
+  );
+  if (!matched) return false;
+  const optCmd = optimisticCommandIdOf(optimistic);
+  if (optCmd) rememberRunSendKey(matched.id, optCmd);
+  return true;
+}
+
+function isRecentCachedRun(run: Run, requestedAt: number): boolean {
+  const localWriteMs = liveRunWrites.get(run.id);
+  if (localWriteMs !== undefined && localWriteMs >= requestedAt) {
+    return true;
+  }
+  const createdMs = Date.parse(run.createdAt || "");
+  return Number.isFinite(createdMs) && createdMs >= requestedAt - 15_000;
 }
 
 /**
@@ -124,18 +219,11 @@ export function reconcileChatViewTailPage(
     if (cachedRun.commandId && incomingCommandIds.has(cachedRun.commandId)) {
       continue;
     }
-    if (
-      optimistic &&
-      incoming.runs.some((realRun) => matchesOptimisticRun(cachedRun, realRun))
-    ) {
+    if (optimistic && matchAndBindOptimisticRun(cachedRun, incoming.runs)) {
       continue;
     }
-    if (!optimistic) {
-      // Only carry forward recent live runs whose createdAt is near or after requestedAt.
-      const createdMs = Date.parse(cachedRun.createdAt || "");
-      if (!Number.isFinite(createdMs) || createdMs < requestedAt - 15_000) {
-        continue;
-      }
+    if (!optimistic && !isRecentCachedRun(cachedRun, requestedAt)) {
+      continue;
     }
     runs = insertRunBySequence(runs, cachedRun);
     if (!incomingEntryRunIds.has(cachedRun.id)) {
@@ -191,23 +279,284 @@ export function reconcileSessionRunsTailPage(
     if (cachedRun.commandId && incomingCommandIds.has(cachedRun.commandId)) {
       continue;
     }
-    if (
-      optimistic &&
-      incoming.runs.some((realRun) => matchesOptimisticRun(cachedRun, realRun))
-    ) {
+    if (optimistic && matchAndBindOptimisticRun(cachedRun, incoming.runs)) {
       continue;
     }
-    if (!optimistic) {
-      const createdMs = Date.parse(cachedRun.createdAt || "");
-      if (!Number.isFinite(createdMs) || createdMs < requestedAt - 15_000) {
-        continue;
-      }
+    if (!optimistic && !isRecentCachedRun(cachedRun, requestedAt)) {
+      continue;
     }
     runs = insertRunBySequence(runs, cachedRun);
     changed = true;
   }
 
   return changed ? { ...incoming, runs } : incoming;
+}
+
+/**
+ * Reconciles an incoming tail `AgentTopicsView` snapshot against cached
+ * optimistic or recently written live topic/chat runs that arrived after the
+ * fetch began.
+ */
+export function reconcileAgentTopicsTailPage(
+  agentId: string,
+  existing: InfiniteData<AgentTopicsView> | undefined,
+  incoming: AgentTopicsView,
+  requestedAt: number,
+): AgentTopicsView {
+  if (incoming.nextAfter || !existing?.pages?.length) return incoming;
+  const prevTail = existing.pages[0];
+  if (!prevTail || prevTail.nextAfter) return incoming;
+  const lastLiveWrite = liveAgentTopicsWrites.get(agentId) ?? 0;
+  const hasOptimistic = prevTail.runs.some((r) => isOptimisticRunId(r.id));
+  if (!hasOptimistic && lastLiveWrite < requestedAt) return incoming;
+
+  const incomingRunIds = new Set(incoming.runs.map((r) => r.id));
+  const incomingCommandIds = new Set(
+    incoming.runs.map((r) => r.commandId).filter(Boolean),
+  );
+  const incomingEntryRunIds = new Set(incoming.entries.map((e) => e.runId));
+  const incomingEntrySessionIds = new Set(
+    incoming.entries.map((e) => e.sessionId),
+  );
+  const incomingSessionIds = new Set(incoming.sessions.map((s) => s.id));
+  const incomingChatIds = new Set((incoming.chats ?? []).map((c) => c.id));
+
+  let runs = incoming.runs;
+  let entries = incoming.entries;
+  let sessions = incoming.sessions;
+  let chats = incoming.chats ?? [];
+  let changed = false;
+
+  for (const cachedRun of prevTail.runs) {
+    const optimistic = isOptimisticRunId(cachedRun.id);
+    if (!optimistic && lastLiveWrite < requestedAt) continue;
+    if (incomingRunIds.has(cachedRun.id)) continue;
+    if (cachedRun.commandId && incomingCommandIds.has(cachedRun.commandId)) {
+      continue;
+    }
+    if (optimistic && matchAndBindOptimisticRun(cachedRun, incoming.runs)) {
+      continue;
+    }
+    if (!optimistic && !isRecentCachedRun(cachedRun, requestedAt)) {
+      continue;
+    }
+    runs = insertRunBySequence(runs, cachedRun);
+    if (
+      !incomingEntryRunIds.has(cachedRun.id) &&
+      !incomingEntrySessionIds.has(cachedRun.sessionId)
+    ) {
+      const prevEntry = prevTail.entries.find((e) => e.runId === cachedRun.id);
+      if (prevEntry) {
+        entries = insertEntryBySequence(entries, prevEntry);
+        incomingEntryRunIds.add(cachedRun.id);
+        incomingEntrySessionIds.add(prevEntry.sessionId);
+      }
+    }
+    if (!incomingSessionIds.has(cachedRun.sessionId)) {
+      const prevSession = prevTail.sessions.find(
+        (s) => s.id === cachedRun.sessionId,
+      );
+      if (prevSession) {
+        sessions = [...sessions, prevSession];
+        incomingSessionIds.add(cachedRun.sessionId);
+      }
+    }
+    if (cachedRun.chatId && !incomingChatIds.has(cachedRun.chatId)) {
+      const prevChat = (prevTail.chats ?? []).find(
+        (c) => c.id === cachedRun.chatId,
+      );
+      if (prevChat) {
+        chats = [...chats, prevChat];
+        incomingChatIds.add(cachedRun.chatId);
+      }
+    }
+    changed = true;
+  }
+
+  return changed ? { ...incoming, runs, entries, sessions, chats } : incoming;
+}
+
+const STEER_TARGET_STATUSES = new Set([
+  "starting",
+  "running",
+  "waiting_user",
+]);
+
+function isSteerClaimedOnRun(
+  target: Run | undefined,
+  steerRun: Pick<Run, "id" | "input">,
+  optimistic: boolean,
+): boolean {
+  if (!target?.items?.length) return false;
+  return target.items.some(
+    (item) =>
+      item.kind === "user" &&
+      (item.id === steerRun.id ||
+        (optimistic &&
+          Boolean(steerRun.input) &&
+          item.message?.input === steerRun.input)),
+  );
+}
+
+/**
+ * Reconciles an incoming `Overview` snapshot against cached optimistic steers
+ * and recently written live runs that arrived after the fetch began, so an
+ * in-flight `/api/overview` refetch cannot wipe newly sent turns or steers.
+ */
+export function reconcileOverviewSnapshot(
+  existing: Overview | undefined,
+  incoming: Overview,
+  requestedAt: number,
+): Overview {
+  if (!existing?.runs?.length) return incoming;
+  const hasCandidate = existing.runs.some(
+    (r) =>
+      isOptimisticRunId(r.id) || (liveRunWrites.get(r.id) ?? 0) >= requestedAt,
+  );
+  if (!hasCandidate) return incoming;
+
+  const incomingIndexById = new Map<string, number>();
+  for (let i = 0; i < incoming.runs.length; i++) {
+    incomingIndexById.set(incoming.runs[i].id, i);
+  }
+  const incomingCommandIds = new Set(
+    incoming.runs.map((r) => r.commandId).filter(Boolean),
+  );
+
+  let runs = incoming.runs;
+  let changed = false;
+
+  for (const cachedRun of existing.runs) {
+    const optimistic = isOptimisticRunId(cachedRun.id);
+    const localWriteMs = liveRunWrites.get(cachedRun.id);
+    if (!optimistic) {
+      if (localWriteMs === undefined || localWriteMs < requestedAt) continue;
+      if (!isLiveOverviewRun(cachedRun)) continue;
+    }
+
+    const existingIdx = incomingIndexById.get(cachedRun.id);
+    if (existingIdx !== undefined) {
+      // Preserve an optimistic queued-to-steer promotion or fresher streamed
+      // progress if the incoming overview snapshot predates the local write.
+      const incomingRun = runs[existingIdx];
+      let nextRun = mergeRunSnapshot(incomingRun, cachedRun);
+      if (
+        cachedRun.steerRunId &&
+        !nextRun.steerRunId &&
+        nextRun.status === "queued"
+      ) {
+        const targetIdx = incomingIndexById.get(cachedRun.steerRunId);
+        const target = targetIdx !== undefined ? runs[targetIdx] : undefined;
+        if (
+          target &&
+          STEER_TARGET_STATUSES.has(target.status) &&
+          !isSteerClaimedOnRun(target, cachedRun, false)
+        ) {
+          nextRun = { ...nextRun, steerRunId: cachedRun.steerRunId };
+        }
+      }
+      if (nextRun !== incomingRun) {
+        if (runs === incoming.runs) runs = incoming.runs.slice();
+        runs[existingIdx] = nextRun;
+        changed = true;
+      }
+      continue;
+    }
+
+    if (cachedRun.commandId && incomingCommandIds.has(cachedRun.commandId)) {
+      continue;
+    }
+    if (optimistic && matchAndBindOptimisticRun(cachedRun, incoming.runs)) {
+      continue;
+    }
+    if (cachedRun.steerRunId) {
+      const targetIdx = incomingIndexById.get(cachedRun.steerRunId);
+      const target = targetIdx !== undefined ? runs[targetIdx] : undefined;
+      if (!target || !STEER_TARGET_STATUSES.has(target.status)) continue;
+      if (isSteerClaimedOnRun(target, cachedRun, optimistic)) continue;
+    }
+    if (runs === incoming.runs) runs = incoming.runs.slice();
+    runs.push(cachedRun);
+    changed = true;
+  }
+
+  return changed ? { ...incoming, runs } : incoming;
+}
+
+/**
+ * Merges Topic root, paginated history runs, and live overview runs without
+ * producing duplicate entries when a real server run arrives before optimistic
+ * cleanup or when a remote receipt's estimated sequence updates to the server's
+ * canonical sequence.
+ */
+export function mergeTopicRuns(
+  sessionId: string,
+  root: Run | undefined,
+  history: readonly Run[],
+  activeRuns: readonly Run[],
+): Run[] {
+  const byId = new Map<string, Run>();
+  const upsert = (run: Run) => {
+    const existing = byId.get(run.id);
+    if (existing) {
+      const merged = mergeRunSnapshot(run, existing);
+      // Prefer the canonical non-zero/higher sequence when the same run ID is
+      // observed with both a temporary receipt estimate and a server sequence.
+      const sequence =
+        run.sequence > 0 && (existing.sequence <= 0 || run.sequence !== existing.sequence)
+          ? Math.max(run.sequence, existing.sequence)
+          : merged.sequence;
+      byId.set(
+        run.id,
+        sequence === merged.sequence ? merged : { ...merged, sequence },
+      );
+      return;
+    }
+    // Replace any superseded/different run sharing the exact same sequence slot
+    // (e.g. a replacement run arriving before root metadata refreshes), while
+    // never colliding an optimistic run against an unrelated real run.
+    if (!isOptimisticRunId(run.id) && run.sequence > 0) {
+      for (const [otherId, other] of byId) {
+        if (
+          !isOptimisticRunId(otherId) &&
+          other.sequence === run.sequence &&
+          otherId !== run.id
+        ) {
+          byId.delete(otherId);
+        }
+      }
+    }
+    byId.set(run.id, run);
+  };
+
+  if (root && !root.superseded) {
+    upsert(root);
+  }
+  for (const run of history) {
+    upsert(run);
+  }
+  for (const run of activeRuns) {
+    if (
+      run.sessionId === sessionId &&
+      (isActiveRunStatus(run.status) ||
+        run.status === "paused" ||
+        (run.status === "queued" && run.id === root?.id))
+    ) {
+      upsert(run);
+    }
+  }
+
+  const values = [...byId.values()];
+  const confirmed = values.filter((r) => !isOptimisticRunId(r.id));
+  const deduped =
+    confirmed.length === values.length
+      ? values
+      : values.filter(
+          (candidate) =>
+            !isOptimisticRunId(candidate.id) ||
+            !confirmed.some((real) => matchesOptimisticRun(candidate, real)),
+        );
+  return deduped.sort((a, b) => a.sequence - b.sequence);
 }
 
 function stripMatchingOptimisticEntries(
@@ -222,6 +571,8 @@ function stripMatchingOptimisticEntries(
   for (const item of runs) {
     if (matchesOptimisticRun(item, realRun)) {
       removed.add(item.id);
+      const optCmd = optimisticCommandIdOf(item);
+      if (optCmd) rememberRunSendKey(realRun.id, optCmd);
     }
   }
   if (removed.size === 0) {
@@ -233,13 +584,17 @@ function stripMatchingOptimisticEntries(
   };
 }
 
-function stripMatchingOptimisticRuns(runs: readonly Run[], realRun: Run): Run[] {
+export function stripMatchingOptimisticRuns(
+  runs: readonly Run[],
+  realRun: Run,
+): Run[] {
   if (isOptimisticRunId(realRun.id)) return runs as Run[];
   let hasMatch = false;
   for (const item of runs) {
     if (matchesOptimisticRun(item, realRun)) {
       hasMatch = true;
-      break;
+      const optCmd = optimisticCommandIdOf(item);
+      if (optCmd) rememberRunSendKey(realRun.id, optCmd);
     }
   }
   if (!hasMatch) return runs as Run[];
@@ -318,14 +673,24 @@ export function seedOptimisticRunInCaches(
   sourceSession?: Session,
 ): void {
   const nowMs = Date.now();
+  markLiveRunWrite(run.id, nowMs);
   if (run.chatId) markLiveChatWrite(run.chatId, nowMs);
   if (run.sessionId) markLiveSessionWrite(run.sessionId, nowMs);
-  if (run.operation === "main" && run.chatId) {
-    patchQueriesPreservingInvalidation<InfiniteData<ChatView>>(
-      queryClient,
-      ["chat", run.chatId],
-      (old) => appendRunToChatHistory(old, run, sourceSession),
-    );
+  if (run.operation === "main") {
+    if (run.chatId) {
+      patchQueriesPreservingInvalidation<InfiniteData<ChatView>>(
+        queryClient,
+        ["chat", run.chatId],
+        (old) => appendRunToChatHistory(old, run, sourceSession),
+      );
+    }
+    if (run.sessionId) {
+      patchQueriesPreservingInvalidation<InfiniteData<SessionRuns>>(
+        queryClient,
+        ["session", run.sessionId, "runs"],
+        (old) => appendRunToSessionRuns(old, run),
+      );
+    }
   } else if (run.operation === "reply" && run.sessionId) {
     patchQueriesPreservingInvalidation<InfiniteData<SessionRuns>>(
       queryClient,
@@ -340,6 +705,7 @@ export function seedOptimisticSteerInCaches(
   run: Run,
 ): void {
   const nowMs = Date.now();
+  markLiveRunWrite(run.id, nowMs);
   if (run.chatId) markLiveChatWrite(run.chatId, nowMs);
   if (run.sessionId) markLiveSessionWrite(run.sessionId, nowMs);
   patchQueriesPreservingInvalidation<Overview>(
@@ -374,10 +740,73 @@ function isActiveRunStatus(status: string): boolean {
   return ACTIVE_STATUSES.has(status);
 }
 
-function isLiveOverviewStatus(status: string): boolean {
+export function isLiveOverviewRun(
+  run: Pick<Run, "status" | "steerRunId">,
+): boolean {
   return (
-    isActiveRunStatus(status) || status === "queued" || status === "paused"
+    isActiveRunStatus(run.status) ||
+    run.status === "queued" ||
+    run.status === "paused" ||
+    (run.status === "steering" && Boolean(run.steerRunId))
   );
+}
+
+/**
+ * Ensures a fast-steered message whose status already reached `"steered"` is
+ * present on its target active run's inline items even if the active run's own
+ * updated snapshot has not landed yet.
+ */
+export function ensureSteeredUserItem(target: Run, steerRun: Run): Run {
+  if (!steerRun.steerRunId || target.id !== steerRun.steerRunId) return target;
+  const items = Array.isArray(target.items) ? target.items : [];
+  if (items.some((item) => item.kind === "user" && item.id === steerRun.id)) {
+    return target;
+  }
+  return {
+    ...target,
+    items: [
+      ...items,
+      {
+        id: steerRun.id,
+        kind: "user",
+        title: "",
+        status: steerRun.error ? "unknown" : "completed",
+        text: steerRun.input,
+        message: {
+          id: steerRun.id,
+          input: steerRun.input,
+          attachments: steerRun.attachments ?? [],
+          references: steerRun.references,
+          quote: steerRun.quote,
+          createdAt: steerRun.createdAt,
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Patches the target active run inside an infinite history cache so a
+ * `"steered"` run's inline user item is immediately visible if the active run's
+ * own snapshot has not landed yet.
+ */
+export function patchSteeredTargetInHistory<Page extends { runs: Run[] }>(
+  history: InfiniteData<Page> | undefined,
+  steerRun: Run,
+): InfiniteData<Page> | undefined {
+  if (!history?.pages?.length || !steerRun.steerRunId) return undefined;
+  let changed = false;
+  const pages = history.pages.map((page) => {
+    const idx = page.runs.findIndex((item) => item.id === steerRun.steerRunId);
+    if (idx < 0) return page;
+    const patched = ensureSteeredUserItem(page.runs[idx], steerRun);
+    if (patched === page.runs[idx]) return page;
+    changed = true;
+    const runs = page.runs.slice();
+    runs[idx] = patched;
+    return { ...page, runs };
+  });
+  return changed ? { ...history, pages } : undefined;
 }
 
 export function seedRunTitle(
@@ -534,6 +963,9 @@ function insertRunBySequence(runs: readonly Run[], run: Run): Run[] {
     if (merged === runs[existing]) return runs as Run[];
     const next = runs.slice();
     next[existing] = merged;
+    if (merged.sequence !== runs[existing].sequence) {
+      next.sort((a, b) => a.sequence - b.sequence);
+    }
     return next;
   }
   if (runs.length === 0 || run.sequence >= runs[runs.length - 1].sequence) {
@@ -817,24 +1249,31 @@ export function seedSentRunInCaches(
   const isTopic = sent.operation === "topic";
   const isMain = sent.operation === "main";
   const isReply = sent.operation === "reply";
+  if (sent.commandId) rememberRunSendKey(sent.id, sent.commandId);
   // A reply can reach the visible timeline before the send response. A
   // standalone Topic or the Agent's topic list need not have a Chat tab.
   const cachedRun = (key: readonly unknown[]) =>
     queryClient
       .getQueryData<InfiniteData<{ runs: Run[] }>>(key)
       ?.pages[0]?.runs.find((item) => item.id === sent.id);
-  let run = mergeRunSnapshot(sent, cachedRun(["chat", sent.chatId]));
+  const overviewCachedRun = queryClient
+    .getQueryData<Overview>(["overview"])
+    ?.runs.find((item) => item.id === sent.id);
+  let run = mergeRunSnapshot(sent, overviewCachedRun);
+  run = mergeRunSnapshot(run, cachedRun(["chat", sent.chatId]));
   if (isTopic) {
     run = mergeRunSnapshot(run, cachedRun(["agent-topics", agentId]));
-  } else if (isReply) {
+  } else if (isReply || isMain) {
     run = mergeRunSnapshot(
       run,
       cachedRun(["session", sent.sessionId, "runs", initialTopicPageSize]),
     );
   }
   const nowMs = Date.now();
+  markLiveRunWrite(run.id, nowMs);
   markLiveChatWrite(run.chatId, nowMs);
   markLiveSessionWrite(run.sessionId, nowMs);
+  if (agentId) markLiveAgentTopicsWrite(agentId, nowMs);
 
   const effectiveWorkingCopyId =
     options.workingCopyId ??
@@ -895,7 +1334,7 @@ export function seedSentRunInCaches(
       if (stripped !== old.runs) changed = true;
       const index = runs.findIndex((item) => item.id === run.id);
       const merged = index >= 0 ? mergeRunSnapshot(run, runs[index]) : run;
-      if (isLiveOverviewStatus(merged.status)) {
+      if (isLiveOverviewRun(merged)) {
         if (index < 0 || merged !== runs[index]) {
           runs = runs.slice();
           runs[index < 0 ? runs.length : index] = merged;
@@ -904,6 +1343,17 @@ export function seedSentRunInCaches(
       } else if (index >= 0) {
         runs = runs.filter((item) => item.id !== run.id);
         changed = true;
+      }
+      if (merged.status === "steered" && merged.steerRunId) {
+        const targetIdx = runs.findIndex((item) => item.id === merged.steerRunId);
+        if (targetIdx >= 0) {
+          const patchedTarget = ensureSteeredUserItem(runs[targetIdx], merged);
+          if (patchedTarget !== runs[targetIdx]) {
+            runs = runs.slice();
+            runs[targetIdx] = patchedTarget;
+            changed = true;
+          }
+        }
       }
       let chats = old.chats;
       if (isNewChat && !chats.some((item) => item.id === run.chatId)) {
@@ -1045,11 +1495,27 @@ export function seedSentRunInCaches(
         (old) => appendRunToSessionRuns(old, run),
       );
     }
-  } else if (isReply) {
+  } else if (isReply || isMain) {
     patchQueriesPreservingInvalidation<InfiniteData<SessionRuns>>(
       queryClient,
       ["session", run.sessionId, "runs"],
       (old) => appendRunToSessionRuns(old, run),
+    );
+  }
+
+  // 5. If a fast steer was already marked `"steered"` before the target active
+  //    run's updated snapshot arrived, project its inline user item onto the
+  //    cached active run in history so the bubble never vanishes in between.
+  if (run.status === "steered" && run.steerRunId) {
+    patchQueriesPreservingInvalidation<InfiniteData<ChatView>>(
+      queryClient,
+      ["chat", run.chatId],
+      (old) => patchSteeredTargetInHistory(old, run),
+    );
+    patchQueriesPreservingInvalidation<InfiniteData<SessionRuns>>(
+      queryClient,
+      ["session", run.sessionId, "runs"],
+      (old) => patchSteeredTargetInHistory(old, run),
     );
   }
 }

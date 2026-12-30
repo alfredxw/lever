@@ -27,6 +27,7 @@ import type {
   SessionView,
 } from "@/api/types.gen";
 import {
+  reconcileAgentTopicsTailPage,
   reconcileChatViewTailPage,
   reconcileSessionRunsTailPage,
 } from "@/api/sendCache";
@@ -516,13 +517,25 @@ export function agentTopicsQuery(agentId: string, anchor?: string) {
     staleTime: 60_000,
     initialPageParam: firstCursor(anchor),
     queryFn: async ({ client, pageParam, signal }) => {
-      const page = await clientApi<AgentTopicsView>(
+      const requestedAt = Date.now();
+      const raw = await clientApi<AgentTopicsView>(
         client,
         `/agents/${encodeURIComponent(agentId)}/topics?${historyParams(pageParam, initialHistoryPageSize)}&includeMain=1`,
         undefined,
         "GET",
         signal,
       );
+      const isTail = "before" in pageParam && !pageParam.before;
+      const existing = isTail
+        ? client.getQueryData<InfiniteData<AgentTopicsView>>(
+            anchor
+              ? ["agent-topics", agentId, "around", anchor]
+              : ["agent-topics", agentId],
+          )
+        : undefined;
+      const page = isTail
+        ? reconcileAgentTopicsTailPage(agentId, existing, raw, requestedAt)
+        : raw;
       if (page.runs?.length) syncOverviewRunItems(client, page.runs);
       return page;
     },

@@ -53,6 +53,7 @@ import {
 } from "@/api/client";
 import {
   optimisticRunId,
+  rememberRunSendKey,
   removeOptimisticRunFromCaches,
   seedOptimisticRunInCaches,
   seedOptimisticSteerInCaches,
@@ -1098,6 +1099,7 @@ export const Composer = memo(function Composer({
         input.editRunId ||
         input.replaceRunId ||
         input.handoffFromSessionId ||
+        input.afterRunIds?.length ||
         draftAgentId ||
         input.delivery === "queue" ||
         !chatId ||
@@ -1113,7 +1115,13 @@ export const Composer = memo(function Composer({
             (activeRun.status === "starting" ||
               activeRun.status === "running"),
         );
-      if (!isOptimisticSteer && (input.delivery === "steer" || running)) {
+      if (
+        !isOptimisticSteer &&
+        (input.delivery === "steer" ||
+          running ||
+          queuedRuns.length > 0 ||
+          Boolean(session.queuePaused))
+      ) {
         return undefined;
       }
       const previousDraft = draft;
@@ -1121,21 +1129,21 @@ export const Composer = memo(function Composer({
       const nextSeq = (() => {
         let maxSeq = 0;
         if (input.operation === "main") {
-          const cached = queryClient.getQueryData<InfiniteData<ChatView>>([
-            "chat",
-            chatId,
-          ]);
-          for (const p of cached?.pages ?? []) {
-            for (const r of p.runs ?? []) if (r.sequence > maxSeq) maxSeq = r.sequence;
-          }
-        } else {
           for (const q of queryClient
             .getQueryCache()
-            .findAll({ queryKey: ["session", session.id, "runs"] })) {
-            const cached = q.state.data as InfiniteData<SessionRuns> | undefined;
+            .findAll({ queryKey: ["chat", chatId] })) {
+            const cached = q.state.data as InfiniteData<ChatView> | undefined;
             for (const p of cached?.pages ?? []) {
               for (const r of p.runs ?? []) if (r.sequence > maxSeq) maxSeq = r.sequence;
             }
+          }
+        }
+        for (const q of queryClient
+          .getQueryCache()
+          .findAll({ queryKey: ["session", session.id, "runs"] })) {
+          const cached = q.state.data as InfiniteData<SessionRuns> | undefined;
+          for (const p of cached?.pages ?? []) {
+            for (const r of p.runs ?? []) if (r.sequence > maxSeq) maxSeq = r.sequence;
           }
         }
         if (isOptimisticSteer && activeRun) {
@@ -1255,6 +1263,9 @@ export const Composer = memo(function Composer({
       // same batch as draft clearing so the new topic/message appears without
       // waiting for a second GET /chats round-trip, then reconcile in background.
       notifyManager.batch(() => {
+        if ("operation" in input && "sessionId" in result && input.commandId) {
+          rememberRunSendKey(result.id, input.commandId);
+        }
         if (context?.optimistic) {
           removeOptimisticRunFromCaches(queryClient, {
             runId: context.optimistic.runId,
