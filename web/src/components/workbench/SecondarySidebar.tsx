@@ -53,12 +53,14 @@ export function SecondarySidebar({
   open,
   onOpenChange,
   label,
+  collapsedAlert = false,
   children,
 }: {
   id: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   label: string;
+  collapsedAlert?: boolean;
   children: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -150,6 +152,9 @@ export function SecondarySidebar({
         onClick={() => onOpenChange(!open)}
       >
         <PanelLeft />
+        {!open && collapsedAlert && (
+          <span className="sidebar-toggle-dot" aria-hidden="true" />
+        )}
       </Button>
       <aside
         id={id}

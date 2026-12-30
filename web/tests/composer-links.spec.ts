@@ -41,6 +41,7 @@ test("composer links open on click while preserving selection and safety", async
   );
 
   await page.goto(fixtureContext().url);
+  await page.getByRole("button", { name: "Lever", exact: true }).click();
   const input = page.getByRole("textbox", { name: "发送消息", exact: true });
   await expect(input).toBeVisible();
 
@@ -151,6 +152,7 @@ test("composer autolink ignores bare domains and keeps adjacent Chinese text out
   page,
 }) => {
   await page.goto(fixtureContext().url);
+  await page.getByRole("button", { name: "Lever", exact: true }).click();
   const input = page.getByRole("textbox", { name: "发送消息", exact: true });
   await expect(input).toBeVisible();
 

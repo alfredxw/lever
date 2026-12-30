@@ -246,9 +246,12 @@ test("master defaults to continuous chat, keeps topics inline and can return fro
 }) => {
   await page.goto(context().url);
   await page.waitForURL((address) => !address.hash);
-  const master = page.locator(".sidebar-secretary-chat");
+  const master = page
+    .locator(".agent-contact .agent-select")
+    .filter({ hasText: /^Lever$/i })
+    .first();
   await master.click();
-  const composer = page.locator(".attention-inbox-page .composer:visible");
+  const composer = page.locator(".workbench .composer:visible").first();
   const mode = composer.locator(".composer-mode-button");
   const send = async (text: string) => {
     await composer.getByRole("textbox", { name: "发送消息" }).fill(text);

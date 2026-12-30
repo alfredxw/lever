@@ -38,6 +38,7 @@ test("large pasted text turns into a file attachment and Cmd/Ctrl+Shift+V pastes
   page,
 }) => {
   await page.goto(fixtureContext().url);
+  await page.getByRole("button", { name: "Lever", exact: true }).click();
   const input = page.getByRole("textbox", { name: "发送消息", exact: true });
   await expect(input).toBeVisible();
 

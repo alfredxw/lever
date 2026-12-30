@@ -28,6 +28,23 @@ export function toggleListKey(
   return prepend ? [key, ...list] : [...list, key];
 }
 
+export function applyDefaultPinnedMigration(
+  pinnedKeys: readonly string[],
+  hiddenKeys: readonly string[],
+  defaultKey: string,
+  alreadyMigrated: boolean,
+): { readonly pinnedKeys: string[]; readonly changed: boolean } {
+  if (
+    alreadyMigrated ||
+    !defaultKey ||
+    pinnedKeys.includes(defaultKey) ||
+    hiddenKeys.includes(defaultKey)
+  ) {
+    return { pinnedKeys: [...pinnedKeys], changed: false };
+  }
+  return { pinnedKeys: [defaultKey, ...pinnedKeys], changed: true };
+}
+
 export interface HostScopeProjection {
   readonly includedIds: string[];
   readonly excludedSet: ReadonlySet<string>;
@@ -114,4 +131,65 @@ export function partitionSidebarAgents<T extends SidebarAgentLike>(
       : inScope;
 
   return { visibleRows, hiddenRows, pinnedCount };
+}
+
+export type AgentDirectorySort = "recent" | "name" | "manual";
+
+export interface SortableAgentDirectoryRow {
+  readonly key: string;
+  readonly lastActivity: number;
+  readonly agent: {
+    readonly name: string;
+    readonly createdAt?: string;
+  };
+  readonly node?: {
+    readonly name?: string;
+  };
+}
+
+/**
+ * Sorts Agent sidebar rows with pinned Agents always placed first in pin order,
+ * followed by unpinned Agents ordered by the active sort mode (manual / name / recent).
+ */
+export function sortAgentDirectoryRows<T extends SortableAgentDirectoryRow>(
+  rows: readonly T[],
+  options: {
+    readonly sort: AgentDirectorySort;
+    readonly pinnedKeys: readonly string[];
+    readonly manualOrder: readonly string[];
+    readonly compareText: (a: string, b: string) => number;
+  },
+): T[] {
+  const { sort, pinnedKeys, manualOrder, compareText } = options;
+  const pinRank = new Map<string, number>();
+  pinnedKeys.forEach((key, index) => {
+    if (!pinRank.has(key)) pinRank.set(key, index);
+  });
+  const positions = new Map<string, number>();
+  manualOrder.forEach((key, index) => {
+    if (!positions.has(key)) positions.set(key, index);
+  });
+  const fallbackPosition = manualOrder.length;
+
+  return [...rows].sort((a, b) => {
+    const aPin = pinRank.get(a.key);
+    const bPin = pinRank.get(b.key);
+    if (aPin !== undefined || bPin !== undefined) {
+      if (aPin === undefined) return 1;
+      if (bPin === undefined) return -1;
+      return aPin - bPin;
+    }
+    if (sort === "manual") {
+      return (
+        (positions.get(a.key) ?? fallbackPosition) -
+          (positions.get(b.key) ?? fallbackPosition) ||
+        (a.agent.createdAt ?? "").localeCompare(b.agent.createdAt ?? "")
+      );
+    }
+    return sort === "name"
+      ? compareText(a.agent.name, b.agent.name) ||
+          compareText(a.node?.name ?? "", b.node?.name ?? "")
+      : b.lastActivity - a.lastActivity ||
+          compareText(a.agent.name, b.agent.name);
+  });
 }

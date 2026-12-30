@@ -231,9 +231,14 @@ test("Works project tree, standalone free notes, Global Review ledger, and Maste
   await reviewRow.getByRole("button", { name: "重新打开", exact: true }).click();
   await expect(reviewRow).toHaveCount(0);
 
-  // 5. Verify Lever Master floating decision deck on Agents page offers 3-step controls for triage work items!
+  // 5. Verify decoupled header Attention Inbox opens expanded triage controls for work items!
   await primary.getByRole("button", { name: "智能体", exact: true }).click();
-  await page.locator(".sidebar-secretary-chat").click();
+  await page.locator(".sidebar-header-inbox").click();
+  await page
+    .locator(".master-triage-row")
+    .filter({ hasText: triageIssue.title })
+    .locator(".master-triage-row-line")
+    .click();
   const decisionCard = page
     .locator(".decision-card")
     .filter({ hasText: triageIssue.title });

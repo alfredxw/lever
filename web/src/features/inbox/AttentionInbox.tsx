@@ -2,13 +2,11 @@ import {
   memo,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
-import { createPortal } from "react-dom";
 import { useMutation } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -17,9 +15,7 @@ import {
   Brain,
   Check,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
-  ChevronUp,
   Clock,
   Copy,
   ExternalLink,
@@ -27,7 +23,6 @@ import {
   History,
   Inbox,
   Laptop,
-  Layers,
   ListTodo,
   LoaderCircle,
   Lock,
@@ -43,9 +38,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import translations from "@/i18n";
-import type { MasterChatStatus } from "@/components/workbench/chatHistoryModel";
 import { MasterOfflineHostsPopover } from "./MasterOfflineHostsPopover";
-import { MasterStatus } from "./MasterStatus";
 import {
   HostProvider,
   useHost,
@@ -59,7 +52,6 @@ import type {
   AutomationRun,
   AutomationRunBatchResult,
   AutomationRunBatchUpdate,
-  Chat,
   Issue,
   IssueBatchResult,
   IssueBatchUpdate,
@@ -111,16 +103,13 @@ import {
 } from "@/components/ui/item";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
-import { displayChatTitle } from "@/features/chat/conversationTitle";
 import { automationPath } from "@/features/automations/automationsQuery";
-import { ComposerDockSlotProvider } from "@/features/chat/ComposerDockSlot";
 import { RequestCard } from "@/features/chat/RequestCard";
 import {
   computeSnoozePresetUntil,
   formatSnoozeUntilLabel,
   type SnoozePresetId,
 } from "@/features/tasks/taskTriageLogic";
-import { useCompactPanel } from "@/hooks/useCompactPanel";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { AgentMemoryModal } from "./AgentMemoryModal";
 import {
@@ -132,16 +121,13 @@ import {
 } from "./CardDecisionContext";
 import type { LiveTurnPhase } from "./decisionContextModel";
 import {
-  clampDeckIndex,
   filterActiveStackItems,
   isBatchCleanableItem,
   isReportOrFailedAutomationItem,
   isRunningBlockerItem,
   partitionTriageItems,
-  peekNextStackItem,
   stepDeckIndex,
   toggleRangeSelection,
-  type DeckMode,
   type DomainFilter,
 } from "./floatingStackModel";
 import { dispatchRejectTuningTurn } from "./rejectTuning";
@@ -154,15 +140,9 @@ import {
   type ResolvedAttentionEntry,
   type SecretaryAgentMatch,
 } from "./attentionModel";
-import {
-  MasterTasksFloat,
-  useMasterPadSummary,
-  type MasterSideOpenTarget,
-} from "./MasterTasksPad";
-import type { PadReadSessionMark } from "./masterTasksPadModel";
 import "./attentionInbox.css";
 
-type HistoryTab = "snoozed" | "done" | "chats";
+type HistoryTab = "snoozed" | "done";
 
 export interface InboxOriginTarget {
   hostId: HostId;
@@ -199,60 +179,6 @@ function summarizeAnswer(
     return `${t("attentionInbox.receiptAnswered")} ${answers.join(" · ")}`;
   }
   return t("attentionInbox.receiptAllowed");
-}
-
-/**
- * Smoothly interpolates height changes for the single-card floating stack so
- * switching between cards of different heights glides without jumping.
- */
-function SmoothStackHeight({
-  reducedMotion,
-  className,
-  children,
-}: {
-  reducedMotion: boolean;
-  className?: string;
-  children: ReactNode;
-}) {
-  const innerRef = useRef<HTMLDivElement | null>(null);
-  const [height, setHeight] = useState<number | undefined>(undefined);
-
-  useLayoutEffect(() => {
-    const el = innerRef.current;
-    if (!el || reducedMotion || typeof ResizeObserver === "undefined") {
-      setHeight(undefined);
-      return;
-    }
-    const applyHeight = (raw: number) => {
-      const next = Math.ceil(raw);
-      if (next > 0) {
-        setHeight((prev) => (prev === next ? prev : next));
-      }
-    };
-    const observer = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (!entry) return;
-      const blockSize = entry.borderBoxSize?.[0]?.blockSize;
-      applyHeight(blockSize ?? entry.contentRect.height);
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [reducedMotion]);
-
-  return (
-    <div
-      className={className}
-      style={
-        !reducedMotion && height !== undefined
-          ? { height: `${height}px` }
-          : undefined
-      }
-    >
-      <div ref={innerRef} className="master-stack-measure-inner">
-        {children}
-      </div>
-    </div>
-  );
 }
 
 function ScriptDecisionDetailCard({
@@ -808,9 +734,10 @@ function replyDraftKey(item: AttentionItem) {
 
 function DecisionStreamCard({
   item,
-  surface = "floating",
+  surface = "flat",
   isSnoozed,
   isReferenced,
+  defaultContextCollapsed = false,
   pendingInlineText,
   inlineDraft,
   setInlineDraft,
@@ -835,6 +762,7 @@ function DecisionStreamCard({
   surface?: "floating" | "flat" | "drawer";
   isSnoozed: boolean;
   isReferenced: boolean;
+  defaultContextCollapsed?: boolean;
   pendingInlineText?: string;
   inlineDraft: string;
   setInlineDraft: (value: string) => void;
@@ -852,7 +780,7 @@ function DecisionStreamCard({
   onInlineReplySent?: (item: AttentionItem, sentText: string) => void;
   onSnoozeLocal?: (itemId: string, untilMs: number) => void;
   onUnsnoozeLocal?: (itemId: string) => void;
-  onAskLever: (item: AttentionItem, liveText?: string) => void;
+  onAskLever?: (item: AttentionItem, liveText?: string) => void;
   onReadReport: (text: string) => void;
   onPeekOrigin: (item: AttentionItem) => void;
   onOpenMemory?: (item: AttentionItem) => void;
@@ -1491,6 +1419,7 @@ function DecisionStreamCard({
               item={item}
               liveState={liveState}
               locale={locale}
+              defaultCollapsed={defaultContextCollapsed}
             />
             <RequestCard
               request={item.request}
@@ -2199,17 +2128,18 @@ function DecisionStreamCard({
                 <span>{t("attentionInbox.openAutomationPlan")}</span>
               </Button>
             )}
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            className="rounded-full"
-            disabled={!secretaryAgentId}
-            onClick={() => onAskLever(item, liveState.live.latestReply)}
-          >
-            <Sparkles className="size-3" />
-            <span>{askLabel}</span>
-          </Button>
+          {secretaryAgentId && onAskLever && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              className="rounded-full"
+              onClick={() => onAskLever(item, liveState.live.latestReply)}
+            >
+              <Sparkles className="size-3" />
+              <span>{askLabel}</span>
+            </Button>
+          )}
           {hasOriginTarget && (
             <Button
               type="button"
@@ -2235,18 +2165,9 @@ export const AttentionInbox = memo(function AttentionInbox({
   onReconnectHost,
   onWakeHostSSH,
   onOpenRemoteDevices,
-  embedded = false,
-  headerActionsSlot = null,
-  compactHeader = false,
   activeSessionKeys,
   domainCounts,
   secretary,
-  masterStatus,
-  masterChatId,
-  legacyMasterChats = [],
-  sideSplitOpen = false,
-  activeSideSessionId,
-  masterReadCursors,
   active = true,
   keyboardActive,
   resolved: receipts,
@@ -2265,13 +2186,9 @@ export const AttentionInbox = memo(function AttentionInbox({
   onSnoozeLocal,
   onUnsnoozeLocal,
   onAskSecretary,
-  children,
   renderOrigin,
   onClose,
   onOpenConversation,
-  onOpenMasterSideItem,
-  onMarkMasterRead,
-  onOpenLegacyChat,
   onOpenWorks,
   onOpenAutomation,
 }: {
@@ -2281,18 +2198,9 @@ export const AttentionInbox = memo(function AttentionInbox({
   onReconnectHost?: (nodeId: string) => void | Promise<void>;
   onWakeHostSSH?: (nodeId: string) => void | Promise<void>;
   onOpenRemoteDevices?: () => void;
-  embedded?: boolean;
-  headerActionsSlot?: HTMLElement | null;
-  compactHeader?: boolean;
   activeSessionKeys?: ReadonlySet<string>;
   domainCounts?: AttentionDomainCounts;
   secretary?: SecretaryAgentMatch;
-  masterStatus?: MasterChatStatus;
-  masterChatId?: string;
-  legacyMasterChats?: Chat[];
-  sideSplitOpen?: boolean;
-  activeSideSessionId?: string;
-  masterReadCursors?: Readonly<Record<string, number>>;
   active?: boolean;
   keyboardActive: boolean;
   resolved: ResolvedAttentionEntry[];
@@ -2311,7 +2219,6 @@ export const AttentionInbox = memo(function AttentionInbox({
   onUnsnoozeLocal?: (itemId: string) => void;
   readReports: AttentionItem[];
   onAskSecretary?: (item: AttentionItem, liveText?: string) => void;
-  children?: ReactNode;
   renderOrigin: (target: InboxOriginTarget) => ReactNode;
   onClose: () => void;
   onOpenConversation: (item: {
@@ -2321,9 +2228,6 @@ export const AttentionInbox = memo(function AttentionInbox({
     chatId?: string;
     topicId?: string;
   }) => void;
-  onOpenMasterSideItem?: (target: MasterSideOpenTarget) => void;
-  onMarkMasterRead?: (hostId: HostId, items: PadReadSessionMark[]) => void;
-  onOpenLegacyChat?: (chat: Chat) => void;
   onOpenWorks?: (issueId: string, hostId?: HostId) => void;
   onOpenAutomation?: (automationId: string, hostId?: HostId) => void;
 }) {
@@ -2333,27 +2237,13 @@ export const AttentionInbox = memo(function AttentionInbox({
   const zh = i18n.language.toLowerCase().startsWith("zh");
 
   const inboxRef = useRef<HTMLElement>(null);
-  const shortPane = useCompactPanel(inboxRef, 520, "height");
-  const narrowForPad = useCompactPanel(inboxRef, 860, "width");
-  const padSummary = useMasterPadSummary({
-    secretary,
-    masterChatId,
-    pendingItems: items,
-    readCursors: masterReadCursors,
-    enabled: active,
-  });
-  const hasMasterPad = Boolean(secretary && children && padSummary.host);
-  const compactPad = sideSplitOpen || narrowForPad;
-  const [padColumn, setPadColumn] = useState<HTMLDivElement | null>(null);
-  const [deckMode, setDeckMode] = useState<DeckMode>("focused");
+  const streamScrollRef = useRef<HTMLDivElement>(null);
   const [domainFilter, setDomainFilter] = useState<DomainFilter>("all");
-  const [dockIndex, setDockIndex] = useState(0);
-  const [slideDir, setSlideDir] = useState<1 | -1>(1);
   const [activeRefId, setActiveRefId] = useState<string | null>(null);
   const [originTarget, setOriginTarget] = useState<
     InboxOriginTarget | undefined
   >(undefined);
-  // Keep drafts outside the moving deck. A replacement result must never
+  // Keep drafts outside the moving list. A replacement result must never
   // inherit a reply composed for the previous one.
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const changeDraft = (key: string, value: string) => {
@@ -2565,7 +2455,45 @@ export const AttentionInbox = memo(function AttentionInbox({
     [effectivePendingItems, domainFilter],
   );
 
-  // Auto-reset domain filter, stale selection, or fold expanded deck when items clear out
+  const { blockers: visibleBlockers, asyncItems: visibleAsyncItems } = useMemo(
+    () => partitionTriageItems(visibleItems),
+    [visibleItems],
+  );
+
+  const orderedVisibleItems = useMemo(
+    () => [...visibleBlockers, ...visibleAsyncItems],
+    [visibleBlockers, visibleAsyncItems],
+  );
+
+  const scrollCardIntoView = useCallback(
+    (itemId: string) => {
+      requestAnimationFrame(() => {
+        const scroller = streamScrollRef.current;
+        if (!scroller) return;
+        const el = scroller.querySelector<HTMLElement>(
+          `[data-inbox-card-id="${globalThis.CSS.escape(itemId)}"]`,
+        );
+        el?.scrollIntoView({
+          behavior: reducedMotion ? "auto" : "smooth",
+          block: "nearest",
+        });
+      });
+    },
+    [reducedMotion],
+  );
+
+  const focusItemInStream = useCallback(
+    (item: AttentionItem) => {
+      setActiveRefId(item.id);
+      if (!isRunningBlockerItem(item)) {
+        setExpandedRowId(item.id);
+      }
+      scrollCardIntoView(item.id);
+    },
+    [scrollCardIntoView],
+  );
+
+  // Auto-reset domain filter, stale selection, and active highlight when items clear out
   useEffect(() => {
     const activeIds = new Set(effectivePendingItems.map((it) => it.id));
     setSelectedIds((prev) => {
@@ -2585,25 +2513,25 @@ export const AttentionInbox = memo(function AttentionInbox({
 
     if (effectivePendingItems.length === 0) {
       if (domainFilter !== "all") setDomainFilter("all");
-      if (deckMode !== "focused") setDeckMode("focused");
-      if (dockIndex !== 0) setDockIndex(0);
+      if (activeRefId !== null) setActiveRefId(null);
       return;
     }
     if (domainFilter !== "all" && visibleItems.length === 0) {
       setDomainFilter("all");
-      setDockIndex(0);
       return;
     }
-    const clamped = clampDeckIndex(dockIndex, visibleItems.length);
-    if (clamped !== dockIndex) {
-      setDockIndex(clamped);
+    if (
+      !activeRefId ||
+      !orderedVisibleItems.some((item) => item.id === activeRefId)
+    ) {
+      setActiveRefId(orderedVisibleItems[0]?.id ?? null);
     }
   }, [
     effectivePendingItems,
     visibleItems.length,
     domainFilter,
-    deckMode,
-    dockIndex,
+    activeRefId,
+    orderedVisibleItems,
   ]);
 
   const resolveHost = useCallback(
@@ -2623,7 +2551,7 @@ export const AttentionInbox = memo(function AttentionInbox({
     setHistoryOpen(false);
     const matchesHost = (it: AttentionItem) =>
       !focusHostId || it.hostId === focusHostId;
-    const matchedIdx = effectivePendingItems.findIndex((it) => {
+    const matched = effectivePendingItems.find((it) => {
       if (focusItemId && it.id === focusItemId) return true;
       if (!matchesHost(it)) return false;
       if (focusRequestId && it.request?.id === focusRequestId) return true;
@@ -2642,32 +2570,29 @@ export const AttentionInbox = memo(function AttentionInbox({
         return true;
       return false;
     });
-    if (matchedIdx >= 0) {
+    if (matched) {
       setDomainFilter("all");
-      setDockIndex(matchedIdx);
-      setActiveRefId(effectivePendingItems[matchedIdx].id);
-      setDeckMode("focused");
+      focusItemInStream(matched);
       return;
     }
     if (focusAgentId) {
-      const idx = effectivePendingItems.findIndex(
+      const agentMatch = effectivePendingItems.find(
         (it) => matchesHost(it) && it.agentId === focusAgentId,
       );
-      if (idx >= 0) {
+      if (agentMatch) {
         setDomainFilter("all");
-        setDockIndex(idx);
-        setActiveRefId(effectivePendingItems[idx].id);
-        setDeckMode("focused");
+        focusItemInStream(agentMatch);
         return;
       }
     }
     if (focusDomain) {
-      const domainItems = effectivePendingItems.filter(
+      setDomainFilter(focusDomain);
+      const firstDomainItem = effectivePendingItems.find(
         (it) => it.domain === focusDomain,
       );
-      setDomainFilter(focusDomain);
-      setDockIndex(0);
-      setDeckMode(domainItems.length > 1 ? "expanded" : "focused");
+      if (firstDomainItem) {
+        focusItemInStream(firstDomainItem);
+      }
     }
   }, [
     focusNonce,
@@ -2681,9 +2606,10 @@ export const AttentionInbox = memo(function AttentionInbox({
     focusAgentId,
     focusDomain,
     effectivePendingItems,
+    focusItemInStream,
   ]);
 
-  // Keyboard navigation: J/K step through focused stack; Esc closes overlays step-by-step
+  // Keyboard navigation: J/K step through expanded cards; Esc closes overlays step-by-step
   useEffect(() => {
     if (!keyboardActive) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -2722,25 +2648,34 @@ export const AttentionInbox = memo(function AttentionInbox({
           setExpandedRowId(null);
           return;
         }
-        if (deckMode === "expanded") {
-          event.preventDefault();
-          setDeckMode("focused");
-          return;
-        }
         event.preventDefault();
         onClose();
         return;
       }
       if (isEditableTarget(event.target)) return;
-      if (deckMode !== "focused" || visibleItems.length <= 1) return;
+      if (orderedVisibleItems.length <= 1) return;
       if (event.key === "j" || event.key === "J") {
         event.preventDefault();
-        setSlideDir(1);
-        setDockIndex((prev) => stepDeckIndex(prev, 1, visibleItems.length));
+        const currentIndex = Math.max(
+          0,
+          orderedVisibleItems.findIndex((item) => item.id === activeRefId),
+        );
+        const nextItem =
+          orderedVisibleItems[
+            stepDeckIndex(currentIndex, 1, orderedVisibleItems.length)
+          ];
+        if (nextItem) focusItemInStream(nextItem);
       } else if (event.key === "k" || event.key === "K") {
         event.preventDefault();
-        setSlideDir(-1);
-        setDockIndex((prev) => stepDeckIndex(prev, -1, visibleItems.length));
+        const currentIndex = Math.max(
+          0,
+          orderedVisibleItems.findIndex((item) => item.id === activeRefId),
+        );
+        const prevItem =
+          orderedVisibleItems[
+            stepDeckIndex(currentIndex, -1, orderedVisibleItems.length)
+          ];
+        if (prevItem) focusItemInStream(prevItem);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -2752,8 +2687,9 @@ export const AttentionInbox = memo(function AttentionInbox({
     historyOpen,
     selectedIds.size,
     expandedRowId,
-    deckMode,
-    visibleItems.length,
+    orderedVisibleItems,
+    activeRefId,
+    focusItemInStream,
   ]);
 
   const handleInlineReplySent = useCallback(
@@ -2778,7 +2714,6 @@ export const AttentionInbox = memo(function AttentionInbox({
       tuning?: ResolvedAttentionEntry["tuning"],
     ) => {
       markOptimisticallyDismissed(item.id);
-      setSlideDir(1);
       setInlineTracked((prev) => {
         if (!prev[item.id]) return prev;
         const copy = { ...prev };
@@ -2815,7 +2750,6 @@ export const AttentionInbox = memo(function AttentionInbox({
   const handleSnoozedItem = useCallback(
     (item: AttentionItem) => {
       markOptimisticallyDismissed(item.id);
-      setSlideDir(1);
     },
     [markOptimisticallyDismissed],
   );
@@ -2825,12 +2759,9 @@ export const AttentionInbox = memo(function AttentionInbox({
       setActiveRefId(item.id);
       setOriginTarget(undefined);
       setHistoryOpen(false);
-      if (deckMode === "expanded") {
-        setDeckMode("focused");
-      }
       onAskSecretary?.(item, liveText);
     },
-    [deckMode, onAskSecretary],
+    [onAskSecretary],
   );
 
   const handlePeekOrigin = useCallback((item: AttentionItem) => {
@@ -2859,16 +2790,6 @@ export const AttentionInbox = memo(function AttentionInbox({
       readOnly: !item.online || !item.canControl,
     });
   }, []);
-
-  const { blockers: visibleBlockers, asyncItems: visibleAsyncItems } = useMemo(
-    () => partitionTriageItems(visibleItems),
-    [visibleItems],
-  );
-
-  const allCleanableAsync = useMemo(
-    () => effectivePendingItems.filter(isBatchCleanableItem),
-    [effectivePendingItems],
-  );
 
   const visibleCleanableAsync = useMemo(
     () => visibleAsyncItems.filter(isBatchCleanableItem),
@@ -3435,6 +3356,9 @@ export const AttentionInbox = memo(function AttentionInbox({
           surface={surface}
           isSnoozed={isSnoozed}
           isReferenced={isRef}
+          defaultContextCollapsed={
+            surface === "flat" && visibleBlockers.length > 1
+          }
           pendingInlineText={inlineTracked[item.id]?.sentText}
           inlineDraft={drafts[replyDraftKey(item)] ?? ""}
           setInlineDraft={(value) => changeDraft(replyDraftKey(item), value)}
@@ -3448,11 +3372,19 @@ export const AttentionInbox = memo(function AttentionInbox({
           onInlineReplySent={handleInlineReplySent}
           onSnoozeLocal={onSnoozeLocal}
           onUnsnoozeLocal={onUnsnoozeLocal}
-          onAskLever={handleAskLever}
+          onAskLever={onAskSecretary ? handleAskLever : undefined}
           onReadReport={(text) => {
             setReader({ title: item.sourceLabel || item.agentName, text });
-            if (item.canControl && item.report && item.automationRun?.execution?.reportState === "unread") {
-              updateReport.mutate({ hostId: item.hostId, report: item.report, keep: false });
+            if (
+              item.canControl &&
+              item.report &&
+              item.automationRun?.execution?.reportState === "unread"
+            ) {
+              updateReport.mutate({
+                hostId: item.hostId,
+                report: item.report,
+                keep: false,
+              });
             }
           }}
           onPeekOrigin={handlePeekOrigin}
@@ -3464,14 +3396,7 @@ export const AttentionInbox = memo(function AttentionInbox({
     );
   };
 
-  const safeIndex = clampDeckIndex(dockIndex, visibleItems.length);
-  const activeItem = visibleItems[safeIndex];
-  const nextPeekItem = peekNextStackItem(visibleItems, safeIndex);
-  const behindCount = Math.min(2, Math.max(0, visibleItems.length - 1));
   const hasPending = effectivePendingItems.length > 0;
-  const isExpanded = hasPending && deckMode === "expanded";
-  // In a short split pane, open the list from the header so the composer stays usable.
-  const overlayDeck = !children || shortPane;
   const motionTransition = reducedMotion
     ? { duration: 0 }
     : { duration: 0.2, ease: SMOOTH_EASE };
@@ -3479,335 +3404,387 @@ export const AttentionInbox = memo(function AttentionInbox({
     ? { duration: 0 }
     : { duration: 0.16, ease: SMOOTH_EASE };
 
-  const headerStatusText = !hasPending
-    ? ""
-    : counts.agent > 0
-      ? t("attentionInbox.headerStatusBlockers", {
-          blockers: counts.agent,
-          total: counts.total,
-        })
-      : t("attentionInbox.headerStatusPending", { count: counts.total });
-
-  const compactPendingLabel =
-    counts.agent > 0
-      ? counts.total > counts.agent
-        ? `${counts.agent}/${counts.total}`
-        : `${counts.agent}`
-      : `${counts.total}`;
-
   const handleFocusHostPending = useCallback(
     (hostId: string) => {
-      const idx = effectivePendingItems.findIndex(
+      const match = effectivePendingItems.find(
         (item) => item.hostId === hostId,
       );
-      if (idx < 0) return;
+      if (!match) return;
       setDomainFilter("all");
-      setDockIndex(idx);
-      setActiveRefId(effectivePendingItems[idx].id);
-      setDeckMode(
-        overlayDeck || effectivePendingItems.length > 1
-          ? "expanded"
-          : "focused",
-      );
+      focusItemInStream(match);
     },
-    [effectivePendingItems, overlayDeck],
+    [effectivePendingItems, focusItemInStream],
   );
 
-  const railSummaryLabel =
-    counts.agent > 0
-      ? counts.total > counts.agent
-        ? t("attentionInbox.stackBlockerTotal", {
-            blockers: counts.agent,
-            total: counts.total,
-          })
-        : t("attentionInbox.stackBlockerOnly", { count: counts.agent })
-      : counts.total === 1
-        ? t("attentionInbox.stackPendingSingle")
-        : t("attentionInbox.stackPendingTotal", { count: counts.total });
+  const memoryModalHost = memoryModal
+    ? resolveHost(memoryModal.hostId)
+    : undefined;
+  const totalHistoryCount = snoozedItems.length + resolved.length;
+  const orphanDrafts = Object.entries(drafts).filter(
+    ([key]) =>
+      !items.some((item) => replyDraftKey(item) === key) &&
+      !snoozedItems.some((item) => replyDraftKey(item) === key),
+  );
 
-  // Floating deck rendered inside Master's native floating composer dock slot
-  const dockSlotContent = (
-    <AnimatePresence initial={false} mode="wait">
-      {!hasPending ? null : deckMode === "minimized" && activeItem ? (
-        <motion.div
-          key="master-deck-minimized"
-          className="master-dock-min-wrap"
-          initial={reducedMotion ? false : { opacity: 0, y: 8, scale: 0.96 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={reducedMotion ? undefined : { opacity: 0, y: 6, scale: 0.96 }}
-          transition={quickTransition}
-        >
-          <button
-            type="button"
-            className="master-min-pill"
-            data-has-blocker={counts.agent > 0 || undefined}
-            title={t("attentionInbox.stackRestore")}
-            onClick={() => setDeckMode("focused")}
-          >
-            <span
-              className="master-min-pill-count"
-              data-tone={counts.agent > 0 ? "attention" : undefined}
-            >
-              {counts.agent > 0 && (
-                <span className="decision-live-dot" aria-hidden="true" />
-              )}
-              <span className="tabular-nums">{railSummaryLabel}</span>
-            </span>
-            <span className="decision-meta-sep" aria-hidden="true">
-              ·
-            </span>
-            <span className="master-min-pill-title truncate">
-              {activeItem.title}
-            </span>
-            <ChevronUp className="size-3.5 shrink-0 text-muted-foreground" />
-          </button>
-        </motion.div>
-      ) : deckMode === "expanded" ? (
-        <motion.div
-          key="master-deck-expanded"
-          className="master-dock-expanded-anchor"
-          initial={reducedMotion ? false : { opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={reducedMotion ? undefined : { opacity: 0 }}
-          transition={quickTransition}
-        >
-          <motion.section
-            className="master-expanded-wrap"
-            role="region"
-            aria-label={t("attentionInbox.pendingList")}
-            initial={
-              reducedMotion ? false : { opacity: 0, y: 14, scale: 0.985 }
-            }
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={
-              reducedMotion ? undefined : { opacity: 0, y: 10, scale: 0.985 }
-            }
-            transition={motionTransition}
-          >
-            <div className="master-triage-panel">
-              <div className="master-deck-head">
-                <ToggleGroup
-                  type="single"
-                  variant="segmented"
-                  size="sm"
-                  value={domainFilter}
-                  aria-label={t("attentionInbox.domainFilterLabel")}
-                  onValueChange={(value) => {
-                    if (
-                      value === "all" ||
-                      value === "agent" ||
-                      value === "automation" ||
-                      value === "works"
-                    ) {
-                      setDomainFilter(value);
+  const historyTooltip =
+    totalHistoryCount > 0
+      ? t("attentionInbox.historyButton", {
+          snoozed: snoozedItems.length,
+          done: resolved.length,
+        })
+      : t("attentionInbox.historyButtonShort");
+
+  const renderRailItem = (item: AttentionItem) => {
+    const isActive = activeRefId === item.id;
+    const pill = pillInfoForItem(item, t);
+    const waitText = formatWaitDuration(item.createdAtMs, nowMs, zh);
+    const isBlocker = isRunningBlockerItem(item);
+    return (
+      <button
+        key={item.id}
+        type="button"
+        className="inbox-rail-item"
+        data-active={isActive || undefined}
+        onClick={() => focusItemInStream(item)}
+      >
+        {item.agent ? (
+          <AgentAvatar agent={item.agent} size="xs" />
+        ) : (
+          <Inbox className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+        )}
+        <span className="inbox-rail-item-body">
+          <span className="inbox-rail-item-title truncate">
+            {item.title}
+          </span>
+          <span className="inbox-rail-item-sub truncate tabular-nums">
+            {waitText ? `${item.agentName} · ${waitText}` : item.agentName}
+          </span>
+        </span>
+        {isBlocker && (
+          <span
+            className="decision-live-dot shrink-0"
+            style={{
+              color:
+                pill.tone === "danger"
+                  ? "var(--destructive)"
+                  : "var(--status-attention)",
+            }}
+            aria-hidden="true"
+          />
+        )}
+      </button>
+    );
+  };
+
+  return (
+    <DecisionContextActiveProvider value={active}>
+      <section
+        ref={inboxRef}
+        className="attention-inbox-page"
+        data-deck-mode={hasPending ? "expanded" : "clear"}
+        aria-label={t("attentionInbox.title")}
+      >
+        <header className="attention-inbox-topbar">
+          <div className="attention-inbox-topbar-left">
+            <h2 className="attention-inbox-heading">
+              <Inbox className="size-4 shrink-0" aria-hidden="true" />
+              <span className="truncate">{t("attentionInbox.sidebarLabel")}</span>
+            </h2>
+            {hasPending && (
+              <ToggleGroup
+                type="single"
+                variant="segmented"
+                size="sm"
+                value={domainFilter}
+                aria-label={t("attentionInbox.domainFilterLabel")}
+                onValueChange={(value) => {
+                  if (
+                    value === "all" ||
+                    value === "agent" ||
+                    value === "automation" ||
+                    value === "works"
+                  ) {
+                    setDomainFilter(value);
+                    setSelectedIds(new Set());
+                    setLastSelectedId(null);
+                  }
+                }}
+              >
+                <ToggleGroupItem value="all">
+                  <span className="tabular-nums">
+                    {t("attentionInbox.domainAll", { count: counts.total })}
+                  </span>
+                </ToggleGroupItem>
+                {(counts.agent > 0 || domainFilter === "agent") && (
+                  <ToggleGroupItem value="agent" className="gap-1.5">
+                    {counts.agent > 0 && (
+                      <span
+                        className="decision-live-dot text-(--status-attention)"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="tabular-nums">
+                      {t("attentionInbox.domainAgent", {
+                        count: counts.agent,
+                      })}
+                    </span>
+                  </ToggleGroupItem>
+                )}
+                {(counts.automation > 0 || domainFilter === "automation") && (
+                  <ToggleGroupItem value="automation">
+                    <span className="tabular-nums">
+                      {t("attentionInbox.domainAutomation", {
+                        count: counts.automation,
+                      })}
+                    </span>
+                  </ToggleGroupItem>
+                )}
+                {(counts.works > 0 || domainFilter === "works") && (
+                  <ToggleGroupItem value="works">
+                    <span className="tabular-nums">
+                      {t("attentionInbox.domainWorks", {
+                        count: counts.works,
+                      })}
+                    </span>
+                  </ToggleGroupItem>
+                )}
+              </ToggleGroup>
+            )}
+          </div>
+
+          <div className="attention-inbox-topbar-right">
+            {visibleCleanableAsync.length > 0 && (
+              <>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={batchBusy}
+                  onClick={() => {
+                    if (allVisibleAsyncSelected) {
                       setSelectedIds(new Set());
                       setLastSelectedId(null);
-                      setDockIndex(0);
+                    } else {
+                      setSelectedIds(new Set(orderedSelectableIds));
+                      setLastSelectedId(
+                        orderedSelectableIds[orderedSelectableIds.length - 1] ??
+                          null,
+                      );
                     }
                   }}
                 >
-                  <ToggleGroupItem value="all">
-                    <span className="tabular-nums">
-                      {t("attentionInbox.domainAll", { count: counts.total })}
-                    </span>
-                  </ToggleGroupItem>
-                  {(counts.agent > 0 || domainFilter === "agent") && (
-                    <ToggleGroupItem value="agent" className="gap-1.5">
-                      {counts.agent > 0 && (
-                        <span
-                          className="decision-live-dot text-(--status-attention)"
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span className="tabular-nums">
-                        {t("attentionInbox.domainAgent", {
-                          count: counts.agent,
+                  <span className="tabular-nums">
+                    {allVisibleAsyncSelected
+                      ? t("attentionInbox.stackUnselectAll")
+                      : t("attentionInbox.stackSelectAllAsync", {
+                          count: visibleCleanableAsync.length,
                         })}
-                      </span>
-                    </ToggleGroupItem>
+                  </span>
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={batchBusy}
+                  onClick={() =>
+                    void handleBatchClear(visibleCleanableAsync, "done")
+                  }
+                >
+                  {batchBusy && (
+                    <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
                   )}
-                  {(counts.automation > 0 || domainFilter === "automation") && (
-                    <ToggleGroupItem value="automation">
-                      <span className="tabular-nums">
-                        {t("attentionInbox.domainAutomation", {
-                          count: counts.automation,
-                        })}
-                      </span>
-                    </ToggleGroupItem>
-                  )}
-                  {(counts.works > 0 || domainFilter === "works") && (
-                    <ToggleGroupItem value="works">
-                      <span className="tabular-nums">
-                        {t("attentionInbox.domainWorks", {
-                          count: counts.works,
-                        })}
-                      </span>
-                    </ToggleGroupItem>
-                  )}
-                </ToggleGroup>
+                  <span className="tabular-nums">
+                    {t("attentionInbox.stackClearVisible", {
+                      count: visibleCleanableAsync.length,
+                    })}
+                  </span>
+                </Button>
+              </>
+            )}
+            {offlineHosts.length > 0 && (
+              <MasterOfflineHostsPopover
+                offlineHosts={offlineHosts}
+                nowMs={nowMs}
+                zh={zh}
+                onReconnectHost={onReconnectHost}
+                onWakeHostSSH={onWakeHostSSH}
+                onFocusHostPending={handleFocusHostPending}
+                onOpenRemoteDevices={onOpenRemoteDevices}
+              />
+            )}
+            <button
+              type="button"
+              className="master-tab-action-btn"
+              data-active={historyOpen || undefined}
+              aria-label={historyTooltip}
+              title={historyTooltip}
+              onClick={() => {
+                setOriginTarget(undefined);
+                setHistoryTab(
+                  snoozedItems.length > 0 || resolved.length === 0
+                    ? "snoozed"
+                    : "done",
+                );
+                setHistoryOpen((prev) => !prev);
+              }}
+            >
+              <History className="size-3.5 shrink-0" aria-hidden="true" />
+              <span className="tabular-nums">
+                {t("attentionInbox.historyButtonShort")}
+                {totalHistoryCount > 0 ? ` (${totalHistoryCount})` : ""}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="master-tab-action-btn"
+              aria-label={t("attentionInbox.backToWorkbench")}
+              title={t("attentionInbox.backHint")}
+              onClick={onClose}
+            >
+              <X className="size-3.5 shrink-0" aria-hidden="true" />
+            </button>
+          </div>
+        </header>
 
-                <div className="master-deck-head-actions">
-                  {visibleCleanableAsync.length > 0 && (
-                    <>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        disabled={batchBusy}
-                        onClick={() => {
-                          if (allVisibleAsyncSelected) {
-                            setSelectedIds(new Set());
-                            setLastSelectedId(null);
-                          } else {
-                            setSelectedIds(new Set(orderedSelectableIds));
-                            setLastSelectedId(
-                              orderedSelectableIds[
-                                orderedSelectableIds.length - 1
-                              ] ?? null,
-                            );
-                          }
-                        }}
-                      >
-                        <span className="tabular-nums">
-                          {allVisibleAsyncSelected
-                            ? t("attentionInbox.stackUnselectAll")
-                            : t("attentionInbox.stackSelectAllAsync", {
-                                count: visibleCleanableAsync.length,
-                              })}
-                        </span>
-                      </Button>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        disabled={batchBusy}
-                        onClick={() =>
-                          void handleBatchClear(visibleCleanableAsync, "done")
-                        }
-                      >
-                        {batchBusy && (
-                          <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
-                        )}
-                        <span className="tabular-nums">
-                          {t("attentionInbox.stackClearVisible", {
-                            count: visibleCleanableAsync.length,
-                          })}
-                        </span>
-                      </Button>
-                    </>
+        {orphanDrafts.length > 0 && (
+          <div className="max-h-36 overflow-auto border-b px-4 py-2">
+            <p className="text-xs text-muted-foreground">
+              {t("attentionInbox.savedDraft")}
+            </p>
+            {orphanDrafts.map(([key, text]) => (
+              <div key={key} className="mt-1 flex items-center gap-2">
+                <Input
+                  readOnly
+                  value={text}
+                  aria-label={t("attentionInbox.savedDraft")}
+                  onFocus={(event) => event.currentTarget.select()}
+                />
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  aria-label={t("common.close")}
+                  onClick={() => changeDraft(key, "")}
+                >
+                  <X className="size-4" />
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="master-main-stage">
+          {!hasPending ? (
+            <div className="inbox-empty-stage">
+              <Empty className="py-12">
+                <EmptyMedia variant="icon">
+                  <Check />
+                </EmptyMedia>
+                <EmptyTitle>{t("attentionInbox.emptyTitle")}</EmptyTitle>
+                <EmptyDescription>
+                  {t("attentionInbox.emptyDescription")}
+                </EmptyDescription>
+                <div className="mt-3 flex items-center gap-2">
+                  {totalHistoryCount > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setHistoryTab(
+                          snoozedItems.length > 0 ? "snoozed" : "done",
+                        );
+                        setHistoryOpen(true);
+                      }}
+                    >
+                      <History className="size-3.5" />
+                      <span>
+                        {t("attentionInbox.historyButtonShort")} (
+                        {totalHistoryCount})
+                      </span>
+                    </Button>
                   )}
                   <Button
                     type="button"
-                    size="xs"
+                    size="sm"
                     variant="secondary"
-                    onClick={() => setDeckMode("focused")}
+                    onClick={onClose}
                   >
-                    <ChevronDown className="size-3.5" />
-                    <span>{t("attentionInbox.stackCollapse")}</span>
+                    {t("attentionInbox.backToWorkbench")}
                   </Button>
                 </div>
-              </div>
-
-              <div className="master-deck-list">
-                {visibleBlockers.length > 0 && (
-                  <div className="master-triage-section">
-                    <div className="master-triage-section-head">
-                      <span
-                        className="master-triage-section-title tabular-nums"
-                        data-tone="attention"
-                      >
-                        <span
-                          className="decision-live-dot"
-                          aria-hidden="true"
-                        />
-                        <span>
-                          {t("attentionInbox.triageBlockerHeading", {
-                            count: visibleBlockers.length,
-                          })}
-                        </span>
-                      </span>
-                      <span className="master-triage-section-hint">
-                        {t("attentionInbox.triageBlockerHint")}
-                      </span>
-                    </div>
-                    <AnimatePresence initial={false}>
-                      {visibleBlockers.map((item) => (
-                        <motion.div
-                          key={item.id}
-                          initial={
-                            reducedMotion
-                              ? false
-                              : { opacity: 0, y: 6, scale: 0.99 }
-                          }
-                          animate={{ opacity: 1, y: 0, scale: 1 }}
-                          exit={
-                            reducedMotion
-                              ? undefined
-                              : { opacity: 0, y: -6, scale: 0.98 }
-                          }
-                          transition={motionTransition}
-                          className="master-deck-flat-slot"
-                        >
-                          {renderCard(item, "flat")}
-                        </motion.div>
-                      ))}
-                    </AnimatePresence>
-                  </div>
-                )}
-
-                {visibleAsyncItems.length > 0 && (
-                  <div className="master-triage-section">
-                    <div className="master-triage-section-head">
-                      <span className="master-triage-section-title tabular-nums">
-                        {t("attentionInbox.triageAsyncHeading", {
+              </Empty>
+            </div>
+          ) : (
+            <div className="inbox-variant-c-shell">
+              <aside
+                className="inbox-index-rail"
+                aria-label={t("attentionInbox.railHeading")}
+              >
+                <div className="inbox-rail-head">
+                  <span>{t("attentionInbox.railHeading")}</span>
+                  <span className="tabular-nums">
+                    {t("attentionInbox.listCount", {
+                      count: orderedVisibleItems.length,
+                    })}
+                  </span>
+                </div>
+                <div className="inbox-rail-list">
+                  {visibleBlockers.length > 0 && (
+                    <>
+                      <div className="inbox-rail-section-label tabular-nums">
+                        {t("attentionInbox.railBlockers", {
+                          count: visibleBlockers.length,
+                        })}
+                      </div>
+                      {visibleBlockers.map(renderRailItem)}
+                    </>
+                  )}
+                  {visibleAsyncItems.length > 0 && (
+                    <>
+                      <div className="inbox-rail-section-label tabular-nums">
+                        {t("attentionInbox.railAsync", {
                           count: visibleAsyncItems.length,
                         })}
-                      </span>
-                      {visibleReportOrFailedItems.length > 0 &&
-                        visibleReportOrFailedItems.length <
-                          visibleCleanableAsync.length && (
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="ghost"
-                            disabled={batchBusy}
-                            onClick={() =>
-                              void handleBatchClear(
-                                visibleReportOrFailedItems,
-                                "done",
-                              )
-                            }
-                          >
-                            <span className="tabular-nums">
-                              {t("attentionInbox.stackClearReports", {
-                                count: visibleReportOrFailedItems.length,
-                              })}
-                            </span>
-                          </Button>
-                        )}
-                    </div>
-                    <AnimatePresence initial={false}>
-                      {visibleAsyncItems.map((item) => {
-                        const isChecked = selectedIds.has(item.id);
-                        const isRowExpanded = expandedRowId === item.id;
-                        const canSelect = isBatchCleanableItem(item);
-                        const pill = pillInfoForItem(item, t);
-                        const waitText = formatWaitDuration(
-                          item.createdAtMs,
-                          nowMs,
-                          zh,
-                        );
-                        const isRowBusy = rowBusyId === item.id || batchBusy;
-                        const quickLabel =
-                          item.kind === "automation_run" &&
-                          (item.linkedIssues?.length ?? 0) === 0 &&
-                          (item.effectiveStatus || item.automationRun?.status) !==
-                            "failed"
-                            ? t("attentionInbox.actionMarkHandled")
-                            : acceptLabelForItem(item, t);
-                        return (
+                      </div>
+                      {visibleAsyncItems.map(renderRailItem)}
+                    </>
+                  )}
+                </div>
+              </aside>
+
+              <div
+                ref={streamScrollRef}
+                className="inbox-stream-scroll"
+                role="region"
+                aria-label={t("attentionInbox.pendingList")}
+              >
+                <div className="inbox-stream-col">
+                  {visibleBlockers.length > 0 && (
+                    <div className="master-triage-section">
+                      <div className="master-triage-section-head">
+                        <span
+                          className="master-triage-section-title tabular-nums"
+                          data-tone="attention"
+                        >
+                          <span
+                            className="decision-live-dot"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {t("attentionInbox.triageBlockerHeading", {
+                              count: visibleBlockers.length,
+                            })}
+                          </span>
+                        </span>
+                        <span className="master-triage-section-hint">
+                          {t("attentionInbox.triageBlockerHint")}
+                        </span>
+                      </div>
+                      <AnimatePresence initial={false}>
+                        {visibleBlockers.map((item) => (
                           <motion.div
                             key={item.id}
+                            data-inbox-card-id={item.id}
                             initial={
                               reducedMotion
                                 ? false
@@ -3820,621 +3797,305 @@ export const AttentionInbox = memo(function AttentionInbox({
                                 : { opacity: 0, y: -6, scale: 0.98 }
                             }
                             transition={motionTransition}
-                            className="master-triage-row"
-                            data-selected={isChecked || undefined}
-                            data-expanded={isRowExpanded || undefined}
+                            className="master-deck-flat-slot"
+                            onClick={() => setActiveRefId(item.id)}
                           >
-                            <div
-                              className="master-triage-row-line"
-                              role="button"
-                              tabIndex={0}
-                              aria-expanded={isRowExpanded}
+                            {renderCard(item, "flat")}
+                          </motion.div>
+                        ))}
+                      </AnimatePresence>
+                    </div>
+                  )}
+
+                  {visibleAsyncItems.length > 0 && (
+                    <div className="master-triage-section">
+                      <div className="master-triage-section-head">
+                        <span className="master-triage-section-title tabular-nums">
+                          {t("attentionInbox.triageAsyncHeading", {
+                            count: visibleAsyncItems.length,
+                          })}
+                        </span>
+                        {visibleReportOrFailedItems.length > 0 &&
+                          visibleReportOrFailedItems.length <
+                            visibleCleanableAsync.length && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              disabled={batchBusy}
                               onClick={() =>
-                                setExpandedRowId((cur) =>
-                                  cur === item.id ? null : item.id,
+                                void handleBatchClear(
+                                  visibleReportOrFailedItems,
+                                  "done",
                                 )
                               }
-                              onKeyDown={(event) => {
-                                if (
-                                  event.key === "Enter" ||
-                                  event.key === " "
-                                ) {
-                                  event.preventDefault();
+                            >
+                              <span className="tabular-nums">
+                                {t("attentionInbox.stackClearReports", {
+                                  count: visibleReportOrFailedItems.length,
+                                })}
+                              </span>
+                            </Button>
+                          )}
+                      </div>
+                      <AnimatePresence initial={false}>
+                        {visibleAsyncItems.map((item) => {
+                          const isChecked = selectedIds.has(item.id);
+                          const isRowExpanded = expandedRowId === item.id;
+                          const canSelect = isBatchCleanableItem(item);
+                          const pill = pillInfoForItem(item, t);
+                          const waitText = formatWaitDuration(
+                            item.createdAtMs,
+                            nowMs,
+                            zh,
+                          );
+                          const isRowBusy = rowBusyId === item.id || batchBusy;
+                          const quickLabel =
+                            item.kind === "automation_run" &&
+                            (item.linkedIssues?.length ?? 0) === 0 &&
+                            (item.effectiveStatus ||
+                              item.automationRun?.status) !== "failed"
+                              ? t("attentionInbox.actionMarkHandled")
+                              : acceptLabelForItem(item, t);
+                          return (
+                            <motion.div
+                              key={item.id}
+                              data-inbox-card-id={item.id}
+                              initial={
+                                reducedMotion
+                                  ? false
+                                  : { opacity: 0, y: 6, scale: 0.99 }
+                              }
+                              animate={{ opacity: 1, y: 0, scale: 1 }}
+                              exit={
+                                reducedMotion
+                                  ? undefined
+                                  : { opacity: 0, y: -6, scale: 0.98 }
+                              }
+                              transition={motionTransition}
+                              className="master-triage-row"
+                              data-selected={isChecked || undefined}
+                              data-expanded={isRowExpanded || undefined}
+                              data-active-ref={
+                                activeRefId === item.id || undefined
+                              }
+                            >
+                              <div
+                                className="master-triage-row-line"
+                                role="button"
+                                tabIndex={0}
+                                aria-expanded={isRowExpanded}
+                                onClick={() => {
+                                  setActiveRefId(item.id);
                                   setExpandedRowId((cur) =>
                                     cur === item.id ? null : item.id,
                                   );
-                                }
-                              }}
-                            >
-                              <button
-                                type="button"
-                                className="master-triage-checkbox"
-                                role="checkbox"
-                                aria-checked={isChecked}
-                                aria-label={t("attentionInbox.triageSelectRow")}
-                                data-checked={isChecked || undefined}
-                                disabled={!canSelect || batchBusy}
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  const res = toggleRangeSelection({
-                                    selectedIds,
-                                    targetId: item.id,
-                                    lastSelectedId,
-                                    orderedSelectableIds,
-                                    shiftKey: event.shiftKey,
-                                  });
-                                  setSelectedIds(res.next);
-                                  setLastSelectedId(res.lastSelectedId);
+                                }}
+                                onKeyDown={(event) => {
+                                  if (
+                                    event.key === "Enter" ||
+                                    event.key === " "
+                                  ) {
+                                    event.preventDefault();
+                                    setActiveRefId(item.id);
+                                    setExpandedRowId((cur) =>
+                                      cur === item.id ? null : item.id,
+                                    );
+                                  }
                                 }}
                               >
-                                {isChecked && <Check className="size-3" />}
-                              </button>
-                              {item.agent && (
-                                <AgentAvatar agent={item.agent} size="xs" />
-                              )}
-                              <div className="master-triage-row-main">
-                                <div className="master-triage-row-top">
-                                  <span
-                                    className="decision-status-inline"
-                                    data-tone={pill.tone}
-                                  >
-                                    {pill.label}
-                                  </span>
-                                  <span
-                                    className="master-triage-row-title truncate"
-                                    title={item.title}
-                                  >
-                                    {item.title}
-                                  </span>
+                                <button
+                                  type="button"
+                                  className="master-triage-checkbox"
+                                  role="checkbox"
+                                  aria-checked={isChecked}
+                                  aria-label={t(
+                                    "attentionInbox.triageSelectRow",
+                                  )}
+                                  data-checked={isChecked || undefined}
+                                  disabled={!canSelect || batchBusy}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    const res = toggleRangeSelection({
+                                      selectedIds,
+                                      targetId: item.id,
+                                      lastSelectedId,
+                                      orderedSelectableIds,
+                                      shiftKey: event.shiftKey,
+                                    });
+                                    setSelectedIds(res.next);
+                                    setLastSelectedId(res.lastSelectedId);
+                                  }}
+                                >
+                                  {isChecked && <Check className="size-3" />}
+                                </button>
+                                {item.agent && (
+                                  <AgentAvatar agent={item.agent} size="xs" />
+                                )}
+                                <div className="master-triage-row-main">
+                                  <div className="master-triage-row-top">
+                                    <span
+                                      className="decision-status-inline"
+                                      data-tone={pill.tone}
+                                    >
+                                      {pill.label}
+                                    </span>
+                                    <span
+                                      className="master-triage-row-title truncate"
+                                      title={item.title}
+                                    >
+                                      {item.title}
+                                    </span>
+                                  </div>
+                                  <div className="master-triage-row-sub">
+                                    <span className="truncate">
+                                      {item.sourceLabel &&
+                                      item.sourceLabel !== item.agentName
+                                        ? `${item.agentName} · ${item.sourceLabel}`
+                                        : item.agentName}
+                                    </span>
+                                    {waitText && (
+                                      <>
+                                        <span
+                                          className="decision-meta-sep"
+                                          aria-hidden="true"
+                                        >
+                                          ·
+                                        </span>
+                                        <span className="shrink-0 tabular-nums">
+                                          {waitText}
+                                        </span>
+                                      </>
+                                    )}
+                                  </div>
                                 </div>
-                                <div className="master-triage-row-sub">
-                                  <span className="truncate">
-                                    {item.sourceLabel &&
-                                    item.sourceLabel !== item.agentName
-                                      ? `${item.agentName} · ${item.sourceLabel}`
-                                      : item.agentName}
-                                  </span>
-                                  {waitText && (
+                                <div
+                                  className="master-triage-row-actions"
+                                  onClick={(event) => event.stopPropagation()}
+                                >
+                                  {canSelect && (
                                     <>
-                                      <span
-                                        className="decision-meta-sep"
-                                        aria-hidden="true"
+                                      <Button
+                                        type="button"
+                                        size="xs"
+                                        variant="outline"
+                                        className="rounded-full"
+                                        disabled={isRowBusy}
+                                        onClick={() =>
+                                          void handleRowQuickAction(item)
+                                        }
                                       >
-                                        ·
-                                      </span>
-                                      <span className="shrink-0 tabular-nums">
-                                        {waitText}
-                                      </span>
+                                        {rowBusyId === item.id ? (
+                                          <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                                        ) : (
+                                          <Check className="size-3" />
+                                        )}
+                                        <span>{quickLabel}</span>
+                                      </Button>
+                                      <Button
+                                        type="button"
+                                        size="icon-xs"
+                                        variant="ghost"
+                                        className="rounded-full"
+                                        title={t("attentionInbox.actionSnooze")}
+                                        aria-label={t(
+                                          "attentionInbox.actionSnooze",
+                                        )}
+                                        disabled={isRowBusy}
+                                        onClick={() =>
+                                          void handleRowQuickSnooze(item)
+                                        }
+                                      >
+                                        <Clock className="size-3.5" />
+                                      </Button>
                                     </>
                                   )}
+                                  <span
+                                    className="inline-flex size-5 items-center justify-center text-muted-foreground"
+                                    aria-hidden="true"
+                                  >
+                                    {isRowExpanded ? (
+                                      <ChevronDown className="size-3.5" />
+                                    ) : (
+                                      <ChevronRight className="size-3.5" />
+                                    )}
+                                  </span>
                                 </div>
                               </div>
-                              <div
-                                className="master-triage-row-actions"
-                                onClick={(event) => event.stopPropagation()}
-                              >
-                                {canSelect && (
-                                  <>
-                                    <Button
-                                      type="button"
-                                      size="xs"
-                                      variant="outline"
-                                      className="rounded-full"
-                                      disabled={isRowBusy}
-                                      onClick={() =>
-                                        void handleRowQuickAction(item)
-                                      }
-                                    >
-                                      {rowBusyId === item.id ? (
-                                        <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
-                                      ) : (
-                                        <Check className="size-3" />
-                                      )}
-                                      <span>{quickLabel}</span>
-                                    </Button>
-                                    <Button
-                                      type="button"
-                                      size="icon-xs"
-                                      variant="ghost"
-                                      className="rounded-full"
-                                      title={t("attentionInbox.actionSnooze")}
-                                      aria-label={t(
-                                        "attentionInbox.actionSnooze",
-                                      )}
-                                      disabled={isRowBusy}
-                                      onClick={() =>
-                                        void handleRowQuickSnooze(item)
-                                      }
-                                    >
-                                      <Clock className="size-3.5" />
-                                    </Button>
-                                  </>
-                                )}
-                                <span
-                                  className="inline-flex size-5 items-center justify-center text-muted-foreground"
-                                  aria-hidden="true"
-                                >
-                                  {isRowExpanded ? (
-                                    <ChevronDown className="size-3.5" />
-                                  ) : (
-                                    <ChevronRight className="size-3.5" />
-                                  )}
-                                </span>
-                              </div>
-                            </div>
-                            {isRowExpanded && (
-                              <div className="master-triage-row-detail">
-                                {renderCard(item, "flat")}
-                              </div>
-                            )}
-                          </motion.div>
-                        );
-                      })}
-                    </AnimatePresence>
-                  </div>
-                )}
-              </div>
-
-              {selectedItems.length > 0 && (
-                <div className="master-bulk-bar" role="toolbar">
-                  <span className="master-bulk-bar-count tabular-nums">
-                    {t("attentionInbox.bulkSelectedCount", {
-                      count: selectedItems.length,
-                    })}
-                  </span>
-                  <div className="master-bulk-bar-actions">
-                    {selectedHasTriageWorks && (
-                      <button
-                        type="button"
-                        className="master-bulk-btn"
-                        disabled={batchBusy}
-                        onClick={() =>
-                          void handleBatchClear(selectedItems, "accept")
-                        }
-                      >
-                        <Check className="size-3" />
-                        <span>{t("attentionInbox.bulkAcceptWorks")}</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="master-bulk-btn"
-                      disabled={batchBusy}
-                      onClick={() =>
-                        void handleBatchClear(selectedItems, "done")
-                      }
-                    >
-                      <Check className="size-3" />
-                      <span>{t("attentionInbox.bulkMarkHandled")}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="master-bulk-btn"
-                      disabled={batchBusy}
-                      onClick={() => void handleBatchSnooze(selectedItems)}
-                    >
-                      <Clock className="size-3" />
-                      <span>{t("attentionInbox.bulkSnooze")}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="master-bulk-btn"
-                      disabled={batchBusy}
-                      onClick={() => {
-                        setSelectedIds(new Set());
-                        setLastSelectedId(null);
-                      }}
-                    >
-                      <span>{t("attentionInbox.bulkCancel")}</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </motion.section>
-        </motion.div>
-      ) : activeItem ? (
-        <motion.div
-          key="master-deck-focused"
-          className="master-dock-focused-wrap"
-          initial={reducedMotion ? false : { opacity: 0, y: 12, scale: 0.985 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={reducedMotion ? undefined : { opacity: 0, y: 10, scale: 0.98 }}
-          transition={motionTransition}
-        >
-          <div className="master-rail">
-            <div className="master-rail-left">
-              <button
-                type="button"
-                className="master-rail-pill"
-                data-tone={counts.agent > 0 ? "attention" : undefined}
-                title={
-                  counts.total > 1
-                    ? t("attentionInbox.stackExpandAllTitle", {
-                        count: counts.total,
-                      })
-                    : undefined
-                }
-                onClick={() => {
-                  if (counts.total > 1) setDeckMode("expanded");
-                }}
-              >
-                {counts.agent > 0 && (
-                  <span className="decision-live-dot" aria-hidden="true" />
-                )}
-                <span className="tabular-nums">{railSummaryLabel}</span>
-              </button>
-              {allCleanableAsync.length >= 2 && (
-                <button
-                  type="button"
-                  className="master-rail-btn"
-                  disabled={batchBusy}
-                  onClick={() =>
-                    void handleBatchClear(allCleanableAsync, "done")
-                  }
-                >
-                  {batchBusy && (
-                    <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                              {isRowExpanded && (
+                                <div className="master-triage-row-detail">
+                                  {renderCard(item, "flat")}
+                                </div>
+                              )}
+                            </motion.div>
+                          );
+                        })}
+                      </AnimatePresence>
+                    </div>
                   )}
-                  <span className="tabular-nums">
-                    {t("attentionInbox.stackClearAsync", {
-                      count: allCleanableAsync.length,
-                    })}
-                  </span>
-                </button>
-              )}
-            </div>
 
-            <div className="master-rail-right">
-              {visibleItems.length > 1 && (
-                <div className="master-rail-pager tabular-nums">
-                  <button
-                    type="button"
-                    className="master-rail-pager-btn"
-                    aria-label={t("attentionInbox.stackPrev")}
-                    title={t("attentionInbox.stackPrev")}
-                    onClick={() => {
-                      setSlideDir(-1);
-                      setDockIndex((prev) =>
-                        stepDeckIndex(prev, -1, visibleItems.length),
-                      );
-                    }}
-                  >
-                    <ChevronLeft className="size-3.5" />
-                  </button>
-                  <span className="master-rail-pager-label">
-                    {safeIndex + 1}/{visibleItems.length}
-                  </span>
-                  <button
-                    type="button"
-                    className="master-rail-pager-btn"
-                    aria-label={t("attentionInbox.stackNext")}
-                    title={t("attentionInbox.stackNext")}
-                    onClick={() => {
-                      setSlideDir(1);
-                      setDockIndex((prev) =>
-                        stepDeckIndex(prev, 1, visibleItems.length),
-                      );
-                    }}
-                  >
-                    <ChevronRight className="size-3.5" />
-                  </button>
+                  {selectedItems.length > 0 && (
+                    <div
+                      className="master-bulk-bar is-sticky"
+                      role="toolbar"
+                    >
+                      <span className="master-bulk-bar-count tabular-nums">
+                        {t("attentionInbox.bulkSelectedCount", {
+                          count: selectedItems.length,
+                        })}
+                      </span>
+                      <div className="master-bulk-bar-actions">
+                        {selectedHasTriageWorks && (
+                          <button
+                            type="button"
+                            className="master-bulk-btn"
+                            disabled={batchBusy}
+                            onClick={() =>
+                              void handleBatchClear(selectedItems, "accept")
+                            }
+                          >
+                            <Check className="size-3" />
+                            <span>{t("attentionInbox.bulkAcceptWorks")}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="master-bulk-btn"
+                          disabled={batchBusy}
+                          onClick={() =>
+                            void handleBatchClear(selectedItems, "done")
+                          }
+                        >
+                          <Check className="size-3" />
+                          <span>{t("attentionInbox.bulkMarkHandled")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="master-bulk-btn"
+                          disabled={batchBusy}
+                          onClick={() => void handleBatchSnooze(selectedItems)}
+                        >
+                          <Clock className="size-3" />
+                          <span>{t("attentionInbox.bulkSnooze")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="master-bulk-btn"
+                          disabled={batchBusy}
+                          onClick={() => {
+                            setSelectedIds(new Set());
+                            setLastSelectedId(null);
+                          }}
+                        >
+                          <span>{t("attentionInbox.bulkCancel")}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
-              )}
-
-              {counts.total > 1 && (
-                <button
-                  type="button"
-                  className="master-rail-btn"
-                  title={t("attentionInbox.stackExpandAllTitle", {
-                    count: counts.total,
-                  })}
-                  onClick={() => setDeckMode("expanded")}
-                >
-                  <Layers className="size-3" />
-                  <span>{t("attentionInbox.stackExpand")}</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                className="master-rail-btn is-icon"
-                aria-label={t("attentionInbox.stackMinimize")}
-                title={t("attentionInbox.stackMinimize")}
-                onClick={() => setDeckMode("minimized")}
-              >
-                <ChevronDown className="size-3.5" />
-              </button>
-            </div>
-          </div>
-
-          <div
-            className="master-stack-scene"
-            data-behind={behindCount}
-          >
-            <AnimatePresence initial={false}>
-              {behindCount >= 2 && (
-                <motion.div
-                  key="peek-layer-2"
-                  className="master-peek-layer is-layer-2"
-                  aria-hidden="true"
-                  initial={reducedMotion ? false : { opacity: 0, y: 6 }}
-                  animate={{ opacity: 0.72, y: 0 }}
-                  exit={reducedMotion ? undefined : { opacity: 0, y: 6 }}
-                  transition={quickTransition}
-                  onClick={() => setDeckMode("expanded")}
-                />
-              )}
-              {behindCount >= 1 && nextPeekItem && (
-                <motion.button
-                  key="peek-layer-1"
-                  type="button"
-                  className="master-peek-layer is-layer-1"
-                  title={t("attentionInbox.stackExpandAllTitle", {
-                    count: counts.total,
-                  })}
-                  initial={reducedMotion ? false : { opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={reducedMotion ? undefined : { opacity: 0, y: 6 }}
-                  transition={quickTransition}
-                  onClick={() => setDeckMode("expanded")}
-                >
-                  <span className="master-peek-left">
-                    {nextPeekItem.agent && (
-                      <AgentAvatar agent={nextPeekItem.agent} size="xs" />
-                    )}
-                    <span className="truncate">{nextPeekItem.title}</span>
-                  </span>
-                  <span className="master-peek-right tabular-nums">
-                    <span>
-                      {counts.total > 2
-                        ? t("attentionInbox.stackPeekMore", {
-                            count: counts.total - 1,
-                          })
-                        : t("attentionInbox.stackPeekNext")}
-                    </span>
-                    <ChevronUp className="size-3" />
-                  </span>
-                </motion.button>
-              )}
-            </AnimatePresence>
-
-            <SmoothStackHeight
-              reducedMotion={reducedMotion}
-              className="master-stack-height-frame"
-            >
-              <AnimatePresence
-                initial={false}
-                mode="popLayout"
-                custom={slideDir}
-              >
-                <motion.div
-                  key={activeItem.id}
-                  custom={slideDir}
-                  initial={
-                    reducedMotion
-                      ? false
-                      : { opacity: 0, y: slideDir > 0 ? 8 : -6, scale: 0.985 }
-                  }
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={
-                    reducedMotion
-                      ? undefined
-                      : { opacity: 0, y: -10, scale: 0.975 }
-                  }
-                  transition={motionTransition}
-                  className="master-float-card-motion"
-                >
-                  {renderCard(activeItem, "floating")}
-                </motion.div>
-              </AnimatePresence>
-            </SmoothStackHeight>
-          </div>
-        </motion.div>
-      ) : null}
-    </AnimatePresence>
-  );
-
-  // Soft frosted veil inside Master's chat viewport when flattened stack is expanded
-  const dockBackdrop = (
-    <AnimatePresence initial={false}>
-      {isExpanded && (
-        <motion.div
-          key="master-expand-veil"
-          className="master-expand-veil"
-          role="button"
-          tabIndex={-1}
-          aria-label={t("attentionInbox.stackBackdropClose")}
-          initial={reducedMotion ? false : { opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={reducedMotion ? undefined : { opacity: 0 }}
-          transition={quickTransition}
-          onClick={() => setDeckMode("focused")}
-        />
-      )}
-    </AnimatePresence>
-  );
-
-  const memoryModalHost = memoryModal
-    ? resolveHost(memoryModal.hostId)
-    : undefined;
-  const totalHistoryCount = snoozedItems.length + resolved.length;
-  const orphanDrafts = Object.entries(drafts).filter(([key]) =>
-    !items.some((item) => replyDraftKey(item) === key) &&
-    !snoozedItems.some((item) => replyDraftKey(item) === key),
-  );
-
-  const compactHeaderControls = compactHeader || compactPad;
-  const historyTooltip =
-    totalHistoryCount > 0
-      ? t("attentionInbox.historyButton", {
-          snoozed: snoozedItems.length,
-          done: resolved.length,
-        })
-      : t("attentionInbox.historyButtonShort");
-
-  const headerControls = (
-    <>
-      {masterStatus && <MasterStatus status={masterStatus} />}
-      {hasPending && (
-        <button
-          type="button"
-          className="master-header-status"
-          data-clickable="true"
-          data-tone={counts.agent > 0 ? "attention" : undefined}
-          aria-expanded={isExpanded}
-          aria-label={headerStatusText}
-          title={headerStatusText}
-          onClick={() => {
-            setDeckMode((prev) =>
-              prev === "expanded"
-                ? "focused"
-                : counts.total > 1 || overlayDeck
-                  ? "expanded"
-                  : "focused",
-            );
-          }}
-        >
-          {counts.agent > 0 && (
-            <span className="decision-live-dot" aria-hidden="true" />
-          )}
-          <span className="truncate tabular-nums">
-            {compactHeaderControls ? compactPendingLabel : headerStatusText}
-          </span>
-        </button>
-      )}
-      {offlineHosts.length > 0 && (
-        <MasterOfflineHostsPopover
-          offlineHosts={offlineHosts}
-          nowMs={nowMs}
-          zh={zh}
-          onReconnectHost={onReconnectHost}
-          onWakeHostSSH={onWakeHostSSH}
-          onFocusHostPending={handleFocusHostPending}
-          onOpenRemoteDevices={onOpenRemoteDevices}
-        />
-      )}
-      <button
-        type="button"
-        className="master-tab-action-btn"
-        data-active={historyOpen || undefined}
-        aria-label={historyTooltip}
-        title={historyTooltip}
-        onClick={() => {
-          setOriginTarget(undefined);
-          setHistoryTab(
-            snoozedItems.length > 0 || resolved.length === 0
-              ? legacyMasterChats.length > 0 && snoozedItems.length === 0
-                ? "chats"
-                : "snoozed"
-              : "done",
-          );
-          setHistoryOpen((prev) => !prev);
-        }}
-      >
-        <History className="size-3.5 shrink-0" aria-hidden="true" />
-        {snoozedItems.length > 0 && (
-          <span className="tabular-nums">{snoozedItems.length}</span>
-        )}
-      </button>
-      {hasMasterPad && (
-        <MasterTasksFloat
-          host={padSummary.host}
-          masterChatId={masterChatId}
-          activeItems={padSummary.activeItems}
-          doneItems={padSummary.doneItems}
-          waitingCount={padSummary.waitingCount}
-          compact={compactPad}
-          compactTrigger={compactHeaderControls}
-          active={active}
-          columnSlot={padColumn}
-          activeSideSessionId={activeSideSessionId}
-          onOpenSideItem={onOpenMasterSideItem}
-          onMarkRead={onMarkMasterRead}
-        />
-      )}
-    </>
-  );
-
-  return (
-    <DecisionContextActiveProvider value={active}>
-    <section
-      ref={inboxRef}
-      className="attention-inbox-page"
-      data-deck-mode={hasPending ? deckMode : "clear"}
-      aria-label={t("attentionInbox.title")}
-    >
-      {embedded ? (
-        headerActionsSlot &&
-        createPortal(
-          <div
-            className="master-tab-actions"
-            data-compact={compactHeaderControls ? "true" : undefined}
-          >
-            {headerControls}
-            <span className="tab-action-divider" aria-hidden="true" />
-          </div>,
-          headerActionsSlot,
-        )
-      ) : (
-        <header className="attention-inbox-topbar">
-          <div className="attention-inbox-topbar-left">
-            <h2 className="attention-inbox-heading">
-              {secretary ? (
-                <AgentAvatar agent={secretary.agent} size="sm" />
-              ) : (
-                <Inbox className="size-4" aria-hidden="true" />
-              )}
-              <span className="truncate" title={secretary?.agent.name}>
-                {secretary?.agent.name || t("attentionInbox.title")}
-              </span>
-            </h2>
-          </div>
-
-          <div
-            className="attention-inbox-topbar-right"
-            data-compact={compactHeaderControls ? "true" : undefined}
-          >
-            {headerControls}
-          </div>
-        </header>
-      )}
-      {orphanDrafts.length > 0 && (
-        <div className="max-h-36 overflow-auto border-b px-4 py-2">
-          <p className="text-xs text-muted-foreground">{t("attentionInbox.savedDraft")}</p>
-          {orphanDrafts.map(([key, text]) => (
-            <div key={key} className="mt-1 flex items-center gap-2">
-              <Input readOnly value={text} aria-label={t("attentionInbox.savedDraft")}
-                onFocus={(event) => event.currentTarget.select()} />
-              <Button size="icon" variant="ghost" aria-label={t("common.close")}
-                onClick={() => changeDraft(key, "")}><X className="size-4" /></Button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      <div className="master-main-stage">
-        <div className="master-stage-body">
-          <div className="master-chat-column">
-            <ComposerDockSlotProvider
-              content={overlayDeck ? null : dockSlotContent}
-              backdrop={overlayDeck ? null : dockBackdrop}
-            >
-              <div
-                className="secretary-native-host"
-                inert={overlayDeck && isExpanded}
-              >
-                {children}
               </div>
-            </ComposerDockSlotProvider>
-            {(!children || (shortPane && isExpanded)) && (
-              <div className="master-standalone-inbox">{dockSlotContent}</div>
-            )}
-            {hasMasterPad && (
-              <div ref={setPadColumn} className="master-pad-float" />
-            )}
-          </div>
-        </div>
+            </div>
+          )}
 
         <AnimatePresence initial={false}>
           {originTarget && (
@@ -4562,11 +4223,7 @@ export const AttentionInbox = memo(function AttentionInbox({
                     className="w-full"
                     value={historyTab}
                     onValueChange={(value) => {
-                      if (
-                        value === "snoozed" ||
-                        value === "done" ||
-                        value === "chats"
-                      ) {
+                      if (value === "snoozed" || value === "done") {
                         setHistoryTab(value);
                       }
                     }}
@@ -4589,52 +4246,11 @@ export const AttentionInbox = memo(function AttentionInbox({
                           : t("attentionInbox.tabDone")}
                       </span>
                     </ToggleGroupItem>
-                    {legacyMasterChats.length > 0 && (
-                      <ToggleGroupItem value="chats" className="flex-1">
-                        <span className="tabular-nums">
-                          {t("masterPad.legacyChatsTab")} (
-                          {legacyMasterChats.length})
-                        </span>
-                      </ToggleGroupItem>
-                    )}
                   </ToggleGroup>
                 </div>
 
                 <div className="master-drawer-body">
-                  {historyTab === "chats" ? (
-                    legacyMasterChats.length === 0 ? (
-                      <Empty className="py-12">
-                        <EmptyMedia variant="icon">
-                          <MessageSquare />
-                        </EmptyMedia>
-                        <EmptyTitle>
-                          {t("masterPad.legacyChatsEmpty")}
-                        </EmptyTitle>
-                      </Empty>
-                    ) : (
-                      <div className="flex flex-col gap-2">
-                        <p className="px-1 text-xs text-muted-foreground">
-                          {t("masterPad.legacyChatsHint")}
-                        </p>
-                        {legacyMasterChats.map((chat) => (
-                          <button
-                            key={chat.id}
-                            type="button"
-                            className="flex w-full items-center justify-between gap-2 rounded-xl border border-(--surface-border) bg-(--panel-background) px-3 py-2.5 text-left transition-colors hover:bg-control-hover"
-                            onClick={() => {
-                              setHistoryOpen(false);
-                              onOpenLegacyChat?.(chat);
-                            }}
-                          >
-                            <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-                              {displayChatTitle(chat, t)}
-                            </span>
-                            <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" />
-                          </button>
-                        ))}
-                      </div>
-                    )
-                  ) : historyTab === "snoozed" ? (
+                  {historyTab === "snoozed" ? (
                     snoozedItems.length === 0 ? (
                       <Empty className="py-12">
                         <EmptyMedia variant="icon">

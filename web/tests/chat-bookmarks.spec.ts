@@ -93,6 +93,9 @@ test("selection toolbar bookmarks to default note newest-first, moves clips via 
 
   // Open the agent's main chat from the sidebar.
   await page
+    .getByRole("button", { name: "Bookmark E2E Agent", exact: true })
+    .hover();
+  await page
     .getByRole("button", { name: "打开 Bookmark E2E Agent 的对话" })
     .click();
   const firstUserMsg = page.locator(
@@ -337,6 +340,9 @@ test("selection toolbar quotes text and table rows directly into the active comp
   const run: Run = await runRes.json();
   await waitCompleted(page.request, run.id);
 
+  await page
+    .getByRole("button", { name: "Quote Selection E2E Agent", exact: true })
+    .hover();
   await page
     .getByRole("button", { name: "打开 Quote Selection E2E Agent 的对话" })
     .click();

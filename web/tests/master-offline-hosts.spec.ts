@@ -127,23 +127,19 @@ test("Master merges controls into single 36px tab strip and surfaces actionable 
   }
 
   await page.reload();
-  const masterRow = page.locator(".sidebar-secretary-chat").first();
-  await expect(masterRow).toBeVisible();
-  await masterRow.click();
+  const headerInboxBtn = page.locator(".sidebar-header-inbox");
+  await expect(headerInboxBtn).toBeVisible();
+  await headerInboxBtn.click();
 
   const inboxPage = page.locator(".attention-inbox-page");
   await expect(inboxPage).toBeVisible();
 
-  // Single 36px tab strip: no second Master topbar and no standalone offline strip.
-  await expect(inboxPage.locator(".attention-inbox-topbar")).toHaveCount(0);
+  // Compact offline devices trigger lives directly inside the standalone inbox topbar.
+  const topbar = inboxPage.locator(".attention-inbox-topbar");
+  await expect(topbar).toBeVisible();
   await expect(inboxPage.locator(".attention-offline-strip")).toHaveCount(0);
-  const tabStrip = page.locator('.tab-strip[data-pane="main"]');
-  const tabStripBox = await tabStrip.boundingBox();
-  expect(tabStripBox).not.toBeNull();
-  expect(tabStripBox!.height).toBeLessThanOrEqual(38);
 
-  // Compact offline devices trigger lives directly inside the tab strip.
-  const offlineTrigger = tabStrip.getByRole("button", {
+  const offlineTrigger = topbar.getByRole("button", {
     name: /2.*离线|2 remote device/i,
   });
   await expect(offlineTrigger).toBeVisible();
@@ -198,13 +194,13 @@ test("Master merges controls into single 36px tab strip and surfaces actionable 
   // Ignore hides the device from the trigger count, and Undo restores it.
   await winRow.getByRole("button", { name: /忽略|Ignore/ }).click();
   await expect(
-    tabStrip.getByRole("button", { name: /1.*离线|1 remote device/i }),
+    topbar.getByRole("button", { name: /1.*离线|1 remote device/i }),
   ).toBeVisible();
   await expect(popover).toContainText(/已忽略 1|Hidden 1/);
 
   await page.getByRole("button", { name: /撤销|Undo/ }).click();
   await expect(
-    tabStrip.getByRole("button", { name: /2.*离线|2 remote device/i }),
+    topbar.getByRole("button", { name: /2.*离线|2 remote device/i }),
   ).toBeVisible();
 
   // Clicking Undo outside the popover closes it; re-open and jump to Settings -> Remote devices.

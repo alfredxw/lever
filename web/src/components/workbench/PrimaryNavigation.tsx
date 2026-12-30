@@ -273,6 +273,7 @@ type NavigationProps = {
   activeHostId?: HostId;
   pluginViews?: readonly PluginViewDescriptor[];
   pluginViewBadges?: ReadonlyMap<string, PluginViewBadge>;
+  agentsAlert?: boolean;
   taskAlert?: boolean;
   settingsAlert?: boolean;
   pendingEndorseDevices?: readonly CloudDeviceView[];
@@ -613,6 +614,7 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
   activeHostId,
   pluginViews = [],
   pluginViewBadges,
+  agentsAlert = false,
   taskAlert = false,
   settingsAlert = false,
   pendingEndorseDevices = [],
@@ -666,6 +668,12 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
       >
         <NavIcon name="agents" />
         <span>{t("nav.agents")}</span>
+        {agentsAlert && (
+          <span
+            className="navigation-item-dot"
+            aria-label={t("attentionInbox.sidebarLabel")}
+          />
+        )}
       </button>
       <button
         className={cn("navigation-item", page === "tasks" && "active")}

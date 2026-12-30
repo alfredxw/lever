@@ -223,40 +223,47 @@ export function preferredMainChat(
   overview: Pick<ChatHistoryOverview, "chats" | "conversations">,
   agentId: string,
 ): Chat | undefined {
-  const mainIds = new Set(
-    overview.conversations
-      .filter(
-        (session) =>
-          session.agentId === agentId &&
-          session.kind === "main" &&
-          !session.backgroundOnly,
-      )
-      .map((session) => session.chatId),
-  );
-  const userChats = overview.chats
-    .filter(
-      (chat) =>
-        chat.agentId === agentId &&
-        (!chat.source || chat.source === "user") &&
-        !chat.channel &&
-        !chat.taskId &&
-        !chat.noteId &&
-        !chat.taskSourceId &&
-        !chat.sharedScope,
-    )
-    .sort((a, b) => {
-      const aLocal = a.localOnly ? 1 : 0;
-      const bLocal = b.localOnly ? 1 : 0;
-      if (aLocal !== bLocal) return aLocal - bLocal;
-      const aMain = mainIds.has(a.id) ? 0 : 1;
-      const bMain = mainIds.has(b.id) ? 0 : 1;
-      if (aMain !== bMain) return aMain - bMain;
-      return (
-        Math.max(parseTime(b.updatedAt), parseTime(b.createdAt)) -
-        Math.max(parseTime(a.updatedAt), parseTime(a.createdAt))
-      );
-    });
-  return userChats[0];
+  return preferredMainChats(overview, agentId).get(agentId);
+}
+
+// One pass for the whole directory. Equal priorities keep the original order.
+export function preferredMainChats(
+  overview: Pick<ChatHistoryOverview, "chats" | "conversations">,
+  onlyAgentId?: string,
+): Map<string, Chat> {
+  const mainIds = new Map<string, Set<string>>();
+  for (const session of overview.conversations) {
+    if (
+      (onlyAgentId !== undefined && session.agentId !== onlyAgentId) ||
+      session.kind !== "main" ||
+      session.backgroundOnly
+    ) continue;
+    const ids = mainIds.get(session.agentId);
+    if (ids) ids.add(session.chatId);
+    else mainIds.set(session.agentId, new Set([session.chatId]));
+  }
+  const result = new Map<string, Chat>();
+  for (const chat of overview.chats) {
+    if (
+      (onlyAgentId !== undefined && chat.agentId !== onlyAgentId) ||
+      (chat.source && chat.source !== "user") ||
+      chat.channel || chat.taskId || chat.noteId || chat.taskSourceId || chat.sharedScope
+    ) continue;
+    const prev = result.get(chat.agentId);
+    if (prev) {
+      const ids = mainIds.get(chat.agentId);
+      if (Boolean(chat.localOnly) !== Boolean(prev.localOnly)) {
+        if (chat.localOnly) continue;
+      } else if (ids?.has(chat.id) !== ids?.has(prev.id)) {
+        if (!ids?.has(chat.id)) continue;
+      } else if (
+        Math.max(parseTime(chat.updatedAt), parseTime(chat.createdAt)) <=
+        Math.max(parseTime(prev.updatedAt), parseTime(prev.createdAt))
+      ) continue;
+    }
+    result.set(chat.agentId, chat);
+  }
+  return result;
 }
 
 export const preferredMasterChat = preferredMainChat;

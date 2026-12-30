@@ -8,6 +8,7 @@ import {
   filterChatHistory,
   preferredAgentChat,
   preferredMainChat,
+  preferredMainChats,
   preferredMasterChat,
   masterChatStatus,
   masterMainThreadStatus,
@@ -555,6 +556,38 @@ test("buildChatHistory prioritizes chats with un-cleared topics ahead of newer c
     ["c-older-active", "c-newest-main", "c-newer-cleared"],
   );
   assert.equal(revived.entries[0].activeTopicCount, 1);
+});
+
+test("preferredMainChats ranks each agent independently and preserves the first equal choice", () => {
+  const foreground = makeChat({ id: "foreground" });
+  const newest = makeChat({
+    id: "newest",
+    agentId: "agent-2",
+    createdAt: "2026-11-26T08:00:00Z",
+  });
+  const overview = {
+    chats: [
+      makeChat({ id: "local", localOnly: true }),
+      makeChat({ id: "background", updatedAt: "2026-12-01T08:00:00Z" }),
+      makeChat({ id: "old", agentId: "agent-2" }),
+      foreground,
+      makeChat({ id: "tie" }),
+      newest,
+      makeChat({ id: "channel", agentId: "agent-3", source: "channel" }),
+    ],
+    conversations: [
+      makeConversation({ id: "a", chatId: "background", backgroundOnly: true }),
+      makeConversation({ id: "b", chatId: "foreground" }),
+      makeConversation({ id: "c", chatId: "tie" }),
+      makeConversation({ id: "d", chatId: "local" }),
+    ],
+  };
+  const selected = preferredMainChats(overview);
+  assert.equal(selected.size, 2);
+  assert.equal(selected.get("agent-1"), foreground);
+  assert.equal(selected.get("agent-2"), newest);
+  assert.equal(preferredMainChat(overview, "agent-2"), newest);
+  assert.equal(preferredMainChat(overview, "agent-3"), undefined);
 });
 
 test("preferredMainChat prefers continuous user chat and never falls back to external activity", () => {

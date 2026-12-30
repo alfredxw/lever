@@ -372,6 +372,7 @@ function LiveSessionMirrorBlock({
   locale,
   showTaskPrompt,
   showTools,
+  defaultCollapsed = false,
 }: {
   sessionId?: string;
   online: boolean;
@@ -380,9 +381,10 @@ function LiveSessionMirrorBlock({
   locale: string;
   showTaskPrompt?: boolean;
   showTools?: boolean;
+  defaultCollapsed?: boolean;
 }) {
   const { t } = useTranslation();
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(defaultCollapsed);
 
   if (!sessionId || !online) return null;
   if (liveState.isPending) {
@@ -410,7 +412,10 @@ function LiveSessionMirrorBlock({
     : "";
 
   return (
-    <div className="decision-context-block">
+    <div
+      className="decision-context-block"
+      data-open={!collapsed ? "true" : undefined}
+    >
       <div className="decision-context-head">
         <button
           type="button"
@@ -425,7 +430,16 @@ function LiveSessionMirrorBlock({
           )}
           <span>{headingLabel}</span>
         </button>
-        {timeLabel && <span className="decision-card-time">{timeLabel}</span>}
+        <div className="flex items-center gap-2">
+          {collapsed && showTools && live.recentTools.length > 0 && (
+            <span className="decision-card-time">
+              {t("attentionInbox.contextStepsCount", {
+                count: live.recentTools.length,
+              })}
+            </span>
+          )}
+          {timeLabel && <span className="decision-card-time">{timeLabel}</span>}
+        </div>
       </div>
 
       {!collapsed && (
@@ -471,10 +485,12 @@ export function BlockerDecisionContext({
   item,
   liveState,
   locale,
+  defaultCollapsed = false,
 }: {
   item: AttentionItem;
   liveState: LiveSessionTurnState;
   locale: string;
+  defaultCollapsed?: boolean;
 }) {
   const { t } = useTranslation();
   return (
@@ -495,6 +511,7 @@ export function BlockerDecisionContext({
         locale={locale}
         showTaskPrompt
         showTools
+        defaultCollapsed={defaultCollapsed}
       />
     </>
   );

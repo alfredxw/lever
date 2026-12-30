@@ -2148,6 +2148,16 @@ button:focus-visible,
 .sidebar-toggle[aria-expanded="true"]:not(:hover, :focus-visible) {
   background: transparent;
 }
+.sidebar-toggle-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--status-attention);
+  pointer-events: none;
+}
 .sidebar-heading {
   height: 36px;
   flex-shrink: 0;
@@ -2155,11 +2165,69 @@ button:focus-visible,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
 }
 .sidebar-heading h1 {
   font-size: var(--text-control);
   font-weight: 600;
   letter-spacing: -0.015em;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.sidebar-header-inbox {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 6px;
+  border-radius: var(--radius-md);
+  color: var(--muted-foreground);
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+.sidebar-header-inbox:hover {
+  background: var(--control-hover);
+  color: var(--foreground);
+}
+.sidebar-header-inbox:focus-visible {
+  background: var(--control-focus);
+  color: var(--foreground);
+}
+.sidebar-header-inbox[aria-current="page"] {
+  background: var(--control-selected);
+  color: var(--foreground);
+}
+.sidebar-header-inbox[data-has-pending="true"] {
+  color: var(--foreground);
+}
+.sidebar-header-inbox-badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  background: var(--control-selected);
+  color: var(--foreground);
+}
+.sidebar-header-inbox-badge[data-tone="attention"] {
+  background: color-mix(in srgb, var(--status-attention) 14%, transparent);
+  color: var(--status-attention);
 }
 .sidebar-search-control {
   height: 32px;
@@ -2780,13 +2848,22 @@ button:focus-visible,
   transition: opacity 120ms ease-out;
 }
 @media (hover: hover) {
-  .agent-contact[data-layout="single"]:is([data-has-status="true"], [data-remote]):not(
+  .agent-contact[data-layout="single"]:not(
+      .selected,
+      :hover,
+      :has(:focus-visible)
+    )
+    .agent-quick-actions,
+  .agent-contact[data-layout="single"][data-has-status="true"]:not(
       :hover,
       :has(:focus-visible)
     )
     .agent-quick-actions,
   .agent-group.dragging
-    > .agent-contact[data-layout="single"][data-has-status="true"]
+    > .agent-contact[data-layout="single"]:is(
+      :not(.selected),
+      [data-has-status="true"]
+    )
     .agent-quick-actions {
     position: absolute;
     inset-block: 0;
@@ -2809,10 +2886,7 @@ button:focus-visible,
   }
 }
 @media (hover: none) {
-  .agent-contact[data-layout="single"][data-has-status="true"]:not(
-      .selected,
-      :has(:focus-visible)
-    )
+  .agent-contact[data-layout="single"]:not(.selected, :has(:focus-visible))
     .agent-quick-actions {
     position: absolute;
     inset-block: 0;

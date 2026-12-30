@@ -7,7 +7,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { arrayMove } from "@dnd-kit/sortable";
 import {
   agentAddressKey,
   type HostId,
@@ -25,9 +24,16 @@ import {
   hasConversationDraft,
   draftChatId,
 } from "@/features/chat/composerDraft";
-import { parseStringList, toggleListKey } from "@/features/nodes/hostScopeLogic";
+import {
+  applyDefaultPinnedMigration,
+  parseStringList,
+  sortAgentDirectoryRows,
+  toggleListKey,
+  type AgentDirectorySort,
+} from "@/features/nodes/hostScopeLogic";
+import { reorderTieredItems } from "@/features/tasks/worksOrganizationModel";
 
-export type AgentSort = "recent" | "name" | "manual";
+export type AgentSort = AgentDirectorySort;
 
 const collatorCache = new Map<string, Intl.Collator>();
 function getNameCollator(language: string): Intl.Collator {
@@ -46,6 +52,7 @@ const AGENT_SORT_STORAGE_KEY = "lever:agent-sort";
 const AGENT_ORDER_STORAGE_KEY = "lever:agent-order";
 const AGENT_VIEW_STORAGE_KEY = "lever:agent-view";
 const PINNED_STORAGE_KEY = "lever:agent-pinned";
+const MASTER_DEFAULT_PIN_MIGRATED_KEY = "lever:master-pinned-migrated";
 const HIDDEN_STORAGE_KEY = "lever:agent-hidden";
 const PINNED_ONLY_STORAGE_KEY = "lever:agent-pinned-only";
 const GROUP_DEVICE_STORAGE_KEY = "lever:agent-group-device";
@@ -192,6 +199,37 @@ export function createAgentSidebarState() {
       const pinnedOnly = next.length === 0 ? false : settings.pinnedOnly;
       if (!pinnedOnly) localStorage.removeItem(PINNED_ONLY_STORAGE_KEY);
       update({ pinnedAgents: next, pinnedOnly });
+    },
+    setPinnedAgents(next: string[]) {
+      if (sameStringList(settings.pinnedAgents, next)) return;
+      if (next.length) {
+        localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(next));
+      } else {
+        localStorage.removeItem(PINNED_STORAGE_KEY);
+      }
+      const pinnedOnly = next.length === 0 ? false : settings.pinnedOnly;
+      if (!pinnedOnly) localStorage.removeItem(PINNED_ONLY_STORAGE_KEY);
+      update({ pinnedAgents: next, pinnedOnly });
+    },
+    ensureDefaultPinned(key: string) {
+      if (!key || typeof localStorage === "undefined") return;
+      const alreadyMigrated =
+        localStorage.getItem(MASTER_DEFAULT_PIN_MIGRATED_KEY) === "1";
+      const result = applyDefaultPinnedMigration(
+        settings.pinnedAgents,
+        settings.hiddenAgents,
+        key,
+        alreadyMigrated,
+      );
+      if (!alreadyMigrated) {
+        localStorage.setItem(MASTER_DEFAULT_PIN_MIGRATED_KEY, "1");
+      }
+      if (!result.changed) return;
+      localStorage.setItem(
+        PINNED_STORAGE_KEY,
+        JSON.stringify(result.pinnedKeys),
+      );
+      update({ pinnedAgents: result.pinnedKeys });
     },
     hideAgent(key: string) {
       if (settings.hiddenAgents.includes(key)) return;
@@ -383,31 +421,19 @@ export function useAgentOrder(
       }
     }
 
-    const positions = new Map(manualOrder.map((id, index) => [id, index]));
-    const position = (id: string) => positions.get(id) ?? manualOrder.length;
     const collator = getNameCollator(i18n.language);
-    return result.sort((a, b) => {
-      if (sort === "manual") {
-        return (
-          position(a.key) - position(b.key) ||
-          (a.agent.createdAt ?? "").localeCompare(b.agent.createdAt ?? "")
-        );
-      }
-      const pinDiff =
-        Number(pinnedSet.has(b.key)) - Number(pinnedSet.has(a.key));
-      if (pinDiff !== 0) return pinDiff;
-      return sort === "name"
-        ? collator.compare(a.agent.name, b.agent.name) ||
-            collator.compare(a.node?.name ?? "", b.node?.name ?? "")
-        : b.lastActivity - a.lastActivity ||
-            collator.compare(a.agent.name, b.agent.name);
+    return sortAgentDirectoryRows(result, {
+      sort,
+      pinnedKeys: pinnedAgents,
+      manualOrder,
+      compareText: (a, b) => collator.compare(a, b),
     });
   }, [
     registry.hosts,
     activitiesByHost,
     draftActivityByHost,
     manualOrder,
-    pinnedSet,
+    pinnedAgents,
     sort,
     i18n.language,
   ]);
@@ -447,32 +473,56 @@ export function useAgentOrder(
     [agentsByHost],
   );
 
-  const moveAgentRef = useRef({ rows, manualOrder, setSort: sidebar.setSort });
-  moveAgentRef.current = { rows, manualOrder, setSort: sidebar.setSort };
+  const moveAgentRef = useRef({
+    rows,
+    manualOrder,
+    pinnedAgents,
+    pinnedSet,
+    setSort: sidebar.setSort,
+    setPinnedAgents: sidebar.setPinnedAgents,
+  });
+  moveAgentRef.current = {
+    rows,
+    manualOrder,
+    pinnedAgents,
+    pinnedSet,
+    setSort: sidebar.setSort,
+    setPinnedAgents: sidebar.setPinnedAgents,
+  };
   const moveAgent = useCallback(
     (id: string, overId: string, visible: DirectoryRow[]) => {
       if (id === overId) return;
       const {
         rows: currentRows,
         manualOrder: currentManualOrder,
+        pinnedAgents: currentPinnedAgents,
+        pinnedSet: currentPinnedSet,
         setSort,
+        setPinnedAgents,
       } = moveAgentRef.current;
-      const base = visible.map((row) => row.key);
-      const from = base.indexOf(id);
-      const to = base.indexOf(overId);
-      if (from < 0 || to < 0) return;
-      const next = arrayMove(base, from, to);
-      // Reorder only the visible slots, preserving other devices and archived Agents.
-      const movable = new Set(base);
-      let index = 0;
-      const ordered = currentRows.map(({ key }) =>
-        movable.has(key) ? next[index++] : key,
-      );
-      const present = new Set(ordered);
-      setSort("manual", [
-        ...ordered,
-        ...currentManualOrder.filter((key) => !present.has(key)),
-      ]);
+      const currentUnpinnedKeys = currentRows
+        .filter((row) => !currentPinnedSet.has(row.key))
+        .map((row) => row.key);
+      const present = new Set(currentUnpinnedKeys);
+      const baseUnpinnedOrder = [
+        ...currentUnpinnedKeys,
+        ...currentManualOrder.filter(
+          (key) => !currentPinnedSet.has(key) && !present.has(key),
+        ),
+      ];
+      const next = reorderTieredItems({
+        visibleIds: visible.map((row) => row.key),
+        activeId: id,
+        overId,
+        pinnedIds: currentPinnedAgents,
+        customOrder: baseUnpinnedOrder,
+      });
+      if (!next.changed) return;
+      if (currentPinnedSet.has(id)) {
+        setPinnedAgents(next.pinnedIds);
+        return;
+      }
+      setSort("manual", next.customOrder);
     },
     [],
   );
@@ -488,6 +538,7 @@ export function useAgentOrder(
       pinnedAgents,
       pinnedSet,
       togglePinAgent: sidebar.togglePinAgent,
+      ensureDefaultPinned: sidebar.ensureDefaultPinned,
       hiddenAgents,
       hiddenSet,
       hideAgent: sidebar.hideAgent,
