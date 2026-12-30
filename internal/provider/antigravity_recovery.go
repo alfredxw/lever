@@ -13,6 +13,14 @@ import (
 
 const antigravityContinuePrompt = ContinueInterruptedPrompt
 
+// When agy cannot fetch its catalog it omits model options and rejects
+// even valid IDs. Only check this on session/set_model, before prompting.
+func (state acpState) antigravityModelListUnavailable(id string, err error) bool {
+	var request *acp.RequestError
+	return (state.Models == nil || len(state.Models.AvailableModels) == 0) &&
+		errors.As(err, &request) && request.Code == -32602 && request.Message == "Unknown model ID: "+id
+}
+
 type antigravityAuthCheckpoint struct {
 	store        *antigravitySessionDB
 	file         os.FileInfo

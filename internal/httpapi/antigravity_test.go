@@ -388,3 +388,54 @@ func TestAntigravitySetupCancellationAndDisable(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravityMissingModelsRetry(t *testing.T) {
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", t.TempDir())
+	t.Setenv("GEMINI_HOME", t.TempDir())
+	t.Setenv("GEMINI_API_KEY", "")
+	f := newFixture(t)
+	agent := f.acpAgent(model.Provider{ID: "antigravity", Name: "Antigravity"})
+	t.Setenv("LEVER_FIXTURE_AGY_MISSING_MODELS", "1")
+	fail := func(t *testing.T) model.Run {
+		t.Helper()
+		chat := f.chat(agent)
+		first := f.wait(f.send(chat.ID, "main", "", "do this once").ID, "failed")
+		if !strings.Contains(first.Error, "network or proxy") || len(first.Items) != 0 {
+			t.Fatalf("unexpected pre-prompt failure: %s, %d items", first.Error, len(first.Items))
+		}
+		return first
+	}
+	t.Run("cancel", func(t *testing.T) {
+		t.Cleanup(app.SetAutoRetryDelaysForTest([]time.Duration{time.Hour}, time.Hour))
+		first := fail(t)
+		var pending, stopped model.Run
+		f.request("GET", "/runs/"+first.ID, nil, 200, &pending)
+		if pending.AutoRetryAt == "" || pending.AutoRetryReason != "transient" {
+			t.Fatalf("missing transient retry: %+v", pending)
+		}
+		f.request("POST", "/runs/"+first.ID+"/cancel-retry", nil, 200, &stopped)
+		if stopped.AutoRetryAt != "" || stopped.Status != "failed" {
+			t.Fatalf("retry still pending: %+v", stopped)
+		}
+	})
+	t.Run("recover", func(t *testing.T) {
+		t.Cleanup(app.SetAutoRetryDelaysForTest([]time.Duration{200 * time.Millisecond}, time.Hour))
+		first := fail(t)
+		native := f.waitNative(first.SessionID).NativeID
+		var history model.SessionRuns
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(15 * time.Millisecond) {
+			f.request("GET", "/sessions/"+first.SessionID+"/runs", nil, 200, &history)
+			if len(history.Runs) != 1 || history.Runs[0].ID == first.ID {
+				continue
+			}
+			run := f.wait(history.Runs[0].ID, "completed")
+			receipt := acpReceipt(t, run)
+			if run.AutoRetryCount != 1 || receipt["native"] != native || receipt["model"] != "acp-model" ||
+				len(receipt["history"].([]any)) != 1 || !strings.Contains(receipt["input"].(string), first.Input) {
+				t.Fatalf("retry did not send exactly once in original session: %+v", receipt)
+			}
+			return
+		}
+		t.Fatalf("expected one replacement turn: %+v", history.Runs)
+	})
+}

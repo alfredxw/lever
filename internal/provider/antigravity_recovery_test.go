@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -42,5 +43,22 @@ func TestAntigravityAuthContinuationChecksNativeCheckpoint(t *testing.T) {
 	fixture.step(4, 14, nil, nil)
 	if err := continuation.Bind(native); err == nil {
 		t.Fatal("continued after the native conversation had moved on")
+	}
+}
+
+func TestAntigravityModelListUnavailable(t *testing.T) {
+	var empty, populated acpState
+	if err := json.Unmarshal([]byte(`{"models":{"availableModels":[{"modelId":"other"}]}}`), &populated); err != nil {
+		t.Fatal(err)
+	}
+	rejected := &acp.RequestError{Code: -32602, Message: "Unknown model ID: selected"}
+	if !empty.antigravityModelListUnavailable("selected", rejected) {
+		t.Fatal("missing catalog should be retryable")
+	}
+	if populated.antigravityModelListUnavailable("selected", rejected) ||
+		empty.antigravityModelListUnavailable("different", rejected) ||
+		empty.antigravityModelListUnavailable("selected", &acp.RequestError{Code: -32000, Message: rejected.Message}) ||
+		empty.antigravityModelListUnavailable("selected", errors.New(rejected.Error())) {
+		t.Fatal("only an exact ACP rejection with no advertised models should be retryable")
 	}
 }

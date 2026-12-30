@@ -662,6 +662,9 @@ func (c *acpRuntime) applySelection(ctx context.Context, state *acpState, select
 				continue
 			}
 			if err := c.conn.SendRequestNoResult(ctx, "session/set_model", object{"sessionId": c.session, "modelId": change.value}); err != nil {
+				if c.antigravity && c.agyCLI && state.antigravityModelListUnavailable(change.value, err) {
+					return errors.New("The Antigravity model list is temporarily unavailable. No message was sent. Check your network or proxy connection and try again.")
+				}
 				return err
 			}
 			if state.Models != nil {

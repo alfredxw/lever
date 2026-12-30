@@ -74,17 +74,23 @@ func (a *App) fastSkillSuggestionsFor(ctx context.Context, scope model.Scope, co
 	return dedupeSuggestionRefs(refs, kind), nil
 }
 
-func (a *App) cachedCatalogCommandRefs(config model.Provider, cwd string) []model.Reference {
+func (a *App) cachedCatalogCommands(key catalogKey) []model.NativeCommand {
 	a.mu.Lock()
-	entry := a.catalogs[catalogKey{config.ID, provider.ConfigurationDirectory(config), cwd}]
-	if entry == nil && cwd != "" {
-		entry = a.catalogs[catalogKey{config.ID, provider.ConfigurationDirectory(config), ""}]
+	defer a.mu.Unlock()
+	entry := a.catalogs[key]
+	if entry == nil && key.cwd != "" {
+		key.cwd = ""
+		entry = a.catalogs[key]
 	}
-	var cmds []model.NativeCommand
-	if entry != nil {
-		cmds = slices.Clone(entry.value.Commands)
+	// Initial discovery installs a loading entry before it has a catalog.
+	if entry == nil || entry.value == nil {
+		return nil
 	}
-	a.mu.Unlock()
+	return slices.Clone(entry.value.Commands)
+}
+
+func (a *App) cachedCatalogCommandRefs(config model.Provider, cwd string) []model.Reference {
+	cmds := a.cachedCatalogCommands(catalogKey{config.ID, provider.ConfigurationDirectory(config), cwd})
 	if len(cmds) == 0 {
 		return nil
 	}

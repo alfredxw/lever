@@ -115,6 +115,7 @@ func acpFixture() {
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 65536), 32<<20)
 	var native, cwd, mode, model, effort, title string
+	var missingModels bool
 	var directories, servers []any
 	var clientCapabilities any
 	var history []string
@@ -358,6 +359,11 @@ func acpFixture() {
 			if title != "" {
 				notify(object{"sessionUpdate": "session_info_update", "title": title})
 			}
+			missingModels = nativeCLI && method == "session/new" && os.Getenv("LEVER_FIXTURE_AGY_MISSING_MODELS") == "1"
+			if missingModels {
+				respond(object{"sessionId": native})
+				continue
+			}
 			respond(state())
 		case "session/fork":
 			if !supportsFork {
@@ -442,6 +448,10 @@ func acpFixture() {
 				complete()
 			}
 		case "session/set_model":
+			if missingModels {
+				send(object{"jsonrpc": "2.0", "id": frame["id"], "error": object{"code": -32602, "message": "Unknown model ID: " + str(params["modelId"])}})
+				continue
+			}
 			model = str(params["modelId"])
 			save()
 			respond(object{})
