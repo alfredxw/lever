@@ -1251,13 +1251,13 @@ class BridgeTest(unittest.TestCase):
         archive = Mock()
         channel = Channel(self.client, "12", Decoder, archive=archive)
 
-        # 1. Plain send with homepage Markdown suffix
-        homepage_sig = "[Lever](https://alfredxw.github.io/lever/)"
-        res = channel.handle({"method": "send", "chat": "66", "text": "进展已同步", "signature": homepage_sig})
+        # 1. Plain send with default GitHub Markdown suffix
+        default_sig = "[Lever](https://github.com/alfredxw/lever)"
+        res = channel.handle({"method": "send", "chat": "66", "text": "进展已同步", "signature": default_sig})
         self.assertEqual(res, {"status": "ok", "remoteId": "1009", "chat": "66"})
         self.assertEqual(
             self.client.send_message.call_args.args[0],
-            {"kind": "markdown", "text": "进展已同步\n\n—— [Lever](https://alfredxw.github.io/lever/)"},
+            {"kind": "markdown", "text": "进展已同步\n\n—— [Lever](https://github.com/alfredxw/lever)"},
         )
         self.assertEqual(
             self.client.send_message.call_args.kwargs,
@@ -1338,7 +1338,7 @@ class BridgeTest(unittest.TestCase):
         })
         self.assertEqual(channel.handle({"method": "search", "query": "  "})["status"], "failed")
 
-    def test_managed_sdk_outbound_send_with_mentions_and_homepage_suffix(self):
+    def test_managed_sdk_outbound_send_with_mentions_and_default_suffix(self):
         try:
             from larkx.proto import compose, decoders, gateway
         except ModuleNotFoundError as error:
@@ -1361,7 +1361,7 @@ class BridgeTest(unittest.TestCase):
             "method": "send",
             "chat": "66",
             "text": "@Alice 请看一下 **发布单**",
-            "signature": "[Lever](https://alfredxw.github.io/lever/)",
+            "signature": "[Lever](https://github.com/alfredxw/lever)",
             "mentions": [
                 {"userId": "88", "name": "Alice"},
                 {"userId": "89", "name": "Bob"},
@@ -1384,4 +1384,4 @@ class BridgeTest(unittest.TestCase):
                 lp.ParseFromString(el.property)
                 links.append((lp.content, lp.href))
         self.assertEqual(set(at_users), {("88", "@Alice"), ("89", "@Bob")})
-        self.assertIn(("Lever", "https://alfredxw.github.io/lever/"), links)
+        self.assertIn(("Lever", "https://github.com/alfredxw/lever"), links)

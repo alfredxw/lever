@@ -1966,36 +1966,130 @@
   border-radius: var(--radius-xl);
   border: 1px solid var(--surface-border);
 }
+.larkx-route-card {
+  overflow: hidden;
+  container: larkx-route-card / inline-size;
+}
 .larkx-route-overrides {
   border-top: 1px solid var(--surface-border);
+  background: color-mix(in srgb, var(--background) 62%, var(--panel-background));
+  padding: 6px 8px;
 }
 .larkx-route-overrides-trigger {
-  width: calc(100% + 16px);
-  margin-inline: -8px;
-  display: flex;
+  width: 100%;
+  min-height: 40px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
-  padding: 11px 8px;
-  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  border-radius: var(--radius-lg);
+  color: var(--muted-foreground);
+  text-align: left;
   outline: none;
   box-shadow: none;
-  transition: background-color 120ms ease;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
 }
 .larkx-route-overrides-trigger:hover {
-  background: var(--control-hover);
+  background: color-mix(in srgb, var(--foreground) 3.5%, transparent);
+  color: var(--foreground);
 }
 .larkx-route-overrides-trigger:focus-visible {
   outline: none;
   box-shadow: none;
   background: var(--control-focus);
+  color: var(--foreground);
+}
+.larkx-route-overrides-trigger[aria-expanded="true"],
+.larkx-route-overrides-trigger[data-customized="true"] {
+  color: var(--foreground);
+}
+.larkx-route-overrides-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.larkx-route-overrides-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--control-selected);
+  color: var(--foreground);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+.larkx-route-overrides-summary {
+  justify-self: end;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted-foreground);
+  text-align: right;
+}
+.larkx-route-overrides-chevron {
+  color: var(--muted-foreground);
 }
 .larkx-route-overrides-body {
   display: flex;
   flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
 }
-.larkx-route-overrides-body > .settings-row + .settings-row {
-  border-top: 1px solid var(--surface-border);
+.larkx-route-overrides-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 4px 6px;
+}
+@container larkx-route-card (max-width: 440px) {
+  .larkx-route-overrides-trigger {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 12px;
+  }
+  .larkx-route-overrides-title {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .larkx-route-overrides-summary {
+    grid-column: 1;
+    grid-row: 2;
+    justify-self: start;
+    text-align: left;
+  }
+  .larkx-route-overrides-chevron {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+}
+@container settings (max-width: 720px) {
+  .larkx-route-overrides {
+    padding-inline: 6px;
+  }
+  .larkx-route-overrides-trigger {
+    padding-inline: 10px;
+  }
+  .larkx-route-overrides-actions {
+    padding-inline: 2px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .larkx-route-overrides-trigger,
+  .larkx-route-overrides-chevron {
+    transition: none;
+  }
 }
 .larkx-metric-strip {
   display: grid;

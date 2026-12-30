@@ -1366,105 +1366,107 @@ function PersonalSettings({
                   exit={reducedMotion ? undefined : { opacity: 0, y: -4 }}
                   transition={{ duration: reducedMotion ? 0 : 0.15 }}
                 >
-                  <FieldGroup
+                  <div
                     role="group"
                     aria-label={routeTarget}
-                    className="settings-group panel-surface"
+                    className="larkx-route-card panel-surface"
                   >
-                    <SettingsRow
-                      id={key + route.key}
-                      title={
-                        agent ? (
-                          <span className="flex min-w-0 max-w-full items-center gap-2">
-                            <AgentAvatar agent={agent} size="xs" />
-                            <span className="truncate" title={name}>
-                              {name}
+                    <FieldGroup className="settings-group">
+                      <SettingsRow
+                        id={key + route.key}
+                        title={
+                          agent ? (
+                            <span className="flex min-w-0 max-w-full items-center gap-2">
+                              <AgentAvatar agent={agent} size="xs" />
+                              <span className="truncate" title={name}>
+                                {name}
+                              </span>
                             </span>
-                          </span>
-                        ) : (
-                          name
-                        )
-                      }
-                      description={
-                        agent?.archived
-                          ? t("channels.unavailableAgent")
-                          : undefined
-                      }
-                    >
-                      <div className="flex min-w-0 flex-1 flex-col gap-1">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <Input
-                            id={key + route.key}
-                            className="min-w-0 font-mono"
-                            required
-                            placeholder="/agent /ai"
-                            value={route.input}
-                            aria-invalid={routeInvalid || undefined}
-                            aria-describedby={
-                              routeInvalid
-                                ? `${key}${route.key}-error`
-                                : undefined
-                            }
-                            onChange={(event) =>
-                              routeChange(
-                                route.key,
-                                { input: event.target.value },
-                                "debounced",
-                              )
-                            }
-                            onBlur={() => autoSave.flush()}
-                            onKeyDown={flushOnEnter}
-                          />
-                          <Switch
-                            aria-label={t("plugins.enabled", {
-                              name: routeTarget,
-                            })}
-                            checked={route.enabled}
-                            onCheckedChange={(enabled) =>
-                              routeChange(route.key, { enabled }, "immediate")
-                            }
-                          />
-                          <Button
-                            type="button"
-                            size="icon-sm"
-                            variant="ghost"
-                            aria-label={t("personal.remove", {
-                              name: routeTarget,
-                            })}
-                            onClick={() =>
-                              updateDraft(
-                                {
-                                  ...draft,
-                                  routes: routes.filter(
-                                    (item) => item.key !== route.key,
-                                  ),
-                                },
-                                "immediate",
-                              )
-                            }
-                          >
-                            <Trash2 />
-                          </Button>
-                        </div>
-                        {routeInvalid && (
-                          <FieldError
-                            id={`${key}${route.key}-error`}
-                            className="text-xs"
-                          >
-                            {routeErrorMessage}
-                          </FieldError>
-                        )}
-                      </div>
-                    </SettingsRow>
-                    {agent && supportsChannelModel && (
-                      <RouteModel
-                        agent={agent}
-                        choice={route.selection}
-                        change={(selection) =>
-                          routeChange(route.key, { selection }, "immediate")
+                          ) : (
+                            name
+                          )
                         }
-                      />
-                    )}
+                        description={
+                          agent?.archived
+                            ? t("channels.unavailableAgent")
+                            : undefined
+                        }
+                      >
+                        <div className="flex min-w-0 flex-1 flex-col gap-1">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <Input
+                              id={key + route.key}
+                              className="min-w-0 font-mono"
+                              required
+                              placeholder="/agent /ai"
+                              value={route.input}
+                              aria-invalid={routeInvalid || undefined}
+                              aria-describedby={
+                                routeInvalid
+                                  ? `${key}${route.key}-error`
+                                  : undefined
+                              }
+                              onChange={(event) =>
+                                routeChange(
+                                  route.key,
+                                  { input: event.target.value },
+                                  "debounced",
+                                )
+                              }
+                              onBlur={() => autoSave.flush()}
+                              onKeyDown={flushOnEnter}
+                            />
+                            <Switch
+                              aria-label={t("plugins.enabled", {
+                                name: routeTarget,
+                              })}
+                              checked={route.enabled}
+                              onCheckedChange={(enabled) =>
+                                routeChange(route.key, { enabled }, "immediate")
+                              }
+                            />
+                            <Button
+                              type="button"
+                              size="icon-sm"
+                              variant="ghost"
+                              aria-label={t("personal.remove", {
+                                name: routeTarget,
+                              })}
+                              onClick={() =>
+                                updateDraft(
+                                  {
+                                    ...draft,
+                                    routes: routes.filter(
+                                      (item) => item.key !== route.key,
+                                    ),
+                                  },
+                                  "immediate",
+                                )
+                              }
+                            >
+                              <Trash2 />
+                            </Button>
+                          </div>
+                          {routeInvalid && (
+                            <FieldError
+                              id={`${key}${route.key}-error`}
+                              className="text-xs"
+                            >
+                              {routeErrorMessage}
+                            </FieldError>
+                          )}
+                        </div>
+                      </SettingsRow>
+                      {agent && supportsChannelModel && (
+                        <RouteModel
+                          agent={agent}
+                          choice={route.selection}
+                          change={(selection) =>
+                            routeChange(route.key, { selection }, "immediate")
+                          }
+                        />
+                      )}
+                    </FieldGroup>
                     {supportsReplyMode && (
                       <PersonalRouteOverrides
                         idPrefix={`${key}${route.key}`}
@@ -1509,7 +1511,7 @@ function PersonalSettings({
                         onKeyDown={flushOnEnter}
                       />
                     )}
-                  </FieldGroup>
+                  </div>
                 </motion.div>
               );
             })}

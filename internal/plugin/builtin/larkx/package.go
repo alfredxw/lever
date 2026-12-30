@@ -11,8 +11,8 @@ import (
 
 const PluginID = "lever.larkx"
 const LegacyID = "inhouse.larkx"
-const LegacyDefaultSignature = "[Lever](https://github.com/alfredxw/lever)"
-const DefaultSignature = "[Lever](https://alfredxw.github.io/lever/)"
+const LegacyDefaultSignature = "[Lever](https://alfredxw.github.io/lever/)"
+const DefaultSignature = "[Lever](https://github.com/alfredxw/lever)"
 
 func Supported() bool {
 	return (runtime.GOOS == "darwin" || runtime.GOOS == "linux") &&

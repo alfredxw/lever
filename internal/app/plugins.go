@@ -85,6 +85,12 @@ WHERE kind=? AND (json_extract(data,'$.signature') IS NULL OR json_extract(data,
 		}
 	} else if previous.Manifest.Version == "0.3.0" || previous.Manifest.Version == "0.4.0" {
 		if _, err := tx.ExecContext(ctx, `UPDATE channel_connections SET data=json_set(data,'$.signature',?)
+WHERE kind=? AND json_extract(data,'$.signature') IS NULL`,
+			larkx.DefaultSignature, p.ID); err != nil {
+			return err
+		}
+	} else if previous.Manifest.Version == "0.5.0" || previous.Manifest.Version == "0.6.0" || previous.Manifest.Version == "0.7.0" {
+		if _, err := tx.ExecContext(ctx, `UPDATE channel_connections SET data=json_set(data,'$.signature',?)
 WHERE kind=? AND (json_extract(data,'$.signature') IS NULL OR json_extract(data,'$.signature')=?)`,
 			larkx.DefaultSignature, p.ID, larkx.LegacyDefaultSignature); err != nil {
 			return err

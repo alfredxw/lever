@@ -48,7 +48,7 @@ func TestBuiltinLarkxStartsSignedOut(t *testing.T) {
 	url := "/plugins/" + p.ID
 	var view model.PersonalChannelView
 	f.request("GET", url+"/channel", nil, 200, &view)
-	if view.Settings.Signature != "[Lever](https://alfredxw.github.io/lever/)" {
+	if view.Settings.Signature != "[Lever](https://github.com/alfredxw/lever)" {
 		t.Fatalf("unexpected default reply suffix %q", view.Settings.Signature)
 	}
 	if larkx.Supported() {
@@ -85,11 +85,14 @@ func TestBuiltinLarkxStartsSignedOut(t *testing.T) {
 func TestBuiltinLarkxReplySuffixUpgrade(t *testing.T) {
 	for _, tc := range []struct{ name, fromVersion, saved, want string }{
 		{"0.2.0-stock", "0.2.0", "AI · {agent}", larkx.DefaultSignature},
-		{"0.2.0-legacy-github", "0.2.0", larkx.LegacyDefaultSignature, larkx.DefaultSignature},
-		{"0.4.0-legacy-github", "0.4.0", larkx.LegacyDefaultSignature, larkx.DefaultSignature},
-		{"0.4.0-explicit-ai", "0.4.0", "AI · {agent}", "AI · {agent}"},
-		{"0.4.0-custom", "0.4.0", "☕ {agent}", "☕ {agent}"},
-		{"0.4.0-disabled", "0.4.0", "", ""},
+		{"0.2.0-legacy-homepage", "0.2.0", larkx.LegacyDefaultSignature, larkx.DefaultSignature},
+		{"0.4.0-stock-github", "0.4.0", larkx.DefaultSignature, larkx.DefaultSignature},
+		{"0.5.0-legacy-homepage", "0.5.0", larkx.LegacyDefaultSignature, larkx.DefaultSignature},
+		{"0.6.0-legacy-homepage", "0.6.0", larkx.LegacyDefaultSignature, larkx.DefaultSignature},
+		{"0.7.0-legacy-homepage", "0.7.0", larkx.LegacyDefaultSignature, larkx.DefaultSignature},
+		{"0.7.0-explicit-ai", "0.7.0", "AI · {agent}", "AI · {agent}"},
+		{"0.7.0-custom", "0.7.0", "☕ {agent}", "☕ {agent}"},
+		{"0.7.0-disabled", "0.7.0", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newUnconfiguredFixture(t)
@@ -295,7 +298,7 @@ func TestBuiltinLarkxOutboundCLIAndSuffix(t *testing.T) {
 		return out.String(), err
 	}
 
-	// Signed-out status reports default homepage suffix and ready=false.
+	// Signed-out status reports default suffix and ready=false.
 	rawStatus, err := runCLI("", "larkx", "status")
 	if err != nil {
 		t.Fatalf("larkx status failed: %v", err)
@@ -404,7 +407,7 @@ done
 		}
 	}
 
-	// 1. Send with unified default suffix (homepage URL) + reply-to + in-thread + mention.
+	// 1. Send with unified default suffix (GitHub URL) + reply-to + in-thread + mention.
 	rawSent, err := runCLI("", "larkx", "send", "--chat", "66", "--text", "Hello **world**", "--reply-to", "50", "--in-thread", "--mention", "99:Alice")
 	if err != nil {
 		t.Fatalf("larkx send failed: %v", err)
@@ -421,7 +424,7 @@ done
 	var view model.PersonalChannelView
 	channelPath := "/plugins/" + p.ID + "/channel"
 	f.request("GET", channelPath, nil, 200, &view)
-	view.Settings.Signature = "[Lever](https://alfredxw.github.io/lever/) · {agent}"
+	view.Settings.Signature = "[Lever](https://github.com/alfredxw/lever) · {agent}"
 	f.request("PUT", channelPath, view.Settings, 200, nil)
 
 	rawSent, err = runCLI("DM via stdin", "larkx", "send", "--user", "88", "--text", "-")
@@ -432,7 +435,7 @@ done
 	if err := json.Unmarshal([]byte(rawSent), &sent); err != nil {
 		t.Fatal(err)
 	}
-	if sent.ChatID != "8800" || sent.MessageID != "902" || sent.Signature != "[Lever](https://alfredxw.github.io/lever/) · Lever" {
+	if sent.ChatID != "8800" || sent.MessageID != "902" || sent.Signature != "[Lever](https://github.com/alfredxw/lever) · Lever" {
 		t.Fatalf("unexpected DM send result: %+v", sent)
 	}
 
@@ -542,7 +545,7 @@ func TestBuiltinLarkxAgentCLIApprovalAndAgentSubstitution(t *testing.T) {
 		"Account":   "123",
 		"Session":   session,
 		"Listening": true,
-		"signature": "[Lever](https://alfredxw.github.io/lever/) · {agent}",
+		"signature": "[Lever](https://github.com/alfredxw/lever) · {agent}",
 		"routes":    []model.PersonalChannelRoute{},
 		"chatIds":   []string{},
 	}
@@ -673,7 +676,7 @@ done
 	if err := json.Unmarshal([]byte(got.out), &sent); err != nil {
 		t.Fatal(err)
 	}
-	wantSig := "[Lever](https://alfredxw.github.io/lever/) · ReleaseBot"
+	wantSig := "[Lever](https://github.com/alfredxw/lever) · ReleaseBot"
 	if sent.Status != "sent" || sent.MessageID != "910" || sent.Signature != wantSig {
 		t.Fatalf("unexpected approved agent send result: %+v", sent)
 	}

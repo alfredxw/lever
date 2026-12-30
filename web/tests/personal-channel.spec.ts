@@ -488,7 +488,7 @@ test("builtin Larkx organizes slash commands first, live message listening secon
         enabled: true,
       },
     ],
-    signature: "[Lever](https://alfredxw.github.io/lever/)",
+    signature: "[Lever](https://github.com/alfredxw/lever)",
     reaction: "OnIt",
     chatMode: "single",
     replyMode: "thread",
@@ -783,7 +783,7 @@ test("builtin Larkx organizes slash commands first, live message listening secon
     exact: true,
   });
   await expect(unifiedSuffixInput).toHaveValue(
-    "[Lever](https://alfredxw.github.io/lever/)",
+    "[Lever](https://github.com/alfredxw/lever)",
   );
   const sendSuffixGroup = suffixRegion.locator(
     '[data-slot="toggle-group"][data-variant="segmented"]',

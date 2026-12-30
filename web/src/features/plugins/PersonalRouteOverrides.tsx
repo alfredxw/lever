@@ -12,7 +12,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
-import { FieldError } from "@/components/ui/field";
+import { FieldError, FieldGroup } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { SearchableSelect } from "@/components/ui/searchable-select";
 import { Textarea } from "@/components/ui/textarea";
@@ -80,11 +80,15 @@ export function PersonalRouteOverrides({
   const globalReplyMode = effectiveChannelReplyMode(globalSettings);
   const activeReplyMode = route.replyMode || globalReplyMode;
 
-  const globalReactionOpt = globalSettings.reaction
-    ? reactionOption(globalSettings.reaction, t)
+  const globalReactionKey = globalSettings.reaction.trim();
+  const globalReactionEmoji = globalReactionKey
+    ? reactionIcons.get(globalReactionKey)
+    : undefined;
+  const globalReactionOpt = globalReactionKey
+    ? reactionOption(globalReactionKey, t)
     : undefined;
   const globalReactionDisplay = globalReactionOpt
-    ? `${globalReactionOpt.icon ? `${globalReactionOpt.icon} ` : ""}${globalReactionOpt.label}`.trim()
+    ? `${globalReactionEmoji ? `${globalReactionEmoji} ` : ""}${globalReactionOpt.label}`.trim()
     : t("personal.receipt.off");
 
   const routeReactionOpt =
@@ -129,26 +133,33 @@ export function PersonalRouteOverrides({
       className="larkx-route-overrides"
     >
       <CollapsibleTrigger asChild>
-        <button type="button" className="larkx-route-overrides-trigger">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-left">
-            <span className="text-[13px] font-medium text-foreground">
-              {t("personal.routeOverrides.title")}
-            </span>
+        <button
+          type="button"
+          className="larkx-route-overrides-trigger"
+          data-customized={overrideCount > 0 ? "true" : undefined}
+        >
+          <span className="larkx-route-overrides-title">
+            <span>{t("personal.routeOverrides.title")}</span>
             {overrideCount > 0 && (
-              <span className="plugins-pill tabular-nums">{overrideCount}</span>
+              <span className="larkx-route-overrides-count tabular-nums">
+                {overrideCount}
+              </span>
             )}
-            <span className="truncate text-xs text-muted-foreground">
-              {overrideSummary}
-            </span>
-          </div>
+          </span>
+          <span
+            className="larkx-route-overrides-summary"
+            title={overrideSummary}
+          >
+            {overrideSummary}
+          </span>
           <ChevronDown
-            className={`size-4 shrink-0 text-muted-foreground transition-transform ${open ? "rotate-180" : ""}`}
+            className={`larkx-route-overrides-chevron size-4 shrink-0 transition-transform duration-150 ${open ? "rotate-180" : ""}`}
             aria-hidden="true"
           />
         </button>
       </CollapsibleTrigger>
-      <CollapsibleContent className="border-t border-[var(--surface-border)]">
-        <div className="larkx-route-overrides-body">
+      <CollapsibleContent>
+        <FieldGroup className="larkx-route-overrides-body">
           <SettingsChoiceRow
             title={t("personal.replyMode")}
             description={
@@ -473,11 +484,12 @@ export function PersonalRouteOverrides({
           )}
 
           {overrideCount > 0 && (
-            <div className="flex justify-end border-t border-[var(--surface-border)] py-2.5">
+            <div className="larkx-route-overrides-actions">
               <Button
                 type="button"
                 variant="ghost"
                 size="xs"
+                className="text-muted-foreground hover:text-foreground"
                 onClick={() => {
                   onResetTouchEmoji();
                   onChange(
@@ -499,7 +511,7 @@ export function PersonalRouteOverrides({
               </Button>
             </div>
           )}
-        </div>
+        </FieldGroup>
       </CollapsibleContent>
     </Collapsible>
   );
