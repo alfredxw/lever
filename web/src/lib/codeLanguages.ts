@@ -1,18 +1,41 @@
-// Add the languages you need. Each one loads the first time it is used.
+// Compiling large grammars can block the first conversation switch. Only
+// opt in grammars with equivalent tokens. The precompiled modules use the
+// ES2024 RegExp v flag, so keep the normal lazy loader on older WebViews.
+function precompiled<T>(load: () => Promise<T>, fallback: () => Promise<T>) {
+  return "unicodeSets" in RegExp.prototype
+    ? () => load().catch(fallback)
+    : fallback;
+}
+
 export const languages = {
   bash: () => import("shiki/langs/shellscript.mjs"),
   css: () => import("shiki/langs/css.mjs"),
   diff: () => import("shiki/langs/diff.mjs"),
-  go: () => import("shiki/langs/go.mjs"),
+  go: precompiled(
+    () => import("@shikijs/langs-precompiled/go"),
+    () => import("shiki/langs/go.mjs"),
+  ),
   html: () => import("shiki/langs/html.mjs"),
-  javascript: () => import("shiki/langs/javascript.mjs"),
+  javascript: precompiled(
+    () => import("@shikijs/langs-precompiled/javascript"),
+    () => import("shiki/langs/javascript.mjs"),
+  ),
   json: () => import("shiki/langs/json.mjs"),
-  jsx: () => import("shiki/langs/jsx.mjs"),
+  jsx: precompiled(
+    () => import("@shikijs/langs-precompiled/jsx"),
+    () => import("shiki/langs/jsx.mjs"),
+  ),
   markdown: () => import("shiki/langs/markdown.mjs"),
   python: () => import("shiki/langs/python.mjs"),
   sql: () => import("shiki/langs/sql.mjs"),
-  tsx: () => import("shiki/langs/tsx.mjs"),
-  typescript: () => import("shiki/langs/typescript.mjs"),
+  tsx: precompiled(
+    () => import("@shikijs/langs-precompiled/tsx"),
+    () => import("shiki/langs/tsx.mjs"),
+  ),
+  typescript: precompiled(
+    () => import("@shikijs/langs-precompiled/typescript"),
+    () => import("shiki/langs/typescript.mjs"),
+  ),
   yaml: () => import("shiki/langs/yaml.mjs"),
 };
 

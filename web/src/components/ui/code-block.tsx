@@ -146,22 +146,35 @@ function CodeBlockContent({
   children,
   style,
   wrap = false,
+  lines,
   lineNumbers = false,
   startLine = 1,
   ...props
 }: React.ComponentProps<"pre"> & {
   wrap?: boolean;
+  lines?: readonly React.ReactNode[];
   lineNumbers?: boolean;
   startLine?: number;
 }) {
+  // CSS counters walk retained transcripts when virtual rows mount. For
+  // indexed lines we already know the number. Keep counters for custom JSX.
+  const rows =
+    lines ??
+    (lineNumbers && typeof children === "string"
+      ? children.replace(/\n$/, "").split("\n")
+      : undefined);
+  const countChildren = lineNumbers && !rows;
   return (
     <pre
       data-slot="code-block-content"
       data-wrap={wrap || undefined}
       data-numbered={lineNumbers || undefined}
+      data-counted={countChildren || undefined}
       dir="ltr"
       tabIndex={0}
-      style={{ counterReset: `line ${startLine - 1}`, ...style }}
+      style={
+        countChildren ? { counterReset: `line ${startLine - 1}`, ...style } : style
+      }
       className={cn(
         "min-h-0 min-w-0 scrollbar-thin overflow-auto px-3 py-3 text-start font-mono leading-relaxed outline-none group-has-data-[slot=code-block-footer]/code-block:pb-2 group-has-data-[slot=code-block-header]/code-block:pt-2 group-data-[size=sm]/code-block:px-2.5 group-data-[size=sm]/code-block:py-2.5 group-data-[size=sm]/code-block:group-has-data-[slot=code-block-header]/code-block:pt-1.5 data-wrap:wrap-break-word data-wrap:whitespace-pre-wrap",
         className,
@@ -172,13 +185,15 @@ function CodeBlockContent({
         data-slot="code-block-code"
         className="grid min-h-lh min-w-max content-start in-data-numbered:grid-cols-[auto_1fr] in-data-wrap:min-w-0"
       >
-        {lineNumbers && typeof children === "string"
-          ? children
-              .replace(/\n$/, "")
-              .split("\n")
-              .map((line, index) => (
-                <CodeBlockLine key={index}>{line}</CodeBlockLine>
-              ))
+        {rows
+          ? rows.map((line, index) => (
+              <CodeBlockLine
+                key={index}
+                data-line={lineNumbers ? startLine + index : undefined}
+              >
+                {line}
+              </CodeBlockLine>
+            ))
           : children}
       </code>
     </pre>
@@ -186,7 +201,7 @@ function CodeBlockContent({
 }
 
 const codeBlockLineVariants = cva(
-  "relative -mx-3 block min-h-lh px-3 group-data-[size=sm]/code-block:-mx-2.5 group-data-[size=sm]/code-block:px-2.5 before:min-w-6 before:text-end before:text-muted-foreground after:absolute after:start-1 after:top-0 after:text-muted-foreground after:select-none in-data-numbered:col-span-2 in-data-numbered:grid in-data-numbered:grid-cols-subgrid in-data-numbered:gap-x-3 in-data-numbered:[counter-increment:line] in-data-numbered:before:content-[counter(line)] in-data-numbered:before:select-none in-data-numbered:supports-[content:counter(line)_/_'']:before:content-[counter(line)_/_'']",
+  "relative -mx-3 block min-h-lh px-3 group-data-[size=sm]/code-block:-mx-2.5 group-data-[size=sm]/code-block:px-2.5 before:min-w-6 before:text-end before:text-muted-foreground after:absolute after:start-1 after:top-0 after:text-muted-foreground after:select-none in-data-numbered:col-span-2 in-data-numbered:grid in-data-numbered:grid-cols-subgrid in-data-numbered:gap-x-3 in-data-numbered:before:select-none data-line:before:content-[attr(data-line)] data-line:supports-[content:attr(data-line)_/_'']:before:content-[attr(data-line)_/_''] in-data-counted:[counter-increment:line] in-data-counted:before:content-[counter(line)] in-data-counted:supports-[content:counter(line)_/_'']:before:content-[counter(line)_/_'']",
   {
     variants: {
       variant: {
@@ -202,7 +217,7 @@ const codeBlockLineVariants = cva(
   },
 );
 
-function CodeBlockLine({
+const CodeBlockLine = React.memo(function CodeBlockLine({
   className,
   variant = "default",
   children,
@@ -227,7 +242,7 @@ function CodeBlockLine({
       </span>
     </span>
   );
-}
+});
 
 function CodeBlockFooter({ className, ...props }: React.ComponentProps<"div">) {
   return (

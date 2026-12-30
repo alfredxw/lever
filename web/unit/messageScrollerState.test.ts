@@ -4,8 +4,11 @@ import {
   createPersistentMessagePositions,
   isSavedMessagePositionFresh,
   messagePositionKeyForRemovedQuery,
+  reconcileVirtualizerLayout,
   resolveVisibleReadCursor,
   timelineChangedWhileHidden,
+  type VirtualizerDomSyncTarget,
+  type VirtualizerRowElementLike,
 } from "../src/components/ui/messageScrollerState.ts";
 
 test("isSavedMessagePositionFresh keeps valid reading positions and drops stale ones", () => {
@@ -181,4 +184,132 @@ test("createPersistentMessagePositions persists unfinished positions and deletes
   pos2.delete("topic:s1");
   const pos3 = createPersistentMessagePositions("lever:test-pos", storage);
   assert.equal(pos3.get("topic:s1"), undefined);
+});
+
+function createFakeVirtualizer(
+  rows: Array<{ key: string; cachedSize: number; domHeight: number; domTop?: number }>,
+  options: { paddingStart?: number; paddingEnd?: number; gap?: number; containerHeight?: string } = {},
+) {
+  const paddingStart = options.paddingStart ?? 32;
+  const paddingEnd = options.paddingEnd ?? 150;
+  const gap = options.gap ?? 24;
+  const elementsCache = new Map<string, VirtualizerRowElementLike & { index: number }>();
+  const itemSizeCache = new Map<string, number>();
+
+  const computeMeasurements = () => {
+    let cursor = paddingStart;
+    return rows.map((row, index) => {
+      const size = itemSizeCache.get(row.key) ?? row.cachedSize;
+      const start = cursor;
+      cursor += size + gap;
+      return { index, key: row.key, start, size };
+    });
+  };
+
+  let measurements = computeMeasurements();
+  const nodes = rows.map((row, index) => {
+    itemSizeCache.set(row.key, row.cachedSize);
+    const node: VirtualizerRowElementLike & { index: number } = {
+      index,
+      hasAttribute: (name: string) => name === "data-index",
+      getBoundingClientRect: () => ({ height: row.domHeight }),
+      style: { top: `${row.domTop ?? measurements[index].start}px` },
+    };
+    elementsCache.set(row.key, node);
+    return node;
+  });
+
+  const getTotalSize = () => {
+    measurements = computeMeasurements();
+    const last = measurements.at(-1);
+    return last ? last.start + last.size + paddingEnd : paddingStart + paddingEnd;
+  };
+
+  const container = {
+    children: nodes,
+    style: { height: options.containerHeight ?? `${getTotalSize()}px` },
+  };
+
+  const resized: Array<{ index: number; size: number }> = [];
+  const remeasured: number[] = [];
+  const instance: VirtualizerDomSyncTarget<VirtualizerRowElementLike & { index: number }, string> = {
+    options: {
+      count: rows.length,
+      scrollMargin: 0,
+      getItemKey: (index) => rows[index].key,
+    },
+    elementsCache,
+    itemSizeCache,
+    get measurementsCache() {
+      return measurements;
+    },
+    getVirtualItems: () => measurements,
+    indexFromElement: (node) => node.index,
+    measureElement: (node) => {
+      if (!node) return;
+      remeasured.push(node.index);
+      elementsCache.set(rows[node.index].key, node);
+    },
+    resizeItem: (index, size) => {
+      resized.push({ index, size });
+      itemSizeCache.set(rows[index].key, size);
+      measurements = computeMeasurements();
+      container.style.height = `${getTotalSize()}px`;
+      for (const item of measurements) {
+        const el = elementsCache.get(item.key);
+        if (el) el.style.top = `${item.start}px`;
+      }
+    },
+    getTotalSize,
+  };
+
+  return { container, instance, nodes, resized, remeasured, getTotalSize };
+}
+
+test("reconcileVirtualizerLayout heals a tail row that grew past cached size and restores bottom clearance", () => {
+  const { container, instance, resized } = createFakeVirtualizer([
+    { key: "r1", cachedSize: 400, domHeight: 400 },
+    // Tail row grew in place from 240px to 680px while ResizeObserver missed it.
+    { key: "r2", cachedSize: 240, domHeight: 680 },
+  ]);
+
+  // Before reconciliation, container height is shorter than r2's actual bottom (456 + 680 = 1136).
+  assert.equal(container.style.height, "846px");
+
+  const changed = reconcileVirtualizerLayout(container, instance);
+  assert.equal(changed, true);
+  assert.deepEqual(resized, [{ index: 1, size: 680 }]);
+  // Container height now includes r2's full 680px height + 150px floating dock paddingEnd.
+  assert.equal(container.style.height, "1286px");
+
+  // Second pass is a clean no-op once heights match.
+  assert.equal(reconcileVirtualizerLayout(container, instance), false);
+});
+
+test("reconcileVirtualizerLayout repairs stale container height, drifted row top, and missing elementsCache entry", () => {
+  const { container, instance, nodes, remeasured } = createFakeVirtualizer(
+    [
+      { key: "r1", cachedSize: 300, domHeight: 300 },
+      { key: "r2", cachedSize: 200, domHeight: 200, domTop: 620 },
+    ],
+    { containerHeight: "520px" },
+  );
+  // Drop r2 from elementsCache as if observation was lost.
+  instance.elementsCache.delete("r2");
+
+  const changed = reconcileVirtualizerLayout(container, instance);
+  assert.equal(changed, true);
+  assert.deepEqual(remeasured, [1]);
+  assert.equal(container.style.height, "706px");
+  assert.equal(nodes[1].style.top, "356px");
+});
+
+test("reconcileVirtualizerLayout ignores 0-height hidden rows without corrupting cached sizes", () => {
+  const { container, instance, resized } = createFakeVirtualizer([
+    { key: "r1", cachedSize: 400, domHeight: 0 },
+  ]);
+
+  assert.equal(reconcileVirtualizerLayout(container, instance), false);
+  assert.deepEqual(resized, []);
+  assert.equal(instance.itemSizeCache.get("r1"), 400);
 });

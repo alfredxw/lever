@@ -115,10 +115,14 @@ export function useHighlightedCode(value: string, language: string) {
     state?: Parameters<CodeHighlighter["highlight"]>[1];
   }>({ highlighter: null, seenCode: "", text: "", lines: [] });
 
+  // Even cached multi-line blocks can contain hundreds of spans. Mount them
+  // after the first paint, just as for uncached blocks.
+  const deferBlock =
+    code.length > SYNC_HIGHLIGHT_CHAR_LIMIT && code.includes("\n");
   const needsDeferredHighlight =
-    Boolean(highlighter) &&
+    highlighter !== null &&
     code.length > SYNC_HIGHLIGHT_CHAR_LIMIT &&
-    !highlighter!.getCached(code) &&
+    (deferBlock || !highlighter.getCached(code)) &&
     !(deferred?.highlighter === highlighter && deferred.code === code);
 
   React.useEffect(() => {
@@ -148,23 +152,16 @@ export function useHighlightedCode(value: string, language: string) {
         if (cancelled || done || !isPanelActive()) return;
         done = true;
         const end = code.lastIndexOf("\n") + 1;
-        let lines: React.ReactNode[];
+        const { lines, stateBeforeTail } = highlighter.highlightCached(code, end);
         if (end > 0) {
-          const completed = highlighter.highlight(code.slice(0, end - 1));
-          const tail = code.slice(end);
-          const tailLines = highlighter.highlight(tail, completed.state).lines;
-          lines = [...completed.lines, tailLines[0]];
-          // Seed incremental streaming cache so subsequent tokens extend in O(1)
-          // per line instead of cancelling deferred jobs and flashing plain text.
+          // Streaming appends mutate the local prefix, never the shared LRU.
           cacheRef.current = {
             highlighter,
             seenCode: code,
             text: code.slice(0, end),
-            lines: completed.lines.slice(),
-            state: completed.state,
+            lines: lines.slice(0, -1),
+            state: stateBeforeTail,
           };
-        } else {
-          lines = highlighter.highlightCached(code);
         }
         if (cancelled) return;
         React.startTransition(() => {
@@ -197,18 +194,21 @@ export function useHighlightedCode(value: string, language: string) {
       (cache.text.length > 0 || end <= SYNC_HIGHLIGHT_CHAR_LIMIT);
 
     if (!isStreamingAppend) {
+      // Keep the grammar state seeded by the deferred job on its own commit.
+      if (deferred?.highlighter === highlighter && deferred.code === code) {
+        return deferred.lines;
+      }
       cache.highlighter = highlighter;
       cache.seenCode = code;
       cache.text = "";
       cache.lines = [];
       cache.state = undefined;
-      const cached = highlighter.getCached(code);
-      if (cached) return cached;
-      if (deferred?.highlighter === highlighter && deferred.code === code) {
-        return deferred.lines;
-      }
       if (code.length <= SYNC_HIGHLIGHT_CHAR_LIMIT) {
-        return highlighter.highlightCached(code);
+        return highlighter.highlightCached(code).lines;
+      }
+      if (!deferBlock) {
+        const cached = highlighter.getCached(code);
+        if (cached) return cached.lines;
       }
       return code.split("\n");
     }
@@ -227,5 +227,5 @@ export function useHighlightedCode(value: string, language: string) {
     // The last line is still being written, so it is tokenized on demand.
     const tail = code.slice(end);
     return [...cache.lines, highlighter.highlight(tail, cache.state).lines[0]];
-  }, [code, highlighter, deferred]);
+  }, [code, highlighter, deferred, deferBlock]);
 }

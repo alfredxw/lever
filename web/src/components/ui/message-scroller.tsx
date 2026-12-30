@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import {
   isSavedMessagePositionFresh,
+  reconcileVirtualizerLayout,
   timelineChangedWhileHidden,
   type TimelineVisibleSnapshot,
 } from "./messageScrollerState";
@@ -193,23 +194,33 @@ const RowContext = React.createContext<{
   measure: (node: HTMLDivElement | null) => void;
 } | null>(null);
 
-function TimelineRow({
+function TimelineRowContent<Item>({
   id,
   index,
   measure,
-  children,
+  item,
+  render,
 }: {
   id: string;
   index: number;
   measure: (node: HTMLDivElement | null) => void;
-  children: React.ReactNode;
+  item: Item;
+  render: (item: Item, index: number) => React.ReactNode;
 }) {
   const value = React.useMemo(
     () => ({ id, index, measure }),
     [id, index, measure],
   );
-  return <RowContext.Provider value={value}>{children}</RowContext.Provider>;
+  return (
+    <RowContext.Provider value={value}>
+      {render(item, index)}
+    </RowContext.Provider>
+  );
 }
+
+// On scroll the virtualizer updates its window. Only build rows entering it
+// unless the parent has supplied a new render function or item.
+const TimelineRow = React.memo(TimelineRowContent) as typeof TimelineRowContent;
 
 export function MessageScrollerItem({
   className,
@@ -229,8 +240,9 @@ export function MessageScrollerItem({
 
 export function useFloatingDockHeight<T extends HTMLElement = HTMLElement>(
   measureKey?: unknown,
-  syncSeq?: number,
+  syncSeq?: number | string,
 ) {
+  const historyStore = React.useContext(HistoryContext);
   const nodeRef = React.useRef<T | null>(null);
   const [node, setNodeState] = React.useState<T | null>(null);
   const [height, setHeight] = React.useState(() => lastFloatingDockHeight);
@@ -262,6 +274,8 @@ export function useFloatingDockHeight<T extends HTMLElement = HTMLElement>(
     // a synchronous double-layout pass on cold conversation switches.
     if (lastFloatingDockHeight === 0) {
       applyHeight(current.getBoundingClientRect().height);
+    } else {
+      setHeight((prev) => (prev > 0 ? prev : lastFloatingDockHeight));
     }
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
@@ -269,9 +283,35 @@ export function useFloatingDockHeight<T extends HTMLElement = HTMLElement>(
       const blockSize = entry.borderBoxSize?.[0]?.blockSize;
       applyHeight(blockSize ?? entry.contentRect.height);
     });
-    observer.observe(current);
+    observer.observe(current, { box: "border-box" });
     return () => observer.disconnect();
   }, [node, measureKey, applyHeight]);
+  // Passively re-measure the dock after a retained panel becomes visible again
+  // in case ResizeObserver skipped a callback across content-visibility: hidden.
+  React.useEffect(() => {
+    if (!historyStore) return;
+    let wasActive = Boolean(historyStore.getSnapshot().active);
+    let frame = 0;
+    const scheduleMeasure = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const current = nodeRef.current;
+        if (!current || !current.isConnected) return;
+        if (current.closest('[data-visible="false"], [inert]')) return;
+        applyHeight(current.getBoundingClientRect().height);
+      });
+    };
+    const unsubscribe = historyStore.subscribe(() => {
+      const nextActive = Boolean(historyStore.getSnapshot().active);
+      if (nextActive && !wasActive) scheduleMeasure();
+      wasActive = nextActive;
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      unsubscribe();
+    };
+  }, [historyStore, applyHeight]);
   React.useLayoutEffect(() => {
     if (lastSyncSeqRef.current === syncSeq) return;
     lastSyncSeqRef.current = syncSeq;
@@ -285,6 +325,7 @@ export function useFloatingDockHeight<T extends HTMLElement = HTMLElement>(
 export function MessageTimeline<Item>({
   items,
   itemKey,
+  messageId = itemKey,
   estimateItemSize,
   children,
   onLoadEarlier,
@@ -306,6 +347,8 @@ export function MessageTimeline<Item>({
 }: {
   items: readonly Item[];
   itemKey: (item: Item) => string;
+  /** Address used by unread, search and deep links when a row's render key differs. */
+  messageId?: (item: Item) => string;
   estimateItemSize?: (item: Item, index: number) => number;
   children: (item: Item, index: number) => React.ReactNode;
   onLoadEarlier?: () => void;
@@ -391,8 +434,8 @@ export function MessageTimeline<Item>({
   activeRef.current = active;
   const itemsRef = React.useRef(items);
   itemsRef.current = items;
-  const itemKeyRef = React.useRef(itemKey);
-  itemKeyRef.current = itemKey;
+  const messageIdRef = React.useRef(messageId);
+  messageIdRef.current = messageId;
   const windowRef = React.useRef({ anchor: historyAnchor, hasNewer: !!onLoadNewer });
   windowRef.current = { anchor: historyAnchor, hasNewer: !!onLoadNewer };
   const pendingReveal = React.useRef<{
@@ -403,6 +446,9 @@ export function MessageTimeline<Item>({
   } | null>(null);
   const preparedRevealRef = React.useRef<string | null>(null);
   const realignFrame = React.useRef<number | null>(null);
+  const reconcileFrameRef = React.useRef<number | null>(null);
+  const reconcileKeepAtEndRef = React.useRef(false);
+  const reconcileOnlyAtEndRef = React.useRef(false);
   const lastTotalSize = React.useRef(0);
   const lastWrittenScrollTop = React.useRef<number | null>(null);
   const lastObservedScrollTopRef = React.useRef<number | null>(null);
@@ -451,7 +497,7 @@ export function MessageTimeline<Item>({
   > | null>(null);
   const itemIndex = React.useCallback(
     (id: string) =>
-      itemsRef.current.findIndex((item) => itemKeyRef.current(item) === id),
+      itemsRef.current.findIndex((item) => messageIdRef.current(item) === id),
     [],
   );
   const recordScrollPosition = React.useCallback(
@@ -520,11 +566,25 @@ export function MessageTimeline<Item>({
     (index: number, align: ScrollAlign) => {
       const instance = listRef.current;
       if (!instance) return;
-      if (align === "start" && index === 0) {
+      // If the last unread reply fits above the dock, let its top margin
+      // shrink instead of leaving a few pixels and a misleading Latest button.
+      const fitsAtEnd =
+        align === "start" &&
+        rememberProgrammaticRef.current &&
+        !windowRef.current.hasNewer &&
+        index === instance.options.count - 1 &&
+        (instance.measurementsCache[index]?.size ?? Infinity) +
+          instance.options.paddingEnd <= (instance.scrollRect?.height ?? 0);
+      if (fitsAtEnd) {
+        instance.scrollToEnd({ behavior: "instant" });
+      } else if (align === "start" && index === 0) {
         instance.scrollToOffset(0, { behavior: "instant" });
       } else {
         instance.scrollToIndex(index, { align, behavior: "instant" });
       }
+      // The native scroll listener may have captured the pre-reveal position
+      // before React processes that same event. It is no longer a user scroll.
+      lastObservedScrollTopRef.current = null;
       const element = viewport.current;
       lastWrittenScrollTop.current = element?.scrollTop ?? null;
       if (activeRef.current && element && element.clientHeight) {
@@ -578,6 +638,73 @@ export function MessageTimeline<Item>({
   }, [itemIndex, scrollToTarget]);
   const scheduleRealignRef = React.useRef(scheduleRealign);
   scheduleRealignRef.current = scheduleRealign;
+  const cancelReconcileMountedRows = React.useCallback(() => {
+    if (reconcileFrameRef.current !== null) {
+      cancelAnimationFrame(reconcileFrameRef.current);
+      reconcileFrameRef.current = null;
+    }
+    reconcileKeepAtEndRef.current = false;
+    reconcileOnlyAtEndRef.current = false;
+  }, []);
+  const reconcileMountedRows = React.useCallback((keepAtEnd: boolean) => {
+    if (!activeRef.current) return false;
+    const el = viewport.current;
+    const instance = listRef.current;
+    if (!el || !instance || el.clientHeight <= 0) return false;
+    if (el.closest('[data-visible="false"], [inert]')) return false;
+    const container = el.firstElementChild;
+    if (!(container instanceof HTMLElement)) return false;
+    const wasAtEnd = atEndRef.current;
+    const changed = reconcileVirtualizerLayout(container, instance);
+    if (!changed) return false;
+    const distance = el.scrollHeight - el.clientHeight - el.scrollTop;
+    if (
+      keepAtEnd &&
+      wasAtEnd &&
+      !programmaticPositionRef.current &&
+      !pendingReveal.current &&
+      !preparedRevealRef.current &&
+      !windowRef.current.hasNewer
+    ) {
+      if (distance > 2) {
+        scrollToEndNowRef.current("instant");
+      }
+    } else if (distance > 2 && atEndRef.current) {
+      atEndRef.current = false;
+      setAtEnd(false);
+    }
+    return true;
+  }, []);
+  const scheduleReconcileMountedRows = React.useCallback(
+    (keepAtEnd: boolean, onlyAtPhysicalEnd = false) => {
+      if (keepAtEnd) reconcileKeepAtEndRef.current = true;
+      if (!onlyAtPhysicalEnd) {
+        reconcileOnlyAtEndRef.current = false;
+      } else if (reconcileFrameRef.current === null) {
+        reconcileOnlyAtEndRef.current = true;
+      }
+      if (reconcileFrameRef.current !== null) return;
+      reconcileFrameRef.current = requestAnimationFrame(() => {
+        reconcileFrameRef.current = null;
+        const shouldKeepAtEnd = reconcileKeepAtEndRef.current;
+        const onlyAtEnd = reconcileOnlyAtEndRef.current;
+        reconcileKeepAtEndRef.current = false;
+        reconcileOnlyAtEndRef.current = false;
+        if (onlyAtEnd) {
+          const el = viewport.current;
+          if (
+            !el ||
+            el.clientHeight <= 0 ||
+            el.scrollHeight - el.clientHeight - el.scrollTop > 4
+          ) {
+            return;
+          }
+        }
+        reconcileMountedRows(shouldKeepAtEnd);
+      });
+    },
+    [reconcileMountedRows],
+  );
   const observeViewportRect = React.useCallback(
     (
       instance: Virtualizer<HTMLDivElement, HTMLDivElement>,
@@ -685,47 +812,6 @@ export function MessageTimeline<Item>({
   );
   const getScrollElement = React.useCallback(() => viewport.current, []);
   const pendingMeasureTailKeyRef = React.useRef<string | null>(null);
-  const justMeasuredTailRef = React.useRef(false);
-  if (
-    initializedRef.current &&
-    wasActiveRef.current &&
-    active &&
-    tailKey &&
-    tailKey !== prevTailKeyRef.current &&
-    !windowRef.current.hasNewer
-  ) {
-    pendingMeasureTailKeyRef.current = tailKey;
-  } else if (!active || !tailKey) {
-    pendingMeasureTailKeyRef.current = null;
-  }
-  const measureRowElement = React.useCallback(
-    (
-      element: HTMLDivElement,
-      entry: ResizeObserverEntry | undefined,
-      instance: Virtualizer<HTMLDivElement, HTMLDivElement>,
-    ) => {
-      if (
-        !entry &&
-        pendingMeasureTailKeyRef.current !== null
-      ) {
-        const index = instance.indexFromElement(element);
-        const key = instance.options.getItemKey(index);
-        if (
-          !instance.itemSizeCache.has(key) &&
-          String(key) === pendingMeasureTailKeyRef.current
-        ) {
-          const measured = Math.round(element.getBoundingClientRect().height);
-          if (measured > 0) {
-            pendingMeasureTailKeyRef.current = null;
-            justMeasuredTailRef.current = true;
-            return measured;
-          }
-        }
-      }
-      return measureVisibleRowElement(element, entry, instance);
-    },
-    [],
-  );
   const paddingEnd = onLoadNewer ? 12 : (bottomInset > 0 ? 20 : 24) + bottomInset;
   const list = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: items.length,
@@ -733,7 +819,7 @@ export function MessageTimeline<Item>({
     getScrollElement,
     observeElementRect: observeViewportRect,
     observeElementOffset: observeViewportOffset,
-    measureElement: measureRowElement,
+    measureElement: measureVisibleRowElement,
     estimateSize,
     initialRect: lastMeasuredViewportRect,
     paddingStart,
@@ -782,6 +868,17 @@ export function MessageTimeline<Item>({
       ) {
         atEndRef.current = end;
         setAtEnd(end);
+        if (
+          end &&
+          initializedRef.current &&
+          lastHistoryIdRef.current === historyId &&
+          itemsRef.current.length > 0 &&
+          historyId &&
+          !windowRef.current.hasNewer
+        ) {
+          positions?.delete(historyId);
+          setResumedSaved(false);
+        }
         if (rememberProgrammaticRef.current && !end) {
           recordScrollPositionRef.current(
             instance.scrollOffset ?? 0,
@@ -934,6 +1031,7 @@ export function MessageTimeline<Item>({
       preparedRevealRef.current = null;
       list.cancelScroll();
       clearPendingReveal();
+      cancelReconcileMountedRows();
       return;
     }
     const current = currentStateRef.current;
@@ -1004,6 +1102,15 @@ export function MessageTimeline<Item>({
         rememberProgrammaticRef.current = false;
         lastWrittenScrollTop.current = null;
         setResumedSaved(true);
+      } else if (
+        reactivating &&
+        saved &&
+        atEndRef.current &&
+        historyId &&
+        !windowRef.current.hasNewer
+      ) {
+        positions?.delete(historyId);
+        saved = undefined;
       }
       // Passive post-layout safety net: on initial mount (where useVirtualizer
       // already scrolled to initialOffset and anchorTo="end" pins through
@@ -1017,13 +1124,14 @@ export function MessageTimeline<Item>({
       ) {
         const frameId = requestAnimationFrame(() => {
           const el = viewport.current;
+          if (!activeRef.current || !el || el.clientHeight <= 0) {
+            return;
+          }
+          reconcileMountedRows(true);
           if (
-            !activeRef.current ||
             (!atEndRef.current && !leftOnProgrammaticJump) ||
             pendingReveal.current ||
-            preparedRevealRef.current ||
-            !el ||
-            el.clientHeight <= 0
+            preparedRevealRef.current
           ) {
             return;
           }
@@ -1044,13 +1152,21 @@ export function MessageTimeline<Item>({
         });
         return () => cancelAnimationFrame(frameId);
       }
+      if (reactivating) {
+        scheduleReconcileMountedRows(
+          atEndRef.current && !windowRef.current.hasNewer,
+        );
+      }
       return;
     }
     const anchor =
       saved &&
       list.measurementsCache.find((item) => item.key === saved.item.key);
+    // Saved positions use the virtualizer's stable key, including pending sends.
     const savedIndex =
-      saved && !anchor ? itemIndex(String(saved.item.key)) : -1;
+      saved && !anchor
+        ? itemsRef.current.findIndex((_, i) => list.options.getItemKey(i) === saved.item.key)
+        : -1;
     if (saved && (anchor || savedIndex >= 0)) {
       programmaticPositionRef.current = false;
       rememberProgrammaticRef.current = false;
@@ -1078,8 +1194,10 @@ export function MessageTimeline<Item>({
       atEndRef.current = false;
       setAtEnd(false);
       setResumedSaved(true);
+      scheduleReconcileMountedRows(false);
     } else {
       scrollToEndNow("instant");
+      scheduleReconcileMountedRows(true);
     }
   }, [
     active,
@@ -1088,6 +1206,9 @@ export function MessageTimeline<Item>({
     list,
     itemIndex,
     clearPendingReveal,
+    cancelReconcileMountedRows,
+    reconcileMountedRows,
+    scheduleReconcileMountedRows,
     scrollToTarget,
     scrollToEndNow,
   ]);
@@ -1099,33 +1220,35 @@ export function MessageTimeline<Item>({
     lastScrollToEndSeqRef.current = scrollToEndSeq;
     const prevTail = prevTailKeyRef.current;
     prevTailKeyRef.current = tailKey;
-    if (!active || windowRef.current.hasNewer) return;
-    if (requestedScrollToEnd && scrollToEndSeq > 0) {
+    if (!active || windowRef.current.hasNewer) {
+      pendingMeasureTailKeyRef.current = null;
+      return;
+    }
+    const sent = requestedScrollToEnd && scrollToEndSeq > 0;
+    if (sent) {
       preparedRevealRef.current = null;
       clearPendingReveal();
+    }
+    if (!sent && (!atEndRef.current || pendingReveal.current)) {
+      pendingMeasureTailKeyRef.current = null;
+      return;
+    }
+    // A scroll in progress can defer the virtualizer's ref measurement. Size
+    // the newly mounted tail before paint so it never jumps from its estimate.
+    const appended = tailKey && tailKey !== prevTail && (sent || prevTail);
+    if (tailKey !== prevTail) {
+      pendingMeasureTailKeyRef.current = appended ? tailKey : null;
+    }
+    const pending = pendingMeasureTailKeyRef.current;
+    const row = pending ? list.elementsCache.get(pending) : undefined;
+    if (row?.isConnected) {
+      pendingMeasureTailKeyRef.current = null;
+      const height = Math.round(row.getBoundingClientRect().height);
+      if (height > 0) list.resizeItem(list.indexFromElement(row), height);
+    }
+    if (sent || appended || row?.isConnected) {
       scrollToEndNow("instant");
-      return;
     }
-    if (!tailKey || !prevTail || tailKey === prevTail || pendingReveal.current) {
-      return;
-    }
-    if (atEndRef.current) {
-      scrollToEndNow("instant");
-    }
-  }, [active, tailKey, scrollToEndSeq, clearPendingReveal, scrollToEndNow]);
-
-  React.useLayoutEffect(() => {
-    if (!justMeasuredTailRef.current) return;
-    justMeasuredTailRef.current = false;
-    if (
-      !active ||
-      !atEndRef.current ||
-      pendingReveal.current ||
-      windowRef.current.hasNewer
-    ) {
-      return;
-    }
-    scrollToEndNow("instant");
   });
 
   React.useLayoutEffect(() => {
@@ -1136,6 +1259,17 @@ export function MessageTimeline<Item>({
       tailContentSig,
     };
   }, [active, itemsSig, resolvedActivitySequence, tailContentSig]);
+
+  // Passively reconcile mounted row heights and container height once tail
+  // content or floating dock height settles (e.g. after a background-task
+  // auto-resume finishes streaming into an existing tail row).
+  React.useEffect(() => {
+    if (!active || itemsRef.current.length === 0) return;
+    const timer = window.setTimeout(() => {
+      scheduleReconcileMountedRows(true);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [active, itemsSig, tailContentSig, bottomInset, scheduleReconcileMountedRows]);
 
   React.useLayoutEffect(() => {
     const pending = pendingReveal.current;
@@ -1174,8 +1308,9 @@ export function MessageTimeline<Item>({
         cancelAnimationFrame(realignFrame.current);
         realignFrame.current = null;
       }
+      cancelReconcileMountedRows();
     },
-    [],
+    [cancelReconcileMountedRows],
   );
 
   const totalSize = list.getTotalSize();
@@ -1279,11 +1414,26 @@ export function MessageTimeline<Item>({
         aria-label={t("chat.conversation")}
         tabIndex={0}
         inert={inert}
-        onWheel={markManualInteraction}
+        onWheel={(event) => {
+          markManualInteraction();
+          if (event.deltaY > 0) {
+            scheduleReconcileMountedRows(false, true);
+          }
+        }}
         onTouchStart={markManualInteraction}
         onPointerDown={markManualInteraction}
         onKeyDown={(event) => {
-          if (scrollKeys.has(event.key)) markManualInteraction();
+          if (scrollKeys.has(event.key)) {
+            markManualInteraction();
+            if (
+              event.key === "ArrowDown" ||
+              event.key === "PageDown" ||
+              event.key === "End" ||
+              event.key === " "
+            ) {
+              scheduleReconcileMountedRows(false, true);
+            }
+          }
         }}
         onScroll={({ currentTarget }) => {
           if (!activeRef.current) return;
@@ -1373,12 +1523,12 @@ export function MessageTimeline<Item>({
           {rows.map((row) => (
             <TimelineRow
               key={row.key}
-              id={String(row.key)}
+              id={messageId(items[row.index])}
               index={row.index}
               measure={list.measureElement}
-            >
-              {children(items[row.index], row.index)}
-            </TimelineRow>
+              item={items[row.index]}
+              render={children}
+            />
           ))}
           {!items.length && empty}
         </div>

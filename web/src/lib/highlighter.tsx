@@ -14,6 +14,11 @@ const loadedLanguages = new Set<string>(["ansi"]);
 
 type LoadedLang = NonNullable<ReturnType<typeof getLanguage>>;
 
+type HighlightedBlock = {
+  lines: React.ReactNode[];
+  stateBeforeTail?: GrammarState;
+};
+
 export type CodeHighlighter = {
   highlight: (
     code: string,
@@ -22,16 +27,19 @@ export type CodeHighlighter = {
     lines: React.ReactNode[];
     state?: GrammarState;
   };
-  getCached: (code: string) => React.ReactNode[] | undefined;
-  highlightCached: (code: string) => React.ReactNode[];
+  getCached: (code: string) => HighlightedBlock | undefined;
+  highlightCached: (code: string, tailStart?: number) => HighlightedBlock;
 };
 
 const codeHighlighterCache = new Map<LoadedLang, CodeHighlighter>();
 const MAX_TOKEN_CACHE = 250;
 const MAX_CACHED_CODE_LENGTH = 24_000;
-const tokenLinesCache = new Map<string, React.ReactNode[]>();
+// Multiline snippets can retain thousands of token elements each.
+const MAX_TOTAL_CODE_LENGTH = 256_000;
+const tokenLinesCache = new Map<string, HighlightedBlock>();
+let cachedCodeLength = 0;
 
-function getCachedTokenLines(key: string): React.ReactNode[] | undefined {
+function getCachedTokenLines(key: string): HighlightedBlock | undefined {
   const hit = tokenLinesCache.get(key);
   if (!hit) return undefined;
   // Refresh LRU order.
@@ -40,12 +48,18 @@ function getCachedTokenLines(key: string): React.ReactNode[] | undefined {
   return hit;
 }
 
-function setCachedTokenLines(key: string, lines: React.ReactNode[]) {
-  if (tokenLinesCache.size >= MAX_TOKEN_CACHE) {
+function setCachedTokenLines(key: string, block: HighlightedBlock) {
+  while (
+    tokenLinesCache.size >= MAX_TOKEN_CACHE ||
+    cachedCodeLength + key.length > MAX_TOTAL_CODE_LENGTH
+  ) {
     const oldest = tokenLinesCache.keys().next().value;
-    if (oldest !== undefined) tokenLinesCache.delete(oldest);
+    if (oldest === undefined) break;
+    cachedCodeLength -= oldest.length;
+    tokenLinesCache.delete(oldest);
   }
-  tokenLinesCache.set(key, lines);
+  cachedCodeLength += key.length;
+  tokenLinesCache.set(key, block);
 }
 
 function buildCodeHighlighter(
@@ -95,16 +109,24 @@ function buildCodeHighlighter(
       }
       return undefined;
     },
-    highlightCached(code: string) {
-      if (code.length <= MAX_CACHED_CODE_LENGTH) {
-        const cacheKey = `${lang}\0${code}`;
-        const cached = getCachedTokenLines(cacheKey);
-        if (cached) return cached;
-        const lines = instance.highlight(code).lines;
-        setCachedTokenLines(cacheKey, lines);
-        return lines;
+    highlightCached(code, tailStart = 0) {
+      const cached = instance.getCached(code);
+      if (cached) return cached;
+      let block: HighlightedBlock;
+      if (tailStart > 0) {
+        const completed = instance.highlight(code.slice(0, tailStart - 1));
+        const tail = instance.highlight(code.slice(tailStart), completed.state);
+        block = {
+          lines: [...completed.lines, tail.lines[0]],
+          stateBeforeTail: completed.state,
+        };
+      } else {
+        block = { lines: instance.highlight(code).lines };
       }
-      return instance.highlight(code).lines;
+      if (code.length <= MAX_CACHED_CODE_LENGTH) {
+        setCachedTokenLines(`${lang}\0${code}`, block);
+      }
+      return block;
     },
   };
   codeHighlighterCache.set(lang, instance);

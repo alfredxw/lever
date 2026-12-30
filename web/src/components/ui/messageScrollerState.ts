@@ -251,3 +251,133 @@ export function messagePositionKeyForRemovedQuery(
   }
   return undefined;
 }
+
+export type VirtualizerRowElementLike = {
+  hasAttribute: (name: string) => boolean;
+  getBoundingClientRect: () => { height: number };
+  style: { top: string };
+};
+
+export type VirtualizerContainerLike<Row extends VirtualizerRowElementLike> = {
+  children: Iterable<Row | unknown>;
+  style: { height: string };
+};
+
+export type VirtualizerDomSyncTarget<
+  Row extends VirtualizerRowElementLike = HTMLDivElement,
+  K = string | number | bigint,
+> = {
+  options: {
+    count: number;
+    scrollMargin: number;
+    getItemKey: (index: number) => K;
+  };
+  elementsCache: Map<K, Row>;
+  itemSizeCache: Map<K, number>;
+  measurementsCache: ReadonlyArray<
+    { start: number; size: number } | undefined
+  >;
+  getVirtualItems: () => ReadonlyArray<{
+    index: number;
+    key: K;
+    start: number;
+    size: number;
+  }>;
+  indexFromElement: (node: Row) => number;
+  measureElement: (node: Row | null) => void;
+  resizeItem: (index: number, size: number) => void;
+  getTotalSize: () => number;
+};
+
+function isVirtualizerRowElement<Row extends VirtualizerRowElementLike>(
+  child: unknown,
+): child is Row {
+  return (
+    typeof child === "object" &&
+    child !== null &&
+    "hasAttribute" in child &&
+    typeof (child as VirtualizerRowElementLike).hasAttribute === "function" &&
+    (child as VirtualizerRowElementLike).hasAttribute("data-index")
+  );
+}
+
+/**
+ * Reconciles mounted virtualizer rows and container height against actual DOM
+ * geometry after visibility transitions, in-place tail growth, or downward
+ * scroll attempts at the bottom. Reads all row heights before writing so a
+ * mismatch never causes interleaved read/write layout thrashing.
+ */
+export function reconcileVirtualizerLayout<
+  Row extends VirtualizerRowElementLike,
+  K = string | number | bigint,
+>(
+  container: VirtualizerContainerLike<Row>,
+  instance: VirtualizerDomSyncTarget<Row, K>,
+): boolean {
+  const count = instance.options.count;
+  if (count <= 0) return false;
+
+  const mounted: Array<{
+    node: Row;
+    index: number;
+    key: K;
+    measured: number;
+    reattach: boolean;
+    staleSize: boolean;
+  }> = [];
+
+  for (const child of container.children) {
+    if (!isVirtualizerRowElement<Row>(child)) continue;
+    const index = instance.indexFromElement(child);
+    if (index < 0 || index >= count) continue;
+    const key = instance.options.getItemKey(index);
+    const measured = Math.round(child.getBoundingClientRect().height);
+    if (measured <= 0) continue;
+    const reattach = instance.elementsCache.get(key) !== child;
+    const cached =
+      instance.itemSizeCache.get(key) ??
+      instance.measurementsCache[index]?.size;
+    const staleSize = cached === undefined || Math.abs(measured - cached) > 1;
+    mounted.push({ node: child, index, key, measured, reattach, staleSize });
+  }
+
+  let changed = false;
+  for (const { node, index, measured, reattach, staleSize } of mounted) {
+    if (reattach) {
+      instance.measureElement(node);
+      changed = true;
+    }
+    if (staleSize) {
+      instance.resizeItem(index, measured);
+      changed = true;
+    }
+  }
+
+  const expectedTotal = instance.getTotalSize();
+  const currentHeight = Number.parseFloat(container.style.height);
+  if (
+    expectedTotal > 0 &&
+    (!Number.isFinite(currentHeight) ||
+      Math.abs(currentHeight - expectedTotal) > 1)
+  ) {
+    container.style.height = `${expectedTotal}px`;
+    changed = true;
+  }
+
+  const scrollMargin = instance.options.scrollMargin;
+  for (const item of instance.getVirtualItems()) {
+    const node = instance.elementsCache.get(item.key);
+    if (!node) continue;
+    const expectedTop = item.start - scrollMargin;
+    const currentTop = Number.parseFloat(node.style.top);
+    if (
+      !Number.isFinite(currentTop) ||
+      Math.abs(currentTop - expectedTop) > 1
+    ) {
+      node.style.top = `${expectedTop}px`;
+      changed = true;
+    }
+  }
+
+  return changed;
+}

@@ -8,7 +8,6 @@ import {
   CodeBlockContent,
   CodeBlockCopyButton,
   CodeBlockHeader,
-  CodeBlockLine,
   CodeBlockTitle,
 } from "@/components/ui/code-block";
 import { Toggle } from "@/components/ui/toggle";
@@ -70,11 +69,12 @@ export const CodeSnippet = memo(function CodeSnippet({
           />
         </CodeBlockActions>
       </CodeBlockHeader>
-      <CodeBlockContent lineNumbers wrap={wrap} className="max-h-80">
-        {lines.map((line, index) => (
-          <CodeBlockLine key={index}>{line}</CodeBlockLine>
-        ))}
-      </CodeBlockContent>
+      <CodeBlockContent
+        lines={lines}
+        lineNumbers
+        wrap={wrap}
+        className="max-h-80"
+      />
     </CodeBlock>
   );
 });

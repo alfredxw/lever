@@ -317,7 +317,11 @@ async function summarize(page: Page, span: Span) {
 test("streaming responsiveness benchmark", async ({ page, browserName }) => {
   const { url, scope } = fixtureContext();
   await page.addInitScript(instrument);
-  await page.goto(url);
+  // Navigation may complete before the app exchanges the fixture pairing token.
+  await Promise.all([
+    page.waitForResponse((res) => res.url().endsWith("/api/pair") && res.ok()),
+    page.goto(url),
+  ]);
 
   const agentResponse = await page.request.post("/api/agents", {
     data: {

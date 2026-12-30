@@ -15,6 +15,31 @@ function fixtureContext() {
   };
 }
 
+// A canonical main conversation is opened from its Agent, while other
+// sessions open as previews. Use two Agents to switch the actual main pane.
+async function seedMainChats(page: Page, agent: Agent) {
+  const response = await page.request.post("/api/agents", {
+    data: { name: `${agent.name} B`, profile: agent.profile },
+  });
+  expect(response.ok()).toBe(true);
+  const agentB = (await response.json()) as Agent;
+  const createChat = async (owner: Agent) => {
+    const res = await page.request.post("/api/chats", {
+      data: { agentId: owner.id, title: owner.name },
+    });
+    expect(res.ok()).toBe(true);
+    return (await res.json()) as { id: string };
+  };
+  const row = (owner: Agent) =>
+    page.locator(`#agent-sidebar [data-agent-id="${owner.id}"] .agent-select`);
+  return {
+    chatA: await createChat(agent),
+    chatB: await createChat(agentB),
+    chatARow: row(agent),
+    chatBRow: row(agentB),
+  };
+}
+
 async function waitRunCompleted(
   page: Page,
   sessionId: string,
@@ -41,6 +66,9 @@ async function expectAlignedAtStartOfRun(panel: Locator, runId: string) {
   const viewport = panel.locator(".chat-scroll");
   const run = panel.locator(`[data-run-id="${runId}"]`);
   await expect(run).toBeVisible();
+  // Search and unread reveals address the server run even if the virtual
+  // row keeps its optimistic command key through confirmation.
+  await expect(panel.locator(`[data-message-id="${runId}"]`)).toBeVisible();
   await expect(
     panel.getByRole("button", { name: "回到最新消息", exact: true }),
   ).toBeVisible();
@@ -94,6 +122,7 @@ test("opening unread Chats and Topics lands at the start of the first unread mes
   const { url, scope } = fixtureContext();
   await page.setViewportSize({ width: 1360, height: 760 });
   await page.goto(url);
+  await page.waitForURL((location) => !location.hash);
 
   // Long agent instructions make fakeruntime echo a tall (~2400px) reply for
   // even a one-line user prompt.
@@ -120,15 +149,7 @@ test("opening unread Chats and Topics lands at the start of the first unread mes
   expect(agentResponse.ok()).toBe(true);
   const agent = (await agentResponse.json()) as Agent;
 
-  const createChat = async (title: string) => {
-    const res = await page.request.post("/api/chats", {
-      data: { agentId: agent.id, title },
-    });
-    expect(res.ok()).toBe(true);
-    return (await res.json()) as { id: string };
-  };
-  const chatA = await createChat("未读主会话 A");
-  const chatB = await createChat("中转会话 B");
+  const { chatA, chatB, chatARow, chatBRow } = await seedMainChats(page, agent);
 
   const postAndWait = async (
     chatId: string,
@@ -162,15 +183,6 @@ test("opening unread Chats and Topics lands at the start of the first unread mes
     await agentGroup.getByRole("button").first().click();
   }
 
-  const chatARow = sidebar.locator(`[data-session-id="${turn1.sessionId}"]`);
-  const overview = (await (
-    await page.request.get("/api/overview")
-  ).json()) as Overview;
-  const chatBMain = overview.conversations.find(
-    (c) => c.chatId === chatB.id && c.kind === "main",
-  )!;
-  const chatBRow = sidebar.locator(`[data-session-id="${chatBMain.id}"]`);
-
   // Open Chat A once so turn 1 is marked read, then switch to Chat B.
   await chatARow.click();
   const chatAPanel = page.locator(
@@ -182,9 +194,7 @@ test("opening unread Chats and Topics lands at the start of the first unread mes
   await expect(chatARow.locator(".agent-unread")).toHaveCount(0);
 
   await chatBRow.click();
-  await expect(
-    chatAPanel.locator(`[data-run-id="${turn1.id}"]`),
-  ).toHaveCount(0);
+  await expect(chatAPanel.locator(`[data-run-id="${turn1.id}"]`)).toBeHidden();
 
   // 1. Single long unread reply arrives in background retained Chat A.
   const turn2 = await postAndWait(chatA.id, "main", "第二轮超长未读问题");
@@ -221,6 +231,9 @@ test("opening unread Chats and Topics lands at the start of the first unread mes
   await chatBRow.click();
   const topicRoot = await postAndWait(chatA.id, "topic", "未读长回复话题");
   const topicRow = sidebar.locator(`[data-session-id="${topicRoot.sessionId}"]`);
+  if ((await agentGroup.getAttribute("aria-expanded")) === "false") {
+    await agentGroup.locator(".agent-activity-toggle").click();
+  }
   await expect(topicRow.locator(".agent-unread")).toBeVisible();
 
   await topicRow.click();
@@ -319,6 +332,7 @@ test("opening an unread conversation with a short reply keeps the bottom natural
   const { url, scope } = fixtureContext();
   await page.setViewportSize({ width: 1360, height: 760 });
   await page.goto(url);
+  await page.waitForURL((location) => !location.hash);
 
   const agentResponse = await page.request.post("/api/agents", {
     data: {
@@ -337,15 +351,7 @@ test("opening an unread conversation with a short reply keeps the bottom natural
   expect(agentResponse.ok()).toBe(true);
   const agent = (await agentResponse.json()) as Agent;
 
-  const createChat = async (title: string) => {
-    const res = await page.request.post("/api/chats", {
-      data: { agentId: agent.id, title },
-    });
-    expect(res.ok()).toBe(true);
-    return (await res.json()) as { id: string };
-  };
-  const chatA = await createChat("短回复会话 A");
-  const chatB = await createChat("短回复中转 B");
+  const { chatA, chatB, chatARow, chatBRow } = await seedMainChats(page, agent);
 
   const postAndWait = async (chatId: string, text: string): Promise<Run> => {
     const res = await page.request.post("/api/messages", {
@@ -365,21 +371,12 @@ test("opening an unread conversation with a short reply keeps the bottom natural
   const filler = Array.from({ length: 10 }, (_, i) => `历史段落 ${i + 1}`).join(
     "\n\n",
   );
-  let lastRead!: Run;
   for (let i = 1; i <= 4; i++) {
-    lastRead = await postAndWait(chatA.id, `历史消息 ${i}\n\n${filler}`);
+    await postAndWait(chatA.id, `历史消息 ${i}\n\n${filler}`);
   }
-  const chatBRun = await postAndWait(chatB.id, "中转消息");
+  await postAndWait(chatB.id, "中转消息");
 
   await page.reload();
-  const sidebar = page.locator("#agent-sidebar");
-  const agentGroup = sidebar.locator(`[data-agent-id="${agent.id}"]`);
-  await expect(agentGroup).toBeVisible();
-  if ((await agentGroup.getAttribute("aria-expanded")) === "false") {
-    await agentGroup.getByRole("button").first().click();
-  }
-  const chatARow = sidebar.locator(`[data-session-id="${lastRead.sessionId}"]`);
-  const chatBRow = sidebar.locator(`[data-session-id="${chatBRun.sessionId}"]`);
   await chatARow.click();
   const chatAPanel = page.locator(
     `[id="panel-${encodeURIComponent(`chats:${agent.id}`)}"]`,
@@ -416,6 +413,7 @@ test("reopening a Topic whose newly completed reply was already read elsewhere d
   const { url, scope } = fixtureContext();
   await page.setViewportSize({ width: 1360, height: 760 });
   await page.goto(url);
+  await page.waitForURL((location) => !location.hash);
 
   const longInstructions = Array.from(
     { length: 40 },
@@ -575,6 +573,7 @@ test("switching back to an already-read Topic lands at the bottom after untouche
   const { url, scope } = fixtureContext();
   await page.setViewportSize({ width: 1360, height: 760 });
   await page.goto(url);
+  await page.waitForURL((location) => !location.hash);
 
   const longInstructions = Array.from(
     { length: 34 },
@@ -760,4 +759,75 @@ test("switching back to an already-read Topic lands at the bottom after untouche
   await expect(
     panelA.getByRole("button", { name: "回到最新消息", exact: true }),
   ).toHaveCount(0);
+
+  // 5. If container inline height ever falls behind the tail row (trapping the
+  //    tail message behind the floating composer while scrollTop is stuck at
+  //    the bottom), wheeling downward reconciles the height without a reload.
+  const measureTail = () =>
+    panelA.evaluate((root) => {
+      const vp = root.querySelector<HTMLElement>(".chat-scroll")!;
+      const conv = vp.querySelector<HTMLElement>(".conversation")!;
+      const rows = Array.from(
+        conv.querySelectorAll<HTMLElement>(":scope > [data-index]"),
+      );
+      const last = rows.at(-1);
+      const dock = root.querySelector<HTMLElement>(
+        ".topic-composer-wrap .composer",
+      );
+      if (!last || !dock) return null;
+      return {
+        convHeight: Number.parseFloat(conv.style.height) || 0,
+        tailGapAboveComposer: Math.round(
+          dock.getBoundingClientRect().top - last.getBoundingClientRect().bottom,
+        ),
+      };
+    });
+
+  await expect
+    .poll(async () => (await measureTail())?.tailGapAboveComposer ?? -999)
+    .toBeGreaterThanOrEqual(8);
+  const healthyTail = (await measureTail())!;
+
+  await panelA.evaluate((root) => {
+    const vp = root.querySelector<HTMLElement>(".chat-scroll")!;
+    const conv = vp.querySelector<HTMLElement>(".conversation")!;
+    const current = Number.parseFloat(conv.style.height) || 0;
+    conv.style.height = `${Math.max(0, current - 260)}px`;
+    vp.scrollTop = vp.scrollHeight;
+  });
+  expect((await measureTail())!.tailGapAboveComposer).toBeLessThan(0);
+
+  const vpBox = await panelA.locator(".chat-scroll").boundingBox();
+  expect(vpBox).not.toBeNull();
+  await page.mouse.move(vpBox!.x + vpBox!.width / 2, vpBox!.y + vpBox!.height / 2);
+  await page.mouse.wheel(0, 240);
+
+  await expect
+    .poll(async () => (await measureTail())?.convHeight ?? 0)
+    .toBeGreaterThanOrEqual(healthyTail.convHeight - 2);
+
+  await panelA.locator(".chat-scroll").evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  await expect
+    .poll(async () => (await measureTail())?.tailGapAboveComposer ?? -999)
+    .toBeGreaterThanOrEqual(8);
+
+  // 6. Switching away to another retained tab and back also reconciles any
+  //    stale container height automatically on reactivation.
+  await rowB.click();
+  await expect(panelA).toHaveAttribute("data-visible", "false");
+  await panelA.evaluate((root) => {
+    const conv = root.querySelector<HTMLElement>(".chat-scroll .conversation")!;
+    const current = Number.parseFloat(conv.style.height) || 0;
+    conv.style.height = `${Math.max(0, current - 260)}px`;
+  });
+  await rowA.click();
+  await expect(panelA).toHaveAttribute("data-visible", "true");
+  await expect
+    .poll(async () => (await measureTail())?.convHeight ?? 0)
+    .toBeGreaterThanOrEqual(healthyTail.convHeight - 2);
+  await expect
+    .poll(async () => (await measureTail())?.tailGapAboveComposer ?? -999)
+    .toBeGreaterThanOrEqual(8);
 });

@@ -333,7 +333,9 @@ export const ChatMarkdown = memo(function ChatMarkdown({
       ),
     };
   }, [endpoint, files]);
-  const needsRawHtml = markdown.includes("<");
+  // Keep Streamdown's raw plugin for possible HTML. Comparisons and
+  // generic arguments like "Map<string, number>" do not start HTML tags.
+  const needsRawHtml = /<(?:[a-zA-Z][a-zA-Z0-9-]*(?:[\s/>]|$)|[!?/])/.test(markdown);
   const hasCitations = activeCitations.length > 0;
   const activeRehypePlugins = needsRawHtml
     ? hasCitations

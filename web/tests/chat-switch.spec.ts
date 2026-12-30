@@ -8,9 +8,9 @@ import type {
   Run,
   Session,
 } from "../src/api/types.gen";
+import { retainedConversationCount } from "../src/components/workbench/useRecentConversations";
 
 const standardTurns = 52;
-const retainedConversationCount = 12;
 const timestamp = "2026-01-15T12:00:00Z";
 const selection = { provider: "codex", model: "", effort: "", fast: false };
 const reply = [
@@ -40,10 +40,12 @@ async function seedChats(
     sidebar,
     mixedHistory,
     pageSize,
+    hasCanonicalChat = true,
   }: {
     sidebar?: "all" | "recent";
     mixedHistory?: boolean;
     pageSize?: number;
+    hasCanonicalChat?: boolean;
   } = {},
 ) {
   const { url, scope } = JSON.parse(
@@ -69,11 +71,13 @@ async function seedChats(
     createdAt: timestamp,
     updatedAt: timestamp,
   };
-  const chats: Chat[] = Array.from({ length: chatCount }, (_, index) => ({
+  // The canonical main chat opens in the hub and has no sidebar preview row.
+  const count = sidebar && hasCanonicalChat ? chatCount + 1 : chatCount;
+  const chats: Chat[] = Array.from({ length: count }, (_, index) => ({
     id: `benchmark-chat-${index}`,
     agentId: agent.id,
     title: `Chat ${index + 1}`,
-    source: "local",
+    source: sidebar && hasCanonicalChat && index === 0 ? "user" : "local",
     createdAt: timestamp,
     updatedAt: timestamp,
   }));
@@ -91,6 +95,7 @@ async function seedChats(
           preview: "The workspace is ready.",
           messageAt: timestamp,
           unreadSequence: 1,
+          readSequence: hasCanonicalChat ? 0 : 1,
         }))
       : [],
     runs: [],
@@ -104,9 +109,15 @@ async function seedChats(
   await page.route((url) => url.pathname === "/api/overview", (route) =>
     route.fulfill({ json: overview }),
   );
-  await page.route(/\/api\/chats\/benchmark-chat-\d+(\?|$)/, (route) => {
+  // Sidebar previews open the session in a second pane alongside the main chat.
+  const historyRoute =
+    /\/api\/(?:chats\/benchmark-chat-\d+|sessions\/benchmark-chat-\d+-main(?:\/runs)?)(?:\?|$)/;
+  await page.route(historyRoute, (route) => {
     const url = new URL(route.request().url());
-    const chat = chats.find((item) => url.pathname.endsWith(`/${item.id}`))!;
+    const [, , resource, id, subpath] = url.pathname.split("/");
+    const sessionRequest = resource === "sessions";
+    const chatId = id.replace(/-main$/, "");
+    const chat = chats.find((item) => item.id === chatId)!;
     const session: Session = {
       id: `${chat.id}-main`,
       agentId: agent.id,
@@ -119,7 +130,9 @@ async function seedChats(
       createdAt: timestamp,
     };
     const limit = pageSize ?? Number(url.searchParams.get("limit") ?? 40);
-    const before = Number(url.searchParams.get("before")) || turnsPerChat + 1;
+    const before = sessionRequest && !subpath
+      ? 2
+      : Number(url.searchParams.get("before")) || turnsPerChat + 1;
     const first = Math.max(1, before - limit);
     const runs: Run[] = Array.from({ length: before - first }, (_, index) => {
       const sequence = first + index;
@@ -153,6 +166,13 @@ async function seedChats(
         finishedAt: timestamp,
       };
     });
+    if (sessionRequest) {
+      return route.fulfill({
+        json: subpath
+          ? { runs, requests: [], cursor: overview.cursor, nextBefore: first > 1 ? first : 0 }
+          : { session, root: runs[0] },
+      });
+    }
     const view: ChatView = {
       chat,
       sessions: [
@@ -199,7 +219,16 @@ async function seedChats(
         "lever:workspaces",
         JSON.stringify({
           [agentId]: {
-            tabs: chats.map(({ id, title }) => ({ id, title, kind: "chat" })),
+            tabs: [
+              {
+                id: `chats:${agentId}`,
+                title: "对话",
+                kind: "chats",
+                chatMode: "chat",
+                chatId: chats[0].id,
+              },
+              ...chats.map(({ id, title }) => ({ id, title, kind: "chat" })),
+            ],
             selected: chats[0].id,
           },
         }),
@@ -211,13 +240,16 @@ async function seedChats(
   return chats;
 }
 
+const previewTabId = (chat: Chat) => encodeURIComponent(`topic:${chat.id}-main`);
+
 async function switchChat(
   page: Page,
   chat: Chat,
   turnsPerChat = standardTurns,
-  trigger = page.locator(`#tab-${chat.id}`),
+  trigger?: Locator,
 ) {
-  const measurement = await trigger.evaluateHandle(
+  const button = trigger ?? page.locator(`#tab-${chat.id}`);
+  const measurement = await button.evaluateHandle(
     (button, { id, newest }) => {
       const duration = new Promise<number>((resolve, reject) => {
         button.addEventListener(
@@ -266,10 +298,13 @@ async function switchChat(
       });
       return { duration };
     },
-    { id: chat.id, newest: `${chat.id}-${turnsPerChat}` },
+    {
+      id: trigger ? previewTabId(chat) : chat.id,
+      newest: `${chat.id}-${turnsPerChat}`,
+    },
   );
   try {
-    await trigger.click();
+    await button.click();
     return await measurement.evaluate(({ duration }) => duration);
   } finally {
     await measurement.dispose();
@@ -321,6 +356,7 @@ async function loadHistory(panel: Locator, chat: Chat, turns: number) {
       `[data-run-id="${chat.id}-${turns - loaded + 1}"]`,
     );
     await viewport.evaluate((node) => {
+      node.dispatchEvent(new WheelEvent("wheel", { deltaY: -500, bubbles: true }));
       node.scrollTop = 0;
     });
     await expect(anchor).toHaveAttribute(
@@ -716,6 +752,56 @@ test("Recent reuses its scan and refreshes after returning to stale data", async
   await expect.poll(() => scans).toBe(initialScans + 1);
 });
 
+test("a main-session preview does not rewind the companion Chat to the first loaded turn", async ({
+  page,
+}) => {
+  const [, chat] = await seedChats(page, 3, 24, {
+    sidebar: "all",
+    hasCanonicalChat: false,
+    pageSize: 12,
+  });
+  const row = page.locator(`#agent-sidebar button[data-session-id="${chat.id}-main"]`);
+  await row.click();
+  const parent = page.locator('.tab-panel[data-visible="true"] .chat-panel');
+  const preview = page.locator(`[id="panel-${previewTabId(chat)}"]`);
+  const last = `[data-run-id="${chat.id}-24"]`;
+  await expect(preview.locator(last)).toBeInViewport();
+  await expect(parent.locator(last)).toBeInViewport();
+  // The companion reveal runs after the first paint and can realign for 450 ms.
+  await page.waitForTimeout(550);
+  await expect(parent.locator(last)).toBeInViewport();
+  await expect(preview.locator(last)).toBeInViewport();
+});
+
+test("sidebar restores its original order when two preview drafts are cleared", async ({
+  page,
+}) => {
+  const [, first, second] = await seedChats(page, 4, 3, { sidebar: "all" });
+  const row = (chat: Chat) =>
+    page.locator(`#agent-sidebar button[data-session-id="${chat.id}-main"]`);
+  const editor = (chat: Chat) =>
+    page.locator(`[id="panel-${previewTabId(chat)}"] .prompt-editor`);
+  const order = () =>
+    page.locator("#agent-sidebar [data-session-id]").evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute("data-session-id")),
+    );
+  await expect(row(first)).toBeVisible();
+  const original = await order();
+  for (const chat of [first, second]) {
+    await row(chat).click();
+    await editor(chat).fill(`草稿 ${chat.title}`);
+    await expect(row(chat)).toHaveAttribute("data-draft", "true");
+  }
+  await expect(row(first)).toHaveAttribute("data-draft", "true");
+  for (const chat of [first, second]) {
+    await row(chat).click();
+    await expect(editor(chat)).toContainText(`草稿 ${chat.title}`);
+    await editor(chat).fill("");
+    await expect(row(chat)).not.toHaveAttribute("data-draft", "true");
+  }
+  await expect.poll(order).toEqual(original);
+});
+
 test("switches populated sidebar views without losing the reading position", async ({
   page,
   browserName,
@@ -732,7 +818,8 @@ test("switches populated sidebar views without losing the reading position", asy
   });
   expect(position).toBeGreaterThan(0);
   await recent.click();
-  await expect(list.locator("[data-session-id]")).toHaveCount(600);
+  // Recent includes the main conversation as well as the 600 preview rows.
+  await expect(list.locator("[data-session-id]")).toHaveCount(chats.length);
   const timings: number[] = [];
   for (let pass = 0; pass < 4; pass++) {
     for (const tab of [all, recent]) {
@@ -815,7 +902,8 @@ for (const sidebar of ["all", "recent"] as const) {
     const chats = await seedChats(page, 600, turns, { sidebar });
     const row = (chat: Chat) =>
       page.locator(`#agent-sidebar button[data-session-id="${chat.id}-main"]`);
-    const panel = (chat: Chat) => page.locator(`#panel-${chat.id}`);
+    const panel = (chat: Chat) =>
+      page.locator(`[id="panel-${previewTabId(chat)}"]`);
     const recent = chats.slice(
       retainedConversationCount - 2,
       retainedConversationCount + 2,
@@ -825,9 +913,10 @@ for (const sidebar of ["all", "recent"] as const) {
       if (!recent.includes(chat)) continue;
       await loadHistory(panel(chat), chat, turns);
     }
-    await expect(page.locator(".tab-strip [role=tab]")).toHaveCount(1);
-    await expect(page.locator(".chat-panel")).toHaveCount(
-      retainedConversationCount,
+    await expect(page.locator(".tab-strip [role=tab]")).toHaveCount(2);
+    await expect(page.locator(".chat-panel")).toHaveCount(1);
+    await expect(page.locator(".topic-conversation")).toHaveCount(
+      retainedConversationCount - 1,
     );
     await expect(panel(chats[0])).toHaveCount(0);
     const warm: number[] = [];
@@ -845,9 +934,11 @@ for (const sidebar of ["all", "recent"] as const) {
     await row(recent[0]).click();
     await row(current).click();
     await expectReadingPosition();
-    await page.locator(`#tab-${current.id}`).hover();
-    await page.locator(".workspace-tab.selected .tab-close").click();
-    await expect(page.locator(".chat-panel")).toHaveCount(0);
+    await page.locator(`[id="tab-${previewTabId(current)}"]`).hover();
+    await page.getByRole("button", { name: `关闭 ${current.title}`, exact: true }).click();
+    await expect(panel(current)).toHaveCount(0);
+    await expect(page.locator('.tab-panel[data-visible="true"] .topic-conversation')).toHaveCount(0);
+    await expect(page.locator('.tab-panel[data-visible="true"] .chat-panel')).toHaveCount(1);
     const oldest = chats.at(-1)!;
     await row(oldest).focus();
     await row(oldest).press("Enter");

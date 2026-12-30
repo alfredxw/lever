@@ -31,6 +31,7 @@
     "@plait-board/react-text": "0.4.0-0",
     "@plait/core": "^0.89.2",
     "@shadcn/react": "^0.3.1",
+    "@shikijs/langs-precompiled": "4.6.0",
     "@streamdown/cjk": "1.0.4",
     "@streamdown/math": "1.0.4",
     "@tanstack/react-query": "5.100.10",

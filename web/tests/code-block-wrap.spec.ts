@@ -135,6 +135,11 @@ test("message code blocks toggle word wrap independently without focus rings", a
   await expect(firstPre).not.toHaveAttribute("data-wrap");
 
   const secondLine = firstBlock.locator('[data-slot="code-block-line"]').nth(1);
+  const lineNumber = (line: Element) =>
+    getComputedStyle(line, "::before").content.split(" / ")[0];
+  expect(await secondLine.evaluate(lineNumber)).toBe('"2"');
+  const nextFirstLine = secondBlock.locator('[data-slot="code-block-line"]').first();
+  expect(await nextFirstLine.evaluate(lineNumber)).toBe('"1"');
   const initialMetrics = await firstPre.evaluate((el) => ({
     scrollWidth: el.scrollWidth,
     clientWidth: el.clientWidth,
@@ -163,6 +168,19 @@ test("message code blocks toggle word wrap independently without focus rings", a
     wrappedMetrics.clientWidth + 1,
   );
   expect(wrappedLineHeight).toBeGreaterThan(initialLineHeight * 1.5);
+  // Soft wraps keep the same line number, outside the selectable source.
+  expect(await secondLine.evaluate(lineNumber)).toBe('"2"');
+  const selected = await secondLine.evaluate((line) => {
+    const range = document.createRange();
+    range.selectNodeContents(line);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const text = selection.toString();
+    selection.removeAllRanges();
+    return text;
+  });
+  expect(selected).toBe(payload.split("\n")[2]);
 
   // Dark theme keeps active wrap icon in foreground color matching the header title.
   const lightTitleColor = await firstBlock
