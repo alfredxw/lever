@@ -99,6 +99,17 @@ func (a *App) ApplyPeer(ctx context.Context, scope model.SharedScope, i p.Intent
 		if len(i.References) > 0 {
 			in.References = make([]model.Reference, 0, len(i.References))
 			for _, ref := range i.References {
+				var sec *model.SecretReference
+				if ref.Secret != nil {
+					sec = &model.SecretReference{
+						ID:        ref.Secret.ID,
+						Source:    ref.Secret.Source,
+						Hint:      ref.Secret.Hint,
+						Provider:  ref.Secret.Provider,
+						ExpiresAt: ref.Secret.ExpiresAt,
+						Revoked:   ref.Secret.Revoked,
+					}
+				}
 				in.References = append(in.References, model.Reference{
 					Kind:         ref.Kind,
 					Name:         ref.Name,
@@ -109,6 +120,7 @@ func (a *App) ApplyPeer(ctx context.Context, scope model.SharedScope, i p.Intent
 					Provider:     ref.Provider,
 					Description:  ref.Description,
 					ArgumentHint: ref.ArgumentHint,
+					Secret:       sec,
 					Start:        ref.Start,
 					End:          ref.End,
 				})

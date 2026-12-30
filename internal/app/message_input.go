@@ -182,6 +182,10 @@ func (a *App) validateReferences(ctx context.Context, q store.Queryer, reference
 			if !allowed {
 				return invalid("Referenced file is outside this session's scope")
 			}
+		case "secret":
+			if err := a.validateSecretReference(ref, session, false); err != nil {
+				return err
+			}
 		case "skill":
 			continue
 		case "externalContext":

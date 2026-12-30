@@ -199,6 +199,12 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("PUT /peer/v1/settings/change-actions", p.AccessAdmin, "", (*peerRequest).saveChangeActionSettings)
 	handle("GET /peer/v1/settings/text-generation", p.AccessChat, "", (*peerRequest).textGenerationSettings)
 	handle("PUT /peer/v1/settings/text-generation", p.AccessAdmin, "", (*peerRequest).saveTextGenerationSettings)
+	handle("GET /peer/v1/settings/secrets", p.AccessAdmin, "", (*peerRequest).secretProviders)
+	handle("PUT /peer/v1/settings/secrets", p.AccessAdmin, "", (*peerRequest).saveSecretProviders)
+	handle("POST /peer/v1/settings/secrets/1password/test", p.AccessAdmin, "", (*peerRequest).testOnePasswordProvider)
+	handle("POST /peer/v1/secrets/ephemeral", p.AccessChat, "", (*peerRequest).createEphemeralSecret)
+	handle("DELETE /peer/v1/secrets/ephemeral/{secretId}", p.AccessChat, "", (*peerRequest).revokeStagedSecret)
+	handle("DELETE /peer/v1/sessions/{id}/secrets/{secretId}", p.AccessChat, "session", (*peerRequest).revokeSessionSecret)
 	handle("GET /peer/v1/health", p.AccessChat, "", func(*peerRequest, http.ResponseWriter, *http.Request) (any, error) { return true, nil })
 	handle("GET /peer/v1/realtime", p.AccessChat, "", (*peerRequest).serveRealtime)
 	handle("GET /peer/v1/push", p.AccessChat, "", (*peerRequest).getPush)
@@ -1274,6 +1280,17 @@ func (q *peerRequest) message(w http.ResponseWriter, r *http.Request) (any, erro
 	if len(in.References) > 0 {
 		refs = make([]p.Reference, 0, len(in.References))
 		for _, ref := range in.References {
+			var sec *p.SecretReference
+			if ref.Secret != nil {
+				sec = &p.SecretReference{
+					ID:        ref.Secret.ID,
+					Source:    ref.Secret.Source,
+					Hint:      ref.Secret.Hint,
+					Provider:  ref.Secret.Provider,
+					ExpiresAt: ref.Secret.ExpiresAt,
+					Revoked:   ref.Secret.Revoked,
+				}
+			}
 			refs = append(refs, p.Reference{
 				Kind:         ref.Kind,
 				Name:         ref.Name,
@@ -1284,6 +1301,7 @@ func (q *peerRequest) message(w http.ResponseWriter, r *http.Request) (any, erro
 				Provider:     ref.Provider,
 				Description:  ref.Description,
 				ArgumentHint: ref.ArgumentHint,
+				Secret:       sec,
 				Start:        ref.Start,
 				End:          ref.End,
 			})

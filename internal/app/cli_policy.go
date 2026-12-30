@@ -71,6 +71,10 @@ func (a *App) setCLISessionGrant(sessionID string, allowed bool) {
 	a.cliSessionGrants[sessionID] = true
 }
 
+func (a *App) IsTeamSharedChat(ctx context.Context, chatID string) bool {
+	return a.isTeamSharedChat(ctx, chatID)
+}
+
 func (a *App) isTeamSharedChat(ctx context.Context, chatID string) bool {
 	if a == nil || a.Store == nil || chatID == "" {
 		return false

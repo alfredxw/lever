@@ -144,17 +144,27 @@ type AttachmentRef struct {
 	Size      int64  `json:"size,omitempty"`
 }
 type Reference struct {
-	Kind         string `json:"kind"`
-	Name         string `json:"name"`
-	ID           string `json:"id,omitempty"`
-	DeviceID     string `json:"deviceId,omitempty"`
-	DeviceName   string `json:"deviceName,omitempty"`
-	Path         string `json:"path,omitempty"`
-	Provider     string `json:"provider,omitempty"`
-	Description  string `json:"description,omitempty"`
-	ArgumentHint string `json:"argumentHint,omitempty"`
-	Start        *int   `json:"start,omitempty"`
-	End          *int   `json:"end,omitempty"`
+	Kind         string           `json:"kind"`
+	Name         string           `json:"name"`
+	ID           string           `json:"id,omitempty"`
+	DeviceID     string           `json:"deviceId,omitempty"`
+	DeviceName   string           `json:"deviceName,omitempty"`
+	Path         string           `json:"path,omitempty"`
+	Provider     string           `json:"provider,omitempty"`
+	Description  string           `json:"description,omitempty"`
+	ArgumentHint string           `json:"argumentHint,omitempty"`
+	Secret       *SecretReference `json:"secret,omitempty"`
+	Start        *int             `json:"start,omitempty"`
+	End          *int             `json:"end,omitempty"`
+}
+
+type SecretReference struct {
+	ID        string `json:"id"`
+	Source    string `json:"source,omitempty" tstype:"'inline' | '1password'"`
+	Hint      string `json:"hint,omitempty"`
+	Provider  string `json:"provider,omitempty"`
+	ExpiresAt string `json:"expiresAt,omitempty"`
+	Revoked   bool   `json:"revoked,omitempty"`
 }
 type SlashCommand struct {
 	Name         string `json:"name"`

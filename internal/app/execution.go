@@ -22,6 +22,7 @@ import (
 	"lever/internal/footprint"
 	"lever/internal/model"
 	"lever/internal/provider"
+	"lever/internal/secretstore"
 	"lever/internal/sqlitedb"
 	"lever/internal/store"
 	"lever/internal/workspace"
@@ -104,6 +105,7 @@ type execution struct {
 	analyticsRun       analytics.Run
 	turnCaptures       []*workspace.TurnCapture
 	deferredMCPServers []string
+	activeSecrets      secretstore.Scrubber
 }
 
 func isTransientStoreError(err error) bool {
@@ -239,6 +241,13 @@ func (e *execution) providerInput(run model.Run) provider.Input {
 	}
 	for _, file := range run.Attachments {
 		input.Attachments = append(input.Attachments, provider.Attachment{Attachment: file, Path: e.app.AttachmentPath(file)})
+	}
+	if !run.DisableWriteTools && hasSecretReferences(run.References) {
+		paths, values := e.app.resolveSessionSecretFiles(e.session.ID, run.References)
+		input.SecretFiles = paths
+		for _, v := range values {
+			e.activeSecrets.Add(v)
+		}
 	}
 	return input
 }
@@ -515,6 +524,14 @@ func (e *execution) tripGuardrailLocked(tripped *model.RunGuardrail) {
 func (e *execution) itemLocked(item model.Item) {
 	rawInput := item.ToolInput
 	item.ToolInput = ""
+	if !e.activeSecrets.Empty() {
+		if item.Text != "" {
+			item.Text = e.activeSecrets.Scrub(item.Text)
+		}
+		if item.Title != "" {
+			item.Title = e.activeSecrets.Scrub(item.Title)
+		}
+	}
 	e.itemsChanged = true
 	e.itemsGen++
 	prevTerminal := false
@@ -1067,6 +1084,7 @@ func (e *execution) isChannelChat() bool {
 
 func (e *execution) execute() error {
 	defer e.closeTurnCaptures()
+	defer e.activeSecrets.Wipe()
 	initialWaypoints := []string{"turn", footprint.ProviderWaypoint(e.provider.Type)}
 	if e.session.WorkingCopyID != "" {
 		initialWaypoints = append(initialWaypoints, "worktree")

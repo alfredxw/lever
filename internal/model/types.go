@@ -1107,8 +1107,60 @@ type Reference struct {
 	Description  string           `json:"description,omitempty"`
 	Element      *BrowserElement  `json:"element,omitempty"`
 	Terminal     *TerminalSnippet `json:"terminal,omitempty"`
+	Secret       *SecretReference `json:"secret,omitempty"`
 	Start        *int             `json:"start,omitempty"`
 	End          *int             `json:"end,omitempty"`
+}
+
+// SecretReference describes an ephemeral or password-manager-resolved secret
+// attached to a message. It carries display and lifecycle metadata only and
+// never stores plaintext secret material.
+type SecretReference struct {
+	ID        string `json:"id"`
+	Source    string `json:"source,omitempty" tstype:"'inline' | '1password'"`
+	Hint      string `json:"hint,omitempty"`
+	Provider  string `json:"provider,omitempty"`
+	ExpiresAt string `json:"expiresAt,omitempty"`
+	Revoked   bool   `json:"revoked,omitempty"`
+}
+
+type CreateEphemeralSecretInput struct {
+	ChatID    string `json:"chatId,omitempty"`
+	SessionID string `json:"sessionId,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Source    string `json:"source,omitempty" tstype:"'inline' | '1password'"`
+	Value     string `json:"value"`
+}
+
+type SecretProvidersConfig struct {
+	OnePassword *OnePasswordProviderConfig `json:"onePassword,omitempty"`
+}
+
+type OnePasswordProviderConfig struct {
+	Enabled                  bool   `json:"enabled"`
+	Mode                     string `json:"mode,omitempty" tstype:"'desktop' | 'service_account' | 'connect'"`
+	Account                  string `json:"account,omitempty"`
+	ConnectHost              string `json:"connectHost,omitempty"`
+	HasServiceAccountToken   bool   `json:"hasServiceAccountToken,omitempty"`
+	HasConnectToken          bool   `json:"hasConnectToken,omitempty"`
+	ServiceAccountToken      string `json:"serviceAccountToken,omitempty"`
+	ClearServiceAccountToken bool   `json:"clearServiceAccountToken,omitempty"`
+	ConnectToken             string `json:"connectToken,omitempty"`
+	ClearConnectToken        bool   `json:"clearConnectToken,omitempty"`
+}
+
+type OnePasswordProviderStatus struct {
+	CLIInstalled bool   `json:"cliInstalled"`
+	CLIVersion   string `json:"cliVersion,omitempty"`
+	Ready        bool   `json:"ready"`
+	Locked       bool   `json:"locked,omitempty"`
+	Account      string `json:"account,omitempty"`
+	Message      string `json:"message,omitempty"`
+}
+
+type SecretProvidersResponse struct {
+	Config      SecretProvidersConfig     `json:"config"`
+	OnePassword OnePasswordProviderStatus `json:"onePassword"`
 }
 
 type BrowserElement struct {

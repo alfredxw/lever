@@ -1230,6 +1230,40 @@ func (s *Server) routes(mux *http.ServeMux) {
 		v, err := a.SaveChangeActionSettings(r.Context(), in)
 		respond(w, v, err)
 	})
+	mux.HandleFunc("GET /api/settings/secrets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		v, err := a.SecretProviders(r.Context())
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /api/settings/secrets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var in model.SecretProvidersConfig
+		if err := readLimit(w, r, &in, 128<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.SaveSecretProviders(r.Context(), in)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/settings/secrets/1password/test", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		v, err := a.TestOnePasswordProvider(r.Context())
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/secrets/ephemeral", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var in model.CreateEphemeralSecretInput
+		if err := readLimit(w, r, &in, 128<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.CreateEphemeralSecret(r.Context(), in, true)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("DELETE /api/secrets/ephemeral/{secretId}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		respond(w, map[string]bool{"ok": true}, a.RevokeStagedSecret(r.PathValue("secretId")))
+	})
 	mux.HandleFunc("GET /api/settings/starred-models", func(w http.ResponseWriter, r *http.Request) {
 		out := map[string][]string{}
 		var raw string
@@ -1616,6 +1650,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/sessions/{id}/evidences", func(w http.ResponseWriter, r *http.Request) {
 		out, err := a.RemoveSessionEvidence(r.Context(), r.PathValue("id"), r.URL.Query().Get("key"))
 		respond(w, out, err)
+	})
+	mux.HandleFunc("DELETE /api/sessions/{id}/secrets/{secretId}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		respond(w, map[string]bool{"ok": true}, a.RevokeSessionSecret(r.Context(), r.PathValue("id"), r.PathValue("secretId")))
 	})
 	mux.HandleFunc("GET /api/pr/alerts", func(w http.ResponseWriter, r *http.Request) {
 		out, err := a.ListOpenPRAlerts(r.Context())

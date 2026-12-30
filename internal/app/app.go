@@ -167,6 +167,7 @@ type App struct {
 	prPollActive             map[string]struct{}
 	forgeClient              gitforge.Client
 	comparisonCancels        sync.Map
+	opRunner                 opCommandRunner
 }
 
 // SetVisibilityChangeHook registers a callback notified when an Agent's remote
@@ -2006,6 +2007,11 @@ ORDER BY position DESC LIMIT 1`, sourceSession.ID).Scan(&upToRunID, &upTo)
 		if err := a.validateReferences(ctx, tx, input.References, session, agent, config); err != nil {
 			return err
 		}
+		if hasSecretReferences(input.References) {
+			if err := a.bindStagedSecretReferences(session.ID, input.References); err != nil {
+				return err
+			}
+		}
 		input.References, err = a.prepareSkillReferences(ctx, tx, input.References, agent.Profile, session.Scope, config, retryComparison)
 		if err != nil {
 			return err
@@ -2924,6 +2930,62 @@ func (a *App) Answer(ctx context.Context, id string, answer model.Answer) error 
 	return a.answer(ctx, id, answer, nil)
 }
 func (a *App) answer(ctx context.Context, id string, answer model.Answer, origin *remoteOrigin) error {
+	// Resolve any 1Password op:// references in secret question answers BEFORE
+	// acquiring App.mu so subprocess I/O never stalls backend scheduling.
+	if answer.Allow && len(answer.Answers) > 0 {
+		if preReq, perr := store.Get[model.Request](ctx, a.Store.ReadDB(), "SELECT data FROM requests WHERE id=?", id); perr == nil && requestHasSecretQuestion(preReq) {
+			secretIDs := make(map[string]bool, len(preReq.Questions))
+			for _, q := range preReq.Questions {
+				if q.Secret {
+					secretIDs[q.ID] = true
+				}
+			}
+			needsOP := false
+			for qid, vals := range answer.Answers {
+				if !secretIDs[qid] {
+					continue
+				}
+				for _, v := range vals {
+					if IsOnePasswordRef(v) {
+						needsOP = true
+						break
+					}
+				}
+			}
+			if needsOP {
+				if !a.isRemoteOriginAdmin(ctx, origin) {
+					return &Error{Status: 403, Message: "1Password references require administrator access on this host"}
+				}
+				a.mu.Lock()
+				activeEx := a.active[preReq.RunID]
+				a.mu.Unlock()
+				if activeEx != nil && a.isOperatorIsolatedExecution(ctx, activeEx) {
+					return &Error{Status: 403, Message: "1Password references are unavailable in external or shared sessions"}
+				}
+				resolvedAnswers := make(map[string][]string, len(answer.Answers))
+				for qid, vals := range answer.Answers {
+					if !secretIDs[qid] {
+						resolvedAnswers[qid] = append([]string(nil), vals...)
+						continue
+					}
+					nextVals := make([]string, len(vals))
+					for i, v := range vals {
+						if IsOnePasswordRef(v) {
+							resolved, rerr := a.resolveOnePasswordRef(ctx, v)
+							if rerr != nil {
+								return rerr
+							}
+							nextVals[i] = resolved
+						} else {
+							nextVals[i] = v
+						}
+					}
+					resolvedAnswers[qid] = nextVals
+				}
+				answer.Answers = resolvedAnswers
+			}
+		}
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	request, err := store.Get[model.Request](ctx, a.Store.DB, "SELECT data FROM requests WHERE id=?", id)
@@ -3001,6 +3063,16 @@ func (a *App) answer(ctx context.Context, id string, answer model.Answer, origin
 		return err
 	}
 	a.cancelQuestionTimeoutLocked(id)
+	if answer.Allow && requestHasSecretQuestion(request) {
+		for _, q := range request.Questions {
+			if !q.Secret {
+				continue
+			}
+			for _, v := range answer.Answers[q.ID] {
+				e.activeSecrets.Add(v)
+			}
+		}
+	}
 	if ch != nil {
 		ch <- answer
 		delete(e.requests, id)

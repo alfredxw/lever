@@ -146,8 +146,9 @@ func (a *App) hasActiveSessionRun(sessionID string) bool {
 	return false
 }
 
-// SweepExpiredAskSecretFiles removes temporary `lever ask --secret --write-file`
-// files older than maxAge whose owning session has no active run.
+// SweepExpiredAskSecretFiles removes temporary secret files (`ask-*.txt`,
+// `sec-*.txt`, and stale `_staged` entries) older than maxAge whose owning
+// session has no active run.
 func (a *App) SweepExpiredAskSecretFiles(ctx context.Context, maxAge time.Duration) int {
 	if a == nil || a.Store == nil || a.Store.Dir == "" {
 		return 0
@@ -160,7 +161,9 @@ func (a *App) SweepExpiredAskSecretFiles(ctx context.Context, maxAge time.Durati
 	if err != nil {
 		return 0
 	}
-	cutoff := time.Now().Add(-maxAge)
+	nowTime := time.Now()
+	cutoff := nowTime.Add(-maxAge)
+	stagedCutoff := nowTime.Add(-min(maxAge, stagedSecretFileTTL))
 	removed := 0
 	for _, sess := range sessions {
 		if ctx.Err() != nil {
@@ -175,26 +178,40 @@ func (a *App) SweepExpiredAskSecretFiles(ctx context.Context, maxAge time.Durati
 		if err != nil {
 			continue
 		}
-		if a.hasActiveSessionRun(sessionID) {
+		isStaged := sessionID == stagedSecretsSessionDir
+		if !isStaged && a.hasActiveSessionRun(sessionID) {
 			continue
+		}
+		limit := cutoff
+		if isStaged {
+			limit = stagedCutoff
 		}
 		for _, entry := range files {
 			if entry.IsDir() {
 				continue
 			}
 			name := entry.Name()
-			if !strings.HasPrefix(name, askSecretFileNamePrefix) || !strings.HasSuffix(name, askSecretFileNameSuffix) {
+			isAsk := strings.HasPrefix(name, askSecretFileNamePrefix) && strings.HasSuffix(name, askSecretFileNameSuffix)
+			isSec := strings.HasPrefix(name, ephemeralSecretPrefix) && (strings.HasSuffix(name, ephemeralSecretSuffix) || strings.HasSuffix(name, ephemeralSecretMetaSuffix))
+			if !isAsk && !isSec {
 				continue
 			}
 			info, err := entry.Info()
-			if err != nil || info.ModTime().After(cutoff) {
+			if err != nil || info.ModTime().After(limit) {
 				continue
 			}
-			if os.Remove(filepath.Join(secretsDir, name)) == nil {
+			fullPath := filepath.Join(secretsDir, name)
+			if strings.HasSuffix(name, ephemeralSecretSuffix) || isAsk {
+				removeSecretFileSecurely(fullPath)
+				removed++
+			} else if os.Remove(fullPath) == nil {
 				removed++
 			}
 		}
 		removeDirIfEmpty(secretsDir)
+		if isStaged {
+			removeDirIfEmpty(filepath.Join(sessionsDir, sessionID))
+		}
 	}
 	return removed
 }
@@ -358,6 +375,9 @@ func (a *App) RunAskCLI(ctx context.Context, authHeader string, in RunAskInput) 
 	}
 	values := append([]string(nil), answer.Answers["answer"]...)
 	joined := strings.Join(values, "\n")
+	if in.Secret && joined != "" {
+		owner.activeSecrets.Add(joined)
+	}
 	if in.WriteFile {
 		filePath, err := a.writeRunAskSecretFile(sessionID, joined)
 		if err != nil {

@@ -173,8 +173,8 @@ func TestProviderQuestionsCodexClaudeAndPi(t *testing.T) {
 		},
 	}, 200, nil)
 	completed := f.wait(codexMulti.ID, "completed")
-	if out := runTextOutput(completed); !strings.Contains(out, "Canary") || !strings.Contains(out, "s3cr3t") {
-		t.Fatalf("codex answers missing from reply: %s", out)
+	if out := runTextOutput(completed); !strings.Contains(out, "Canary") || !strings.Contains(out, "[REDACTED]") || strings.Contains(out, "s3cr3t") {
+		t.Fatalf("codex answers missing or unredacted in reply: %s", out)
 	}
 
 	codexElicit := f.send(codexChat.ID, "main", "", "[codex-elicitation]")
