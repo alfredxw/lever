@@ -260,6 +260,7 @@ func newCore() *core {
 	c.lan.LoadGrant = c.loadGrant
 	c.lan.OnAddressResolved = c.rememberDirectAddr
 	c.lan.OnNetworkChanged = func() {
+		c.resetMobileLeaseRefreshCooldowns()
 		relay.ResetTransportHints()
 		c.directory.NetworkChanged()
 	}
@@ -605,6 +606,7 @@ func (c *core) reconnectAnyPeer(ctx context.Context, hostID string) (p.Device, e
 	if _, ok := accounts.DirectPeer(hostID); !ok {
 		return p.Device{}, errors.New(c.tr("未找到对应的已配对设备", "Paired device not found"))
 	}
+	c.resetMobileLeaseRefreshCooldowns()
 	relay.ResetTransportHints()
 	c.lan.ClearDiscoveryBackoff()
 	c.lan.ResetIdle()
@@ -2560,11 +2562,15 @@ func okRawJSON(raw json.RawMessage, source string) *C.char {
 }
 
 func errJSON(err error) *C.char {
-	msg := "unknown error"
-	if err != nil {
-		msg = err.Error()
-	}
+	return requestErrJSON(err, false)
+}
+
+func requestErrJSON(err error, peer bool) *C.char {
+	msg, lost := instance.requestError(err, peer)
 	payload := map[string]any{"ok": false, "error": msg}
+	if lost {
+		payload["connectionLost"] = true
+	}
 	var httpErr *p.HTTPError
 	if errors.As(err, &httpErr) {
 		payload["status"] = httpErr.Status
@@ -2631,7 +2637,8 @@ func LeverCore_FetchBinary(reqID C.uint64_t, path *C.char) *C.lever_binary_resul
 	}
 	b, mime, err := instance.media(uint64(reqID), C.GoString(path))
 	if err != nil {
-		res.error = C.CString(err.Error())
+		msg, _ := instance.requestError(err, true)
+		res.error = C.CString(msg)
 		var he *p.HTTPError
 		if errors.As(err, &he) {
 			res.status = C.int32_t(he.Status)
@@ -2864,9 +2871,11 @@ func LeverCore_Unpair() *C.char {
 
 //export LeverCore_Request
 func LeverCore_Request(reqID C.uint64_t, method *C.char, path *C.char, body *C.char) *C.char {
-	raw, source, err := instance.request(uint64(reqID), C.GoString(method), C.GoString(path), C.GoString(body))
+	requestPath := C.GoString(path)
+	raw, source, err := instance.request(uint64(reqID), C.GoString(method), requestPath, C.GoString(body))
 	if err != nil {
-		return errJSON(err)
+		nodeID, _ := extractNodeRouteFromPath("", requestPath)
+		return requestErrJSON(err, nodeID != "")
 	}
 	return okRawJSON(raw, source)
 }

@@ -4,12 +4,13 @@ import UIKit
 
 enum LeverCoreError: LocalizedError {
     case message(String)
+    case connectionLost(String)
     case http(Int, String)
     case invalidResponse
 
     var errorDescription: String? {
         switch self {
-        case .http(_, let msg), .message(let msg): return msg
+        case .http(_, let msg), .message(let msg), .connectionLost(let msg): return msg
         case .invalidResponse: return L("无效的内部响应格式", "Invalid internal response format")
         }
     }
@@ -26,23 +27,17 @@ struct CoreEvent: Sendable {
 }
 
 private struct Envelope<T: Decodable>: Decodable {
-    let ok: Bool
     let data: T?
     let source: String?
-    let error: String?
-    let status: Int?
 
-    enum CodingKeys: String, CodingKey {
-        case ok, data, source, error, status
-    }
+    enum CodingKeys: String, CodingKey { case data }
 
     init(from decoder: Decoder) throws {
+        let header = try RawEnvelope(from: decoder)
+        try header.validate()
+        source = header.source
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        ok = try c.decode(Bool.self, forKey: .ok)
-        source = try c.decodeIfPresent(String.self, forKey: .source)
-        error = try c.decodeIfPresent(String.self, forKey: .error)
-        status = try c.decodeIfPresent(Int.self, forKey: .status)
-        if ok, source != "dropbox", c.contains(.data) {
+        if source != "dropbox", c.contains(.data) {
             if try c.decodeNil(forKey: .data) {
                 data = JSONValue.null as? T
             } else {
@@ -73,6 +68,15 @@ private struct RawEnvelope: Decodable {
     let source: String?
     let error: String?
     let status: Int?
+    let connectionLost: Bool?
+
+    func validate() throws {
+        guard !ok else { return }
+        let message = error ?? L("操作失败", "Operation failed")
+        if let status { throw LeverCoreError.http(status, message) }
+        if connectionLost == true { throw LeverCoreError.connectionLost(message) }
+        throw LeverCoreError.message(message)
+    }
 }
 
 /// Async Swift bridge around LeverCore.xcframework (Go transport, signing, LAN/Hub routing).
@@ -523,10 +527,6 @@ final class LeverBridge: @unchecked Sendable {
         let len = strlen(ptr)
         let data = Data(bytesNoCopy: ptr, count: len, deallocator: .none)
         let env = try JSONDecoder().decode(Envelope<T>.self, from: data)
-        if !env.ok {
-            if let status = env.status { throw LeverCoreError.http(status, env.error ?? L("操作失败", "Operation failed")) }
-            throw LeverCoreError.message(env.error ?? L("操作失败", "Operation failed"))
-        }
         if env.source == "dropbox" {
             // Never decode synthetic {"queued":true,"via":"dropbox"} into an expected domain entity.
             throw LeverCoreError.http(503, L("远端主机离线", "Remote host is offline"))
@@ -543,10 +543,6 @@ final class LeverBridge: @unchecked Sendable {
         let len = strlen(ptr)
         let data = Data(bytesNoCopy: ptr, count: len, deallocator: .none)
         let env = try JSONDecoder().decode(Envelope<T>.self, from: data)
-        if !env.ok {
-            if let status = env.status { throw LeverCoreError.http(status, env.error ?? L("操作失败", "Operation failed")) }
-            throw LeverCoreError.message(env.error ?? L("操作失败", "Operation failed"))
-        }
         if env.source == "dropbox" {
             return .queuedInDropbox
         }
@@ -561,11 +557,7 @@ final class LeverBridge: @unchecked Sendable {
         defer { LeverCore_Free(ptr) }
         let len = strlen(ptr)
         let data = Data(bytesNoCopy: ptr, count: len, deallocator: .none)
-        let env = try JSONDecoder().decode(RawEnvelope.self, from: data)
-        if !env.ok {
-            if let status = env.status { throw LeverCoreError.http(status, env.error ?? L("操作失败", "Operation failed")) }
-            throw LeverCoreError.message(env.error ?? L("操作失败", "Operation failed"))
-        }
+        try JSONDecoder().decode(RawEnvelope.self, from: data).validate()
     }
 }
 

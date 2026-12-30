@@ -517,11 +517,14 @@ func TestCloudDevicesDigestAndDropboxPoisonPinAndLeaseRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.leaseMu.Lock()
-	m.connectLeases[targetID] = cloudclient.ConnectTicket{
-		Ticket:    "stale-ticket",
-		Reusable:  true,
-		ExpiresAt: time.Now().Add(time.Hour),
-		Relay:     cloudclient.RelayNode{ID: "r1", Endpoint: uploadRelaySrv.URL},
+	m.connectLeases[targetID] = &connectLeaseSlot{
+		ticket: cloudclient.ConnectTicket{
+			Ticket:    "stale-ticket",
+			Reusable:  true,
+			ExpiresAt: time.Now().Add(time.Hour),
+			Relay:     cloudclient.RelayNode{ID: "r1", Endpoint: uploadRelaySrv.URL},
+		},
+		verifiedAt: time.Now(),
 	}
 	m.leaseMu.Unlock()
 

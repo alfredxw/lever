@@ -717,7 +717,9 @@ func TestDirectPeerRealtimeReconnectRefreshesAfterSubscribed(t *testing.T) {
 				time.Sleep(80 * time.Millisecond)
 				subCount.Add(1)
 			}
-			return true
+			// A Works recovery gap independently emits refresh. Exclude that
+			// subscription so only the overview ack can satisfy this assertion.
+			return channel != realtime.NodeWorksChannel(hostID)
 		},
 	})
 	if err != nil {

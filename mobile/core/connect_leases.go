@@ -17,6 +17,8 @@ import (
 
 const mobileLeasesKey = "lever.cloud.connect-leases.v1"
 
+var mobileLeaseRefreshCooldown = 15 * time.Second
+
 // cloudCfgMu serializes cache updates with sign-out. Never hold it across a
 // network request. Replacing a slot also detaches any pending mint for it.
 type mobileLeaseCache struct {
@@ -28,6 +30,34 @@ type mobileLease struct {
 	cloudclient.ConnectTicket
 	flight       singleflight.Group
 	refreshAfter time.Time
+	verifiedAt   time.Time
+}
+
+func mobileConnectLeaseStaleForDevice(ticket cloudclient.ConnectTicket, dev cloudclient.Device) bool {
+	devCustom := strings.TrimRight(strings.TrimSpace(dev.CustomRelayURL), "/")
+	leaseCustom := strings.TrimRight(strings.TrimSpace(ticket.CustomRelayURL), "/")
+	if devCustom != leaseCustom {
+		return true
+	}
+	if devCustom != "" {
+		return false
+	}
+	devRelay := strings.TrimSpace(dev.RelayNodeID)
+	leaseRelay := strings.TrimSpace(ticket.Relay.ID)
+	return devRelay != "" && leaseRelay != "" && devRelay != leaseRelay
+}
+
+func isDefinitiveMobileLeaseAPIError(err error) bool {
+	var api *cloudclient.APIError
+	if !errors.As(err, &api) {
+		return false
+	}
+	switch api.Status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusPaymentRequired:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *core) currentCloudClient(cli *cloudclient.Client, account string) bool {
@@ -77,6 +107,44 @@ func (c *core) forgetMobileLease(host string) {
 	cache := c.mobileLeasesLocked()
 	if cache.Hosts[host] != nil {
 		delete(cache.Hosts, host)
+		c.persistMobileLeasesLocked()
+	}
+}
+
+func (c *core) resetMobileLeaseRefreshCooldowns() {
+	c.cloudCfgMu.Lock()
+	if c.cloudLeases != nil {
+		for _, slot := range c.cloudLeases.Hosts {
+			if slot != nil {
+				slot.refreshAfter = time.Time{}
+			}
+		}
+	}
+	c.cloudCfgMu.Unlock()
+}
+
+func (c *core) reconcileMobileLeasesWithDevices(accountID string, devices map[string]cloudclient.Device) {
+	if accountID == "" || len(devices) == 0 {
+		return
+	}
+	c.cloudCfgMu.Lock()
+	defer c.cloudCfgMu.Unlock()
+	cache := c.mobileLeasesLocked()
+	if cache.Account != accountID || len(cache.Hosts) == 0 {
+		return
+	}
+	dirty := false
+	for id, dev := range devices {
+		slot := cache.Hosts[id]
+		if slot == nil || slot.Ticket == "" {
+			continue
+		}
+		if mobileConnectLeaseStaleForDevice(slot.ConnectTicket, dev) {
+			delete(cache.Hosts, id)
+			dirty = true
+		}
+	}
+	if dirty {
 		c.persistMobileLeasesLocked()
 	}
 }
@@ -156,6 +224,8 @@ func (c *core) getOrMintMobileConnectTicket(ctx context.Context, cli *cloudclien
 	}
 	if failed != nil && failed.auth && slot.Ticket == failed.ticket {
 		slot.ConnectTicket = cloudclient.ConnectTicket{}
+		slot.verifiedAt = time.Time{}
+		slot.refreshAfter = time.Time{}
 		c.persistMobileLeasesLocked()
 	}
 	cached := slot.ConnectTicket
@@ -168,7 +238,7 @@ func (c *core) getOrMintMobileConnectTicket(ctx context.Context, cli *cloudclien
 		c.cloudCfgMu.Unlock()
 		return cached, nil
 	}
-	slot.refreshAfter = time.Now().Add(15 * time.Second)
+	slot.refreshAfter = time.Now().Add(mobileLeaseRefreshCooldown)
 	result := slot.flight.DoChan("mint", func() (any, error) {
 		return c.mintMobileLease(ctx, cli, target, cache, slot)
 	})
@@ -179,6 +249,52 @@ func (c *core) getOrMintMobileConnectTicket(ctx context.Context, cli *cloudclien
 	select {
 	case res := <-result:
 		if res.Err != nil {
+			return cloudclient.ConnectTicket{}, res.Err
+		}
+		return res.Val.(cloudclient.ConnectTicket), nil
+	case <-ctx.Done():
+		return cloudclient.ConnectTicket{}, ctx.Err()
+	}
+}
+
+// getFreshMobileConnectTicketForDropbox verifies the cached connect lease with
+// the control plane when it has not been verified recently (including leases
+// loaded from Keychain/Keystore on cold start), preventing 201 Created uploads
+// from stranding on an old Relay after the target Host migrated.
+func (c *core) getFreshMobileConnectTicketForDropbox(ctx context.Context, cli *cloudclient.Client, target string) (cloudclient.ConnectTicket, error) {
+	c.cloudCfgMu.Lock()
+	cfg := c.loadMobileCloudConfigLocked()
+	if !c.currentCloudClient(cli, cfg.AccountID) || cfg.AccountID == "" || !cfg.Enabled || !cfg.Registered || cfg.AccessToken == "" || cfg.ControlPlaneURL != cli.BaseURL {
+		c.cloudCfgMu.Unlock()
+		return cloudclient.ConnectTicket{}, context.Canceled
+	}
+	cache := c.mobileLeasesLocked()
+	if cache.Hosts == nil || cache.Origin != cli.BaseURL || cache.Account != cfg.AccountID || cache.Device != cli.DeviceID {
+		cache = &mobileLeaseCache{Origin: cli.BaseURL, Account: cfg.AccountID, Device: cli.DeviceID, Hosts: make(map[string]*mobileLease)}
+		c.cloudLeases = cache
+	}
+	slot := cache.Hosts[target]
+	if slot == nil {
+		slot = &mobileLease{}
+		cache.Hosts[target] = slot
+	}
+	cached := slot.ConnectTicket
+	usable := slot.usable()
+	if usable && !slot.verifiedAt.IsZero() && time.Since(slot.verifiedAt) < mobileLeaseRefreshCooldown {
+		c.cloudCfgMu.Unlock()
+		return cached, nil
+	}
+	slot.refreshAfter = time.Now().Add(mobileLeaseRefreshCooldown)
+	result := slot.flight.DoChan("mint", func() (any, error) {
+		return c.mintMobileLease(ctx, cli, target, cache, slot)
+	})
+	c.cloudCfgMu.Unlock()
+	select {
+	case res := <-result:
+		if res.Err != nil {
+			if usable && !isDefinitiveMobileLeaseAPIError(res.Err) {
+				return cached, nil
+			}
 			return cloudclient.ConnectTicket{}, res.Err
 		}
 		return res.Val.(cloudclient.ConnectTicket), nil
@@ -200,18 +316,15 @@ func (c *core) mintMobileLease(ctx context.Context, cli *cloudclient.Client, tar
 		return cloudclient.ConnectTicket{}, context.Canceled
 	}
 	if err != nil {
-		var api *cloudclient.APIError
-		if errors.As(err, &api) {
-			switch api.Status {
-			case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusPaymentRequired:
-				delete(cache.Hosts, target)
-				c.persistMobileLeasesLocked()
-			}
+		if isDefinitiveMobileLeaseAPIError(err) {
+			delete(cache.Hosts, target)
+			c.persistMobileLeasesLocked()
 		}
 		return cloudclient.ConnectTicket{}, err
 	}
 	if ct.Reusable {
 		slot.ConnectTicket = ct
+		slot.verifiedAt = time.Now()
 	} else {
 		delete(cache.Hosts, target)
 	}

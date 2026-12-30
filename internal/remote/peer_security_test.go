@@ -605,9 +605,13 @@ func TestDropboxReplaceSlotAlwaysBlindedAndCreateNotCoalesced(t *testing.T) {
 	h := Start(a, nil)
 	defer h.Close()
 
-	var seenHeader string
+	var uploadedHeader atomic.Value
 	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seenHeader = r.Header.Get(p.HeaderDropboxReplaceKey)
+		if r.Method != http.MethodPost || r.URL.Path != "/relay/v1/dropbox/target-host-1" {
+			http.NotFound(w, r)
+			return
+		}
+		uploadedHeader.Store(r.Header.Get(p.HeaderDropboxReplaceKey))
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
@@ -640,6 +644,7 @@ func TestDropboxReplaceSlotAlwaysBlindedAndCreateNotCoalesced(t *testing.T) {
 	}, rawSlot); err != nil {
 		t.Fatalf("enqueueDropboxWithReplaceKey: %v", err)
 	}
+	seenHeader, _ := uploadedHeader.Load().(string)
 	if seenHeader != wantBlinded || strings.Contains(seenHeader, "secret-note") {
 		t.Fatalf("expected blinded replace key %q, got %q", wantBlinded, seenHeader)
 	}

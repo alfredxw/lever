@@ -865,6 +865,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 				}
 				if devOK {
 					verified := cloudclient.VerifyEndorsementChain(cfg.AccountID, devRes.Devices, ed25519.PublicKey(cfg.PinnedRootPub), time.Now().UTC())
+					c.reconcileMobileLeasesWithDevices(cfg.AccountID, verified)
 					if me, ok := verified[id.ID]; ok {
 						_, _ = c.patchMobileCloudConfig(func(cur *mobileCloudConfig) bool {
 							if cur.Registered && cur.Endorsed && cur.IsRoot == me.IsRoot {
@@ -2358,6 +2359,7 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	verified := cloudclient.VerifyEndorsementChain(cfg.AccountID, res.Devices, ed25519.PublicKey(cfg.PinnedRootPub), time.Now().UTC())
+	c.reconcileMobileLeasesWithDevices(cfg.AccountID, verified)
 	var newRootPub []byte
 	if len(cfg.PinnedRootPub) != ed25519.PublicKeySize {
 		for _, d := range verified {
@@ -2747,7 +2749,7 @@ func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, ta
 	ccfg := c.loadMobileCloudConfig()
 	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
 		if cli, cerr := c.mobileCloudClient(ccfg); cerr == nil {
-			if ct, terr := c.getOrMintMobileConnectTicket(ctx, cli, targetHostID, nil); terr == nil {
+			if ct, terr := c.getFreshMobileConnectTicketForDropbox(ctx, cli, targetHostID); terr == nil {
 				endpoint = mobileTicketRoute(ct).endpoint
 				tlsPin = ccfg.RelayTLSPin
 				ticket = ct.Ticket
@@ -2793,12 +2795,19 @@ func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, ta
 	}
 
 	status, msg, err := uploadTo(endpoint, tlsPin, ticket)
-	if err == nil && usedCloud && cloudCli != nil && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
-		failed := failedRelayDial{ticket: ticket, auth: true}
-		if fresh, fErr := c.getOrMintMobileConnectTicket(ctx, cloudCli, targetHostID, &failed); fErr == nil {
-			endpoint = mobileTicketRoute(fresh).endpoint
-			ticket = fresh.Ticket
-			status, msg, err = uploadTo(endpoint, tlsPin, ticket)
+	if usedCloud && cloudCli != nil && !errors.Is(ctx.Err(), context.Canceled) {
+		isAuth := err == nil && (status == http.StatusUnauthorized || status == http.StatusForbidden)
+		isTransient := err != nil || status >= http.StatusInternalServerError
+		if isAuth || isTransient {
+			failed := failedRelayDial{ticket: ticket, auth: isAuth}
+			if fresh, fErr := c.getOrMintMobileConnectTicket(ctx, cloudCli, targetHostID, &failed); fErr == nil && ctx.Err() == nil {
+				freshEndpoint := mobileTicketRoute(fresh).endpoint
+				if isAuth || freshEndpoint != endpoint {
+					endpoint = freshEndpoint
+					ticket = fresh.Ticket
+					status, msg, err = uploadTo(endpoint, tlsPin, ticket)
+				}
+			}
 		}
 	}
 	if err != nil {

@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 sealed class LeverCoreException(message: String) : Exception(message) {
     class Http(val status: Int, message: String) : LeverCoreException(message)
+    class ConnectionLost(message: String) : LeverCoreException(message)
     class Message(message: String) : LeverCoreException(message)
     class InvalidResponse : LeverCoreException(L("无效的内部响应格式", "Invalid internal response format"))
 }
@@ -73,6 +74,7 @@ data class CoreEnvelope(
     val source: String? = null,
     val error: String? = null,
     val status: Int? = null,
+    val connectionLost: Boolean = false,
 )
 
 @Serializable
@@ -435,6 +437,8 @@ object LeverBridge {
         val msg = env.error?.takeIf { it.isNotBlank() } ?: L("请求失败", "Request failed")
         return if (env.status != null && env.status > 0) {
             LeverCoreException.Http(env.status, msg)
+        } else if (env.connectionLost) {
+            LeverCoreException.ConnectionLost(msg)
         } else {
             LeverCoreException.Message(msg)
         }

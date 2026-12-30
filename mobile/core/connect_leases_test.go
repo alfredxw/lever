@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -259,5 +262,101 @@ func TestKnownCloudRelayForHost(t *testing.T) {
 	id, region = c.knownCloudRelayForHost("host-custom")
 	if id != "custom.example.org" || region != "" {
 		t.Fatalf("custom relay lease = (%q, %q), want (custom.example.org, \"\")", id, region)
+	}
+}
+
+func TestMobileDropboxRefreshesStaleLeaseBeforeUpload(t *testing.T) {
+	var oldUploads, newUploads atomic.Int32
+	oldRelay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oldUploads.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer oldRelay.Close()
+	newRelay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		newUploads.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Header.Get("Authorization") != "Bearer updated-dropbox" {
+			http.Error(w, "wrong ticket", http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer newRelay.Close()
+
+	c := newCore()
+	count := leaseCloud(t, c, func(n int32) cloudclient.ConnectTicket {
+		if n == 1 {
+			return cloudclient.ConnectTicket{
+				Ticket:    "stale-dropbox",
+				Reusable:  true,
+				ExpiresAt: time.Now().Add(30 * time.Minute),
+				Relay:     cloudclient.RelayNode{ID: "relay-a", Endpoint: oldRelay.URL},
+			}
+		}
+		return cloudclient.ConnectTicket{
+			Ticket:    "updated-dropbox",
+			Reusable:  true,
+			ExpiresAt: time.Now().Add(30 * time.Minute),
+			Relay:     cloudclient.RelayNode{ID: "relay-b", Endpoint: newRelay.URL},
+		}
+	})
+	if _, err := c.getOrMintMobileConnectTicket(t.Context(), leaseClient(t, c), "target", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate cold start: persisted lease is restored from Keychain/Keystore with zero verifiedAt.
+	restarted := newCore()
+	restarted.memStore = c.memStore
+	targetPub, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	if err := restarted.enqueueMobileDropbox(t.Context(), "target", targetPub, "cursor", "pin:s1", []byte(`{"ok":true}`)); err != nil {
+		t.Fatalf("enqueueMobileDropbox failed: %v", err)
+	}
+	if oldUploads.Load() != 0 || newUploads.Load() != 1 || count.Load() != 2 {
+		t.Fatalf("expected old=0 new=1 mints=2, got old=%d new=%d mints=%d", oldUploads.Load(), newUploads.Load(), count.Load())
+	}
+
+	// Immediate follow-up upload reuses verified route without extra control-plane mint.
+	if err := restarted.enqueueMobileDropbox(t.Context(), "target", targetPub, "cursor", "pin:s2", []byte(`{"ok":true}`)); err != nil {
+		t.Fatalf("second enqueueMobileDropbox failed: %v", err)
+	}
+	if oldUploads.Load() != 0 || newUploads.Load() != 2 || count.Load() != 2 {
+		t.Fatalf("expected cached reuse old=0 new=2 mints=2, got old=%d new=%d mints=%d", oldUploads.Load(), newUploads.Load(), count.Load())
+	}
+}
+
+func TestMobileReconcileLeasesWithDevicesAndResetCooldown(t *testing.T) {
+	c := newCore()
+	leaseCloud(t, c, func(n int32) cloudclient.ConnectTicket {
+		return cloudclient.ConnectTicket{
+			Ticket:    "lease-a",
+			Reusable:  true,
+			ExpiresAt: time.Now().Add(30 * time.Minute),
+			Relay:     cloudclient.RelayNode{ID: "relay-a", Endpoint: "https://relay-a.example.org"},
+		}
+	})
+	if _, err := c.getOrMintMobileConnectTicket(t.Context(), leaseClient(t, c), "target", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Resetting cooldown clears refreshAfter while keeping the usable ticket intact.
+	c.resetMobileLeaseRefreshCooldowns()
+	c.cloudCfgMu.Lock()
+	slot := c.cloudLeases.Hosts["target"]
+	retained := slot != nil && slot.Ticket == "lease-a" && slot.refreshAfter.IsZero()
+	c.cloudCfgMu.Unlock()
+	if !retained {
+		t.Fatal("resetMobileLeaseRefreshCooldowns should clear refreshAfter without deleting ticket")
+	}
+
+	// Reconciling against updated Cloud device metadata evicts stale persisted lease.
+	restarted := newCore()
+	restarted.memStore = c.memStore
+	restarted.reconcileMobileLeasesWithDevices("a", map[string]cloudclient.Device{
+		"target": {ID: "target", RelayNodeID: "relay-b"},
+	})
+	if _, err := restarted.secretGet(mobileLeasesKey); !errors.Is(err, errSecretNotFound) {
+		t.Fatalf("expected stale mobile lease to be removed from storage, got err=%v", err)
 	}
 }
