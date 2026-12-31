@@ -122,6 +122,7 @@ import {
 import type { LiveTurnPhase } from "./decisionContextModel";
 import {
   filterActiveStackItems,
+  getAsyncRowQuickActionKind,
   isBatchCleanableItem,
   isReportOrFailedAutomationItem,
   isRunningBlockerItem,
@@ -634,6 +635,15 @@ function pillInfoForItem(
       return {
         label: t("attentionInbox.kind.automationFailed"),
         tone: "danger",
+      };
+    }
+    if (
+      item.automationRun?.pendingNotificationRunId ||
+      status === "waiting_user"
+    ) {
+      return {
+        label: t("attentionInbox.kind.automationNeedsAction"),
+        tone: "attention",
       };
     }
     if (item.topicUpdated) {
@@ -2284,7 +2294,10 @@ export const AttentionInbox = memo(function AttentionInbox({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyTab, setHistoryTab] = useState<HistoryTab>("snoozed");
   const [batchBusy, setBatchBusy] = useState(false);
-  const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+  const [rowBusy, setRowBusy] = useState<{
+    id: string;
+    action: "primary" | "dismiss" | "rerun" | "snooze";
+  } | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [lastSelectedId, setLastSelectedId] = useState<string | null>(null);
   const [expandedRowId, setExpandedRowId] = useState<string | null>(null);
@@ -3238,8 +3251,8 @@ export const AttentionInbox = memo(function AttentionInbox({
 
   const handleRowQuickAction = useCallback(
     async (item: AttentionItem) => {
-      if (!item.online || !item.canControl || rowBusyId || batchBusy) return;
-      setRowBusyId(item.id);
+      if (!item.online || !item.canControl || rowBusy || batchBusy) return;
+      setRowBusy({ id: item.id, action: "primary" });
       const itemHost = resolveHost(item.hostId, item.nodeId);
       try {
         if (item.kind === "work_item" && item.issue) {
@@ -3276,7 +3289,7 @@ export const AttentionInbox = memo(function AttentionInbox({
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
       } finally {
-        setRowBusyId(null);
+        setRowBusy(null);
       }
     },
     [
@@ -3285,15 +3298,172 @@ export const AttentionInbox = memo(function AttentionInbox({
       invalidateHostAttention,
       onUnsnoozeLocal,
       resolveHost,
-      rowBusyId,
+      rowBusy,
       t,
     ],
   );
 
+  const handleRowQuickDismiss = useCallback(
+    async (item: AttentionItem) => {
+      if (!item.online || !item.canControl || rowBusy || batchBusy) return;
+      setRowBusy({ id: item.id, action: "dismiss" });
+      markOptimisticallyDismissed(item.id);
+      setSelectedIds((prev) => {
+        if (!prev.has(item.id)) return prev;
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
+      const itemHost = resolveHost(item.hostId, item.nodeId);
+      try {
+        if (item.kind === "work_item" && item.issue) {
+          const prevIssue = {
+            id: item.issue.id,
+            status: item.issue.status,
+            archived: Boolean(item.issue.archived),
+          };
+          const patch: IssueUpdate =
+            item.workReason === "triage" ? { archived: true } : { done: true };
+          await itemHost.api<Issue>(
+            `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
+            { ...patch, resultSequence: item.issue.execution?.resultSequence },
+            "PATCH",
+          );
+          invalidateHostAttention(itemHost);
+          const summary = t("attentionInbox.receiptDismissed");
+          handleResolvedItem(item, summary);
+          toast.success(t("attentionInbox.rowDismissedToast"), {
+            duration: 8_000,
+            action: {
+              label: t("attentionInbox.bulkUndoAction"),
+              onClick: () => {
+                clearOptimisticallyDismissedMany([item.id]);
+                void itemHost
+                  .api<Issue>(
+                    `/tasks/issues/${encodeURIComponent(prevIssue.id)}`,
+                    {
+                      status: prevIssue.status,
+                      archived: prevIssue.archived,
+                    } satisfies IssueUpdate,
+                    "PATCH",
+                  )
+                  .then(() => {
+                    invalidateHostAttention(itemHost);
+                    toast.success(t("attentionInbox.rowUndoRestoredToast"));
+                  })
+                  .catch((err) => toast.error(String(err)));
+              },
+            },
+          });
+        } else if (item.kind === "automation_run" && item.automationRun) {
+          const run = item.automationRun;
+          const dismissedLinked = (item.linkedIssues ?? [])
+            .filter(
+              (iss) => iss.status === "triage" && !iss.archived && !iss.done,
+            )
+            .map((iss) => ({
+              id: iss.id,
+              status: iss.status,
+              archived: Boolean(iss.archived),
+            }));
+          await resolveAutomationCard(
+            itemHost,
+            run,
+            dismissedLinked.length > 0 ? "dismiss" : undefined,
+          );
+          onUnsnoozeLocal?.(item.id);
+          invalidateHostAttention(itemHost);
+          const summary = t("attentionInbox.receiptDismissed");
+          handleResolvedItem(item, summary);
+          toast.success(t("attentionInbox.rowDismissedToast"), {
+            duration: 8_000,
+            action: {
+              label: t("attentionInbox.bulkUndoAction"),
+              onClick: () => {
+                clearOptimisticallyDismissedMany([item.id]);
+                void (async () => {
+                  await itemHost.api(
+                    `/tasks/automation-runs/${encodeURIComponent(run.id)}`,
+                    { done: false },
+                    "PATCH",
+                  );
+                  for (const prev of dismissedLinked) {
+                    await itemHost.api<Issue>(
+                      `/tasks/issues/${encodeURIComponent(prev.id)}`,
+                      {
+                        status: prev.status,
+                        archived: prev.archived,
+                      } satisfies IssueUpdate,
+                      "PATCH",
+                    );
+                  }
+                  invalidateHostAttention(itemHost);
+                  toast.success(t("attentionInbox.rowUndoRestoredToast"));
+                })().catch((err) => toast.error(String(err)));
+              },
+            },
+          });
+        }
+      } catch (err) {
+        clearOptimisticallyDismissedMany([item.id]);
+        invalidateHostAttention(itemHost);
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        setRowBusy(null);
+      }
+    },
+    [
+      batchBusy,
+      clearOptimisticallyDismissedMany,
+      handleResolvedItem,
+      invalidateHostAttention,
+      markOptimisticallyDismissed,
+      onUnsnoozeLocal,
+      resolveHost,
+      rowBusy,
+      t,
+    ],
+  );
+
+  const handleRowQuickRerun = useCallback(
+    async (item: AttentionItem) => {
+      if (
+        !item.online ||
+        !item.canControl ||
+        !item.automationPlan ||
+        rowBusy ||
+        batchBusy
+      ) {
+        return;
+      }
+      setRowBusy({ id: item.id, action: "rerun" });
+      const itemHost = resolveHost(item.hostId, item.nodeId);
+      try {
+        await itemHost.api(
+          `${automationPath}/${encodeURIComponent(item.automationPlan.id)}/run`,
+          {
+            commandId: crypto.randomUUID(),
+            ...(item.automationRun?.targetId
+              ? { targetId: item.automationRun.targetId }
+              : {}),
+          },
+          "POST",
+        );
+        invalidateHostAttention(itemHost);
+        toast.success(t("attentionInbox.rerunStartedToast"));
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        setRowBusy(null);
+      }
+    },
+    [batchBusy, invalidateHostAttention, resolveHost, rowBusy, t],
+  );
+
   const handleRowQuickSnooze = useCallback(
     async (item: AttentionItem) => {
-      if (!item.online || !item.canControl || rowBusyId || batchBusy) return;
-      setRowBusyId(item.id);
+      if (!item.online || !item.canControl || rowBusy || batchBusy) return;
+      setRowBusy({ id: item.id, action: "snooze" });
       const untilMs = computeSnoozePresetUntil("tomorrow", Date.now());
       const itemHost = resolveHost(item.hostId, item.nodeId);
       try {
@@ -3324,7 +3494,7 @@ export const AttentionInbox = memo(function AttentionInbox({
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
       } finally {
-        setRowBusyId(null);
+        setRowBusy(null);
       }
     },
     [
@@ -3332,8 +3502,9 @@ export const AttentionInbox = memo(function AttentionInbox({
       handleSnoozedItem,
       invalidateHostAttention,
       onSnoozeLocal,
+      onUnsnoozeLocal,
       resolveHost,
-      rowBusyId,
+      rowBusy,
       t,
     ],
   );
@@ -3843,18 +4014,25 @@ export const AttentionInbox = memo(function AttentionInbox({
                           const isChecked = selectedIds.has(item.id);
                           const isRowExpanded = expandedRowId === item.id;
                           const canSelect = isBatchCleanableItem(item);
+                          const rowActionKind =
+                            getAsyncRowQuickActionKind(item);
                           const pill = pillInfoForItem(item, t);
                           const waitText = formatWaitDuration(
                             item.createdAtMs,
                             nowMs,
                             zh,
                           );
-                          const isRowBusy = rowBusyId === item.id || batchBusy;
+                          const isRowBusy =
+                            rowBusy?.id === item.id || batchBusy;
+                          const disabledCheckboxHint = !canSelect
+                            ? !item.online
+                              ? t("attentionInbox.offlineReadOnly")
+                              : !item.canControl
+                                ? t("attentionInbox.readOnlyControl")
+                                : t("attentionInbox.triageProtectedRowHint")
+                            : undefined;
                           const quickLabel =
-                            item.kind === "automation_run" &&
-                            (item.linkedIssues?.length ?? 0) === 0 &&
-                            (item.effectiveStatus ||
-                              item.automationRun?.status) !== "failed"
+                            rowActionKind === "plain_report"
                               ? t("attentionInbox.actionMarkHandled")
                               : acceptLabelForItem(item, t);
                           return (
@@ -3912,6 +4090,7 @@ export const AttentionInbox = memo(function AttentionInbox({
                                   aria-label={t(
                                     "attentionInbox.triageSelectRow",
                                   )}
+                                  title={disabledCheckboxHint}
                                   data-checked={isChecked || undefined}
                                   disabled={!canSelect || batchBusy}
                                   onClick={(event) => {
@@ -3973,7 +4152,81 @@ export const AttentionInbox = memo(function AttentionInbox({
                                   className="master-triage-row-actions"
                                   onClick={(event) => event.stopPropagation()}
                                 >
-                                  {canSelect && (
+                                  {rowActionKind === "pending_decision" && (
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant="outline"
+                                      className="rounded-full"
+                                      disabled={isRowBusy}
+                                      onClick={() =>
+                                        void handleRowQuickDismiss(item)
+                                      }
+                                    >
+                                      {rowBusy?.id === item.id &&
+                                      rowBusy.action === "dismiss" ? (
+                                        <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                                      ) : (
+                                        <X className="size-3" />
+                                      )}
+                                      <span>
+                                        {t("attentionInbox.actionDismiss")}
+                                      </span>
+                                    </Button>
+                                  )}
+                                  {rowActionKind === "failed_automation" && (
+                                    <>
+                                      {item.automationPlan && (
+                                        <Button
+                                          type="button"
+                                          size="xs"
+                                          variant="outline"
+                                          className="rounded-full"
+                                          disabled={isRowBusy}
+                                          onClick={() =>
+                                            void handleRowQuickRerun(item)
+                                          }
+                                        >
+                                          {rowBusy?.id === item.id &&
+                                          rowBusy.action === "rerun" ? (
+                                            <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                                          ) : (
+                                            <Play className="size-3" />
+                                          )}
+                                          <span>
+                                            {t("attentionInbox.actionRerun")}
+                                          </span>
+                                        </Button>
+                                      )}
+                                      <Button
+                                        type="button"
+                                        size="xs"
+                                        variant={
+                                          item.automationPlan
+                                            ? "ghost"
+                                            : "outline"
+                                        }
+                                        className="rounded-full"
+                                        disabled={isRowBusy}
+                                        onClick={() =>
+                                          void handleRowQuickDismiss(item)
+                                        }
+                                      >
+                                        {rowBusy?.id === item.id &&
+                                        rowBusy.action === "dismiss" ? (
+                                          <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                                        ) : (
+                                          <X className="size-3" />
+                                        )}
+                                        <span>
+                                          {t("attentionInbox.actionDismiss")}
+                                        </span>
+                                      </Button>
+                                    </>
+                                  )}
+                                  {(rowActionKind === "plain_report" ||
+                                    rowActionKind === "linked_automation" ||
+                                    rowActionKind === "work_item") && (
                                     <>
                                       <Button
                                         type="button"
@@ -3985,30 +4238,60 @@ export const AttentionInbox = memo(function AttentionInbox({
                                           void handleRowQuickAction(item)
                                         }
                                       >
-                                        {rowBusyId === item.id ? (
+                                        {rowBusy?.id === item.id &&
+                                        rowBusy.action === "primary" ? (
                                           <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
                                         ) : (
                                           <Check className="size-3" />
                                         )}
                                         <span>{quickLabel}</span>
                                       </Button>
-                                      <Button
-                                        type="button"
-                                        size="icon-xs"
-                                        variant="ghost"
-                                        className="rounded-full"
-                                        title={t("attentionInbox.actionSnooze")}
-                                        aria-label={t(
-                                          "attentionInbox.actionSnooze",
-                                        )}
-                                        disabled={isRowBusy}
-                                        onClick={() =>
-                                          void handleRowQuickSnooze(item)
-                                        }
-                                      >
-                                        <Clock className="size-3.5" />
-                                      </Button>
+                                      {rowActionKind !== "plain_report" && (
+                                        <Button
+                                          type="button"
+                                          size="xs"
+                                          variant="ghost"
+                                          className="rounded-full"
+                                          disabled={isRowBusy}
+                                          onClick={() =>
+                                            void handleRowQuickDismiss(item)
+                                          }
+                                        >
+                                          {rowBusy?.id === item.id &&
+                                          rowBusy.action === "dismiss" ? (
+                                            <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                                          ) : (
+                                            <X className="size-3" />
+                                          )}
+                                          <span>
+                                            {t("attentionInbox.actionDismiss")}
+                                          </span>
+                                        </Button>
+                                      )}
                                     </>
+                                  )}
+                                  {rowActionKind && (
+                                    <Button
+                                      type="button"
+                                      size="icon-xs"
+                                      variant="ghost"
+                                      className="master-triage-snooze-btn rounded-full"
+                                      title={t("attentionInbox.actionSnooze")}
+                                      aria-label={t(
+                                        "attentionInbox.actionSnooze",
+                                      )}
+                                      disabled={isRowBusy}
+                                      onClick={() =>
+                                        void handleRowQuickSnooze(item)
+                                      }
+                                    >
+                                      {rowBusy?.id === item.id &&
+                                      rowBusy.action === "snooze" ? (
+                                        <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
+                                      ) : (
+                                        <Clock className="size-3.5" />
+                                      )}
+                                    </Button>
                                   )}
                                   <span
                                     className="inline-flex size-5 items-center justify-center text-muted-foreground"

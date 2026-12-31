@@ -2441,6 +2441,9 @@
   .master-triage-row-line {
     padding: 8px;
   }
+  .master-triage-snooze-btn {
+    display: none;
+  }
   .master-side-drawer,
   .master-side-drawer.is-origin {
     width: 100%;

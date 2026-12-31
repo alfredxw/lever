@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AttentionItem } from "../src/features/inbox/attentionModel.ts";
 import {
+  canQuickActAsyncRow,
   clampDeckIndex,
   filterActiveStackItems,
+  getAsyncRowQuickActionKind,
   isBatchCleanableItem,
   isPlainAutomationReportItem,
   isReportOrFailedAutomationItem,
@@ -222,5 +224,71 @@ describe("floatingStackModel", () => {
       shiftKey: true,
     });
     assert.deepEqual([...shifted.next], ["a1", "w1", "w3"]);
+  });
+
+  it("decouples single-row quick actions from bulk-clear protection", () => {
+    const plain = makeItem("auto-plain", {
+      domain: "automation",
+      kind: "automation_run",
+      effectiveStatus: "completed",
+    });
+    const pendingDecision = makeItem("auto-decision", {
+      domain: "automation",
+      kind: "automation_run",
+      effectiveStatus: "completed",
+      automationRun: {
+        id: "ar-dec",
+        pendingNotificationRunId: "run-dec",
+      } as NonNullable<AttentionItem["automationRun"]>,
+    });
+    const failed = makeItem("auto-failed", {
+      domain: "automation",
+      kind: "automation_run",
+      effectiveStatus: "failed",
+    });
+    const linked = makeItem("auto-linked", {
+      domain: "automation",
+      kind: "automation_run",
+      effectiveStatus: "completed",
+      linkedIssues: [{ id: "iss-1" } as NonNullable<AttentionItem["issue"]>],
+    });
+    const work = makeItem("work-1", {
+      domain: "works",
+      kind: "work_item",
+      workReason: "triage",
+    });
+    const offline = makeItem("auto-offline", {
+      domain: "automation",
+      kind: "automation_run",
+      online: false,
+    });
+    const readOnly = makeItem("auto-ro", {
+      domain: "automation",
+      kind: "automation_run",
+      canControl: false,
+    });
+    const blocker = makeItem("req-1", {
+      domain: "agent",
+      kind: "approval",
+    });
+
+    // Protected automations stay excluded from blind bulk-clear, yet support single-row quick dismiss/re-run.
+    assert.equal(isBatchCleanableItem(pendingDecision), false);
+    assert.equal(isBatchCleanableItem(failed), false);
+    assert.equal(canQuickActAsyncRow(pendingDecision), true);
+    assert.equal(canQuickActAsyncRow(failed), true);
+
+    assert.equal(getAsyncRowQuickActionKind(plain), "plain_report");
+    assert.equal(
+      getAsyncRowQuickActionKind(pendingDecision),
+      "pending_decision",
+    );
+    assert.equal(getAsyncRowQuickActionKind(failed), "failed_automation");
+    assert.equal(getAsyncRowQuickActionKind(linked), "linked_automation");
+    assert.equal(getAsyncRowQuickActionKind(work), "work_item");
+
+    assert.equal(getAsyncRowQuickActionKind(offline), null);
+    assert.equal(getAsyncRowQuickActionKind(readOnly), null);
+    assert.equal(getAsyncRowQuickActionKind(blocker), null);
   });
 });

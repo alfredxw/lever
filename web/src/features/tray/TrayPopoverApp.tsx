@@ -291,9 +291,23 @@ function UnifiedPendingCard({
         };
       case "automation_run":
         return {
-          label: zh ? "自动化" : "Automation",
-          tone: "neutral" as const,
-          icon: <Clock className="size-3.5 text-muted-foreground" />,
+          label: item.blocking
+            ? zh
+              ? "待确认"
+              : "Needs Action"
+            : zh
+              ? "自动化"
+              : "Automation",
+          tone: item.blocking ? ("attention" as const) : ("neutral" as const),
+          icon: (
+            <Clock
+              className={
+                item.blocking
+                  ? "size-3.5 text-(--status-attention)"
+                  : "size-3.5 text-muted-foreground"
+              }
+            />
+          ),
         };
       case "work_item":
         return {
@@ -520,6 +534,32 @@ function UnifiedPendingCard({
             >
               {zh ? "打开" : "Open"}
               <ArrowUpRight className="size-3" />
+            </Button>
+          </>
+        ) : item.kind === "automation_run" && item.automationRunId ? (
+          <>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => onOpen(item.target)}
+            >
+              {zh ? "去处理" : "Review"}
+              <ArrowUpRight className="size-3" />
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              disabled={action.isPending}
+              onClick={() => action.mutate({ type: "clean-auto" })}
+            >
+              {action.isPending ? (
+                <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+              ) : (
+                <X className="size-3" />
+              )}
+              {zh ? "忽略" : "Dismiss"}
             </Button>
           </>
         ) : item.cleanable && item.kind === "work_item" && item.issueId ? (

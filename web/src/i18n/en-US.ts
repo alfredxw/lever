@@ -2828,6 +2828,8 @@ export const enUS = {
   "attachments.retryUpload": "Retry upload of {{name}}",
   "attachments.upgradeRequired":
     "The target device is running an older Lever version and cannot accept files over 20 MB. Please update it first.",
+  "attachments.uploadUnconfirmed":
+    "Upload not confirmed. Retry to check the original attachment.",
   "attachments.offlineTooLarge":
     "The target device is offline. Videos and files over 20 MB require the device to be online.",
   "attachments.videoPreview": "Video preview",
@@ -6891,6 +6893,7 @@ export const enUS = {
   "attentionInbox.layoutSplit": "Cards + Secretary",
   "attentionInbox.layoutChatOnly": "Lever Chat Only",
   "attentionInbox.kind.automation": "Automation",
+  "attentionInbox.kind.automationNeedsAction": "Needs Action",
   "attentionInbox.kind.automationFailed": "Automation Failed",
   "attentionInbox.kind.workTriage": "Triage",
   "attentionInbox.kind.workDeadline": "Due Soon",
@@ -7049,8 +7052,11 @@ export const enUS = {
   "attentionInbox.railAsync": "Async ({{count}})",
   "attentionInbox.contextStepsCount": "{{count}} steps",
   "attentionInbox.triageSelectRow": "Select item",
+  "attentionInbox.triageProtectedRowHint": "Contains pending decisions or errors; protected from bulk clear",
   "attentionInbox.triageExpandRow": "Expand full details",
   "attentionInbox.triageCollapseRow": "Collapse details",
+  "attentionInbox.rowDismissedToast": "Dismissed item",
+  "attentionInbox.rowUndoRestoredToast": "Restored item to pending",
   "attentionInbox.bulkSelectedCount": "{{count}} selected",
   "attentionInbox.bulkMarkHandled": "Mark handled",
   "attentionInbox.bulkAcceptWorks": "Accept to board",

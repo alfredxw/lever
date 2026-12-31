@@ -581,6 +581,7 @@ export default function TerminalPane({
       socket = connection;
       connection.binaryType = "arraybuffer";
       const active = () => !disposed && socket === connection;
+      let receivingSnapshot = false;
       // Batch rapid binary PTY output frames per animation frame while preserving
       // exact ordering against control JSON frames and per-frame ack credits.
       let queuedChunks: Uint8Array[] = [];
@@ -723,7 +724,8 @@ export default function TerminalPane({
               startedRef.current = true;
               notifyStarted.current?.();
             }
-            if (message.incremental && !message.resync) {
+            receivingSnapshot = !message.incremental || !!message.resync;
+            if (!receivingSnapshot) {
               // Incremental resume keeps existing screen and scrollback intact.
               afterOutput(() => applySize(message.cols, message.rows));
             } else {
@@ -739,6 +741,7 @@ export default function TerminalPane({
             afterOutput(() => applySize(message.cols, message.rows));
             break;
           case "ready": {
+            receivingSnapshot = false;
             if (typeof message.seq === "number") lastSeq = message.seq;
             if (message.generation) generation = message.generation;
             const nextMode: "control" | "observe" = readOnly
@@ -804,8 +807,13 @@ export default function TerminalPane({
         }
       };
       connection.onclose = (event) => {
-        clearQueuedOutput();
+        // lastSeq already includes these bytes. Keep them in xterm's ordered
+        // write queue before reconnecting after that sequence.
+        flushQueuedOutput();
         if (!active() || finished) return;
+        // A full snapshot shares one sequence across all chunks. Until ready
+        // confirms the entire screen, reconnect with a fresh snapshot.
+        if (receivingSnapshot) lastSeq = 0;
         writable = false;
         term.options.disableStdin = true;
         if (event.code === 1000 && event.reason === "terminal ended") {

@@ -2710,6 +2710,8 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "attachments.retryUpload": "重试上传 {{name}}",
   "attachments.upgradeRequired":
     "目标设备 Lever 版本过旧，暂不支持超过 20 MB 的附件，请先升级。",
+  "attachments.uploadUnconfirmed":
+    "暂未确认上传结果，重试时会先检查原附件。",
   "attachments.offlineTooLarge":
     "目标设备当前离线，超过 20 MB 的视频或文件需等设备在线后发送。",
   "attachments.videoPreview": "视频预览",
@@ -6654,6 +6656,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "attentionInbox.layoutSplit": "卡片流 + 秘书",
   "attentionInbox.layoutChatOnly": "仅 Lever 对话",
   "attentionInbox.kind.automation": "自动化提案",
+  "attentionInbox.kind.automationNeedsAction": "待确认",
   "attentionInbox.kind.automationFailed": "自动化异常",
   "attentionInbox.kind.workTriage": "待分诊",
   "attentionInbox.kind.workDeadline": "即将截止",
@@ -6812,8 +6815,11 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "attentionInbox.railAsync": "异步事项 ({{count}})",
   "attentionInbox.contextStepsCount": "{{count}} 个步骤",
   "attentionInbox.triageSelectRow": "选中此项",
+  "attentionInbox.triageProtectedRowHint": "含待确认项或异常，不参与一键清空，请单条操作",
   "attentionInbox.triageExpandRow": "展开完整详情",
   "attentionInbox.triageCollapseRow": "收起详情",
+  "attentionInbox.rowDismissedToast": "已忽略此项",
+  "attentionInbox.rowUndoRestoredToast": "已撤销，恢复此项到待处理",
   "attentionInbox.bulkSelectedCount": "已选 {{count}} 项",
   "attentionInbox.bulkMarkHandled": "标为已处理",
   "attentionInbox.bulkAcceptWorks": "接受到看板",

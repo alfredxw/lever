@@ -16,10 +16,35 @@ export function isRunningBlockerItem(item: AttentionItem): boolean {
   );
 }
 
+export type AsyncRowQuickActionKind =
+  | "plain_report"
+  | "pending_decision"
+  | "failed_automation"
+  | "linked_automation"
+  | "work_item";
+
 export function isBatchCleanableItem(item: AttentionItem): boolean {
   const mode = bindingModeOfAttentionItem(item);
   if (mode === "decision" || mode === "recovery") return false;
   return item.online && item.canControl;
+}
+
+export function canQuickActAsyncRow(item: AttentionItem): boolean {
+  if (isRunningBlockerItem(item)) return false;
+  return item.online && item.canControl;
+}
+
+export function getAsyncRowQuickActionKind(
+  item: AttentionItem,
+): AsyncRowQuickActionKind | null {
+  if (!canQuickActAsyncRow(item)) return null;
+  if (item.kind === "work_item") return "work_item";
+  if (item.kind !== "automation_run") return null;
+  const mode = bindingModeOfAttentionItem(item);
+  if (mode === "decision") return "pending_decision";
+  if (mode === "recovery") return "failed_automation";
+  if (mode === "board_state") return "linked_automation";
+  return "plain_report";
 }
 
 export function isPlainAutomationReportItem(item: AttentionItem): boolean {
