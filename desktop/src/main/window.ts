@@ -144,6 +144,95 @@ export function applyWindowsCaptionTheme(
   }
 }
 
+// Windows can launch the installer before Electron asks whether to quit.
+// Ask only the workbench windows that would veto the close, without
+// dispatching beforeunload (which also saves drafts and announces closure).
+let confirmedForUpdate = new WeakSet<BrowserWindow>();
+
+export function allowDiscard(win: BrowserWindow, locale: string): boolean {
+  if (confirmedForUpdate.delete(win)) return true;
+  const text = nativeText(locale, process.platform);
+  const choice = dialog.showMessageBoxSync(win, {
+    type: "question",
+    buttons: [text.unsavedLeave, text.unsavedStay],
+    defaultId: 1,
+    cancelId: 1,
+    title: text.unsavedTitle,
+    message: text.unsavedTitle,
+    detail: text.unsavedMessage,
+  });
+  if (choice !== 0) confirmedForUpdate = new WeakSet();
+  return choice === 0;
+}
+
+export type WindowsUpdateConsent = { approve: () => void; release: () => void };
+
+export async function confirmWindowsUpdate(
+  windows: BrowserWindow[],
+  locale: string,
+  checkBusy: () => Promise<void>,
+): Promise<"clean" | "cancel" | WindowsUpdateConsent> {
+  // A renderer that stops responding must not leave the backend suspended.
+  const check = async (win: BrowserWindow) => {
+    if (win.isDestroyed()) return;
+    try {
+      const clean = await win.webContents.executeJavaScript(
+        'window.dispatchEvent(new Event("lever:check-unsaved", {cancelable: true}))',
+      );
+      if (!clean && !win.isDestroyed()) return win;
+    } catch (error) {
+      if (!win.isDestroyed()) throw error;
+    }
+  };
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const pending = await Promise.race([
+    Promise.all(windows.map(check)),
+    new Promise<never>((_, reject) => {
+      timeout = setTimeout(
+        () => reject(new Error("Timed out checking unsaved changes")),
+        5000,
+      );
+    }),
+  ]).finally(() => clearTimeout(timeout));
+  // A slow renderer can take seconds to reply. Check for remote work
+  // after the probe and before asking anyone to discard edits.
+  await checkBusy();
+  const dirty = pending.filter((win): win is BrowserWindow => !!win && !win.isDestroyed());
+  if (!dirty.length) return "clean";
+  const disabled: BrowserWindow[] = [];
+  const release = () => {
+    for (const win of disabled) {
+      if (!win.isDestroyed()) win.setEnabled(true);
+    }
+  };
+  try {
+    for (const win of dirty) {
+      if (win.isDestroyed()) continue;
+      if (!allowDiscard(win, locale)) {
+        release();
+        return "cancel";
+      }
+      // Consent covers only existing edits. Prevent new input while other
+      // dialogs, the final busy check and installer handoff are pending.
+      if (!win.isDestroyed() && win.isEnabled()) {
+        win.setEnabled(false);
+        disabled.push(win);
+      }
+    }
+    return {
+      approve: () => {
+        for (const win of dirty) {
+          if (!win.isDestroyed()) confirmedForUpdate.add(win);
+        }
+      },
+      release,
+    };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
 export function createMainWindow(opts: {
   dataDir: string;
   getTrustedOrigin: () => string;
@@ -295,17 +384,7 @@ export function createMainWindow(opts: {
       event.preventDefault();
       return;
     }
-    const text = nativeText(opts.getLocale(), process.platform);
-    const choice = dialog.showMessageBoxSync(win, {
-      type: "question",
-      buttons: [text.unsavedLeave, text.unsavedStay],
-      defaultId: 1,
-      cancelId: 1,
-      title: text.unsavedTitle,
-      message: text.unsavedTitle,
-      detail: text.unsavedMessage,
-    });
-    if (choice === 0) {
+    if (allowDiscard(win, opts.getLocale())) {
       event.preventDefault();
     } else {
       opts.onQuitCancelled();

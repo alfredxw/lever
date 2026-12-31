@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import { buildSync } from "esbuild";
 import type { UpdatesService } from "../src/main/updater.ts";
+import type { WindowsUpdateConsent } from "../src/main/window.ts";
 
 // Run the real desktop service with independent Electron and electron-updater
 // emitters. No app, backend, network, writable-directory probe or installer.
@@ -20,6 +21,7 @@ const requireNode = createRequire(import.meta.url);
 
 async function fixture(platform = "darwin") {
   const native = new EventEmitter();
+  const app = Object.assign(new EventEmitter(), { isPackaged: true });
   const calls: string[] = [];
   const info = { version: "2.0.0" };
   const updater = Object.assign(new EventEmitter(), {
@@ -42,7 +44,7 @@ async function fixture(platform = "darwin") {
     mod,
     (id: string) => {
       if (id === "electron")
-        return { app: { isPackaged: true }, autoUpdater: native };
+        return { app, autoUpdater: native };
       if (id === "electron-updater")
         return { autoUpdater: updater, CancellationToken: class {} };
       if (id === "./sidecar") return sidecar;
@@ -58,6 +60,9 @@ async function fixture(platform = "darwin") {
     sidecarBinary: "",
     getWindows: () => [],
     showMainWindow: () => {},
+    confirmWindowsUpdate: undefined as
+      | ((checkBusy: () => Promise<void>) => Promise<"clean" | "cancel" | WindowsUpdateConsent>)
+      | undefined,
     prepareRestart: async () => {
       calls.push("pause");
       return async () => {
@@ -74,7 +79,7 @@ async function fixture(platform = "darwin") {
   const service = new mod.exports.UpdatesService(opts);
   await service.check();
   await service.download();
-  return { service, updater, native, calls, sidecar, opts };
+  return { service, updater, app, native, calls, sidecar, opts };
 }
 
 test("macOS waits for native readiness, including across a slow preparation", async (t) => {
@@ -142,6 +147,82 @@ test("Windows synchronous errors and thrown exceptions both undo the pause", asy
     assert.equal(service.state().error, "failed");
     assert.deepEqual(calls, ["pause", "quit", "reopen", "resume"]);
   }
+});
+
+test("declining an unsaved window cancels before Windows can launch the installer", async () => {
+  const { service, updater, native, calls, opts } = await fixture("win32");
+  opts.confirmWindowsUpdate = async () => {
+    calls.push("stay");
+    return "cancel";
+  };
+  updater.quitAndInstall = () => {
+    calls.push("install");
+    native.emit("before-quit-for-update");
+  };
+  await service.restartToUpdate(true);
+  assert.deepEqual(calls, ["pause", "stay", "resume"]);
+  assert.equal(service.state().status, "ready");
+  opts.confirmWindowsUpdate = async () => ({
+    approve: () => calls.push("approved"),
+    release: () => calls.push("released"),
+  });
+  await service.restartToUpdate(true);
+  assert.deepEqual(calls.slice(3), ["pause", "quit", "install", "approved", "released"]);
+});
+
+test("a rejected Windows spawn vetoes only its already scheduled quit", async () => {
+  const { service, updater, native, app, calls, opts } = await fixture("win32");
+  opts.confirmWindowsUpdate = async () => ({
+    approve: () => calls.push("approved"),
+    release: () => calls.push("released"),
+  });
+  updater.quitAndInstall = () => {
+    queueMicrotask(() => updater.emit("error", new Error("spawn rejected")));
+    setImmediate(() => {
+      native.emit("before-quit-for-update");
+      const event = new Event("before-quit", { cancelable: true });
+      app.emit("before-quit", event);
+      calls.push(event.defaultPrevented ? "kept" : "exited");
+    });
+  };
+  await service.restartToUpdate(true);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ["pause", "quit", "released", "reopen", "resume", "kept"]);
+  assert.equal(service.state().status, "error");
+  assert.equal(native.listenerCount("before-quit-for-update"), 0);
+  assert.equal(app.listenerCount("before-quit"), 0);
+});
+
+test("Windows rechecks for remote work after a discard dialog but not on a clean restart", async () => {
+  const { service, updater, native, sidecar, calls, opts } = await fixture("win32");
+  let busy = false;
+  let checks = 0;
+  sidecar.isDesktopRestartBusy = async () => {
+    checks++;
+    return busy;
+  };
+  opts.confirmWindowsUpdate = async (checkBusy) => {
+    await checkBusy();
+    busy = true;
+    return {
+      approve: () => calls.push("approved"),
+      release: () => calls.push("released"),
+    };
+  };
+  updater.quitAndInstall = () => {
+    native.emit("before-quit-for-update");
+  };
+  await assert.rejects(service.restartToUpdate(), /desktop_restart_busy/);
+  assert.equal(checks, 2);
+  assert.deepEqual(calls, ["released"]);
+  busy = false;
+  opts.confirmWindowsUpdate = async (checkBusy) => {
+    await checkBusy();
+    return "clean";
+  };
+  await service.restartToUpdate();
+  assert.equal(checks, 3);
+  assert.deepEqual(calls, ["released", "quit"]);
 });
 
 test("native handoff commits once and late errors cannot resume a quitting backend", async () => {

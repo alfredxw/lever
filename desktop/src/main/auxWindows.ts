@@ -1,7 +1,6 @@
 import {
   BrowserWindow,
   clipboard,
-  dialog,
   Menu,
   nativeTheme,
   screen,
@@ -31,7 +30,7 @@ import {
   readJsonFile,
   writeJsonFileAtomic,
 } from "./util";
-import { applyWindowsCaptionTheme } from "./window";
+import { allowDiscard, applyWindowsCaptionTheme } from "./window";
 import { createWindowOpenGuard } from "./windowOpenGuard";
 
 const AUX_WINDOW_STATE_FILE = "desktop-aux-window-state.json";
@@ -468,17 +467,7 @@ export class AuxiliaryWindowManager {
         event.preventDefault();
         return;
       }
-      const text = nativeText(this.opts.getLocale(), process.platform);
-      const choice = dialog.showMessageBoxSync(win, {
-        type: "question",
-        buttons: [text.unsavedLeave, text.unsavedStay],
-        defaultId: 1,
-        cancelId: 1,
-        title: text.unsavedTitle,
-        message: text.unsavedTitle,
-        detail: text.unsavedMessage,
-      });
-      if (choice === 0) {
+      if (allowDiscard(win, this.opts.getLocale())) {
         event.preventDefault();
       } else {
         this.opts.onQuitCancelled?.();
@@ -583,8 +572,8 @@ export class AuxiliaryWindowManager {
         clearTimeout(entry.saveTimer);
         entry.saveTimer = undefined;
       }
-      if (this.entries.get(req.key) === entry) {
-        this.entries.delete(req.key);
+      if (this.entries.get(entry.key) === entry) {
+        this.entries.delete(entry.key);
       }
       this.byWebContents.delete(wcId);
       if (this.entries.size === 0) {
@@ -659,6 +648,14 @@ export class AuxiliaryWindowManager {
   }
 
   closeAll(): void {
+    // A note can veto the close. Its window and sender stay registered until
+    // the existing "closed" listener runs, just like a direct window close.
+    for (const win of this.getWindows()) {
+      if (!win.isDestroyed()) win.close();
+    }
+  }
+
+  destroyAll(): void {
     for (const entry of [...this.entries.values()]) {
       if (entry.saveTimer) {
         clearTimeout(entry.saveTimer);

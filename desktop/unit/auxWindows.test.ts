@@ -1,13 +1,193 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import test from "node:test";
+import { buildSync } from "esbuild";
+import type { AuxiliaryWindowManager } from "../src/main/auxWindows.ts";
 import {
   AUXILIARY_WINDOW_DEFAULTS,
   auxiliaryWindowURL,
   computeAuxiliaryWindowBounds,
   validateAuxiliaryWindowRequest,
 } from "../src/shared/validation.ts";
+
+function loadWindowManagers(electron: object) {
+  const bundle = buildSync({
+    stdin: {
+      contents: `export { AuxiliaryWindowManager } from "./auxWindows";
+        export { allowDiscard, confirmWindowsUpdate } from "./window";`,
+      resolveDir: resolve(import.meta.dirname, "../src/main"),
+    },
+    bundle: true, platform: "node", format: "cjs", write: false,
+    external: ["electron", "./util"],
+  }).outputFiles[0].text;
+  const requireNode = createRequire(import.meta.url);
+  const mod = { exports: {} as {
+    AuxiliaryWindowManager: typeof AuxiliaryWindowManager;
+  } & Pick<typeof import("../src/main/window.ts"), "allowDiscard" | "confirmWindowsUpdate"> };
+  new Function("module", "require", bundle)(mod, (id: string) => {
+    if (id === "electron") return electron;
+    if (id === "./util") return { installTrustedSessionGuards() {} };
+    if (id.startsWith("node:")) return requireNode(id);
+    throw new Error(id);
+  });
+  return mod.exports;
+}
+
+test("Windows installation prompts only dirty windows and consumes consent only at handoff", async () => {
+  let choice = 1;
+  let prompts = 0;
+  const { allowDiscard, confirmWindowsUpdate } = loadWindowManagers({
+    dialog: { showMessageBoxSync() { prompts++; return choice; } },
+  });
+  function windowFor(clean: boolean) {
+    let enabled = true;
+    return {
+      isDestroyed: () => false,
+      isEnabled: () => enabled,
+      setEnabled: (value: boolean) => { enabled = value; },
+      webContents: {
+        async executeJavaScript(code: string) {
+          assert.match(code, /lever:check-unsaved/);
+          assert.doesNotMatch(code, /beforeunload/);
+          return clean;
+        },
+      },
+    } as unknown as Electron.BrowserWindow;
+  }
+  const clean = windowFor(true);
+  const dirty = windowFor(false);
+  const idle = async () => {};
+  const check = () => confirmWindowsUpdate([clean, dirty], "en-US", idle);
+  assert.equal(await confirmWindowsUpdate([clean], "en-US", idle), "clean");
+  assert.equal(prompts, 0);
+  assert.equal(await check(), "cancel");
+  assert.equal(prompts, 1);
+  choice = 0;
+  const failed = await check();
+  assert.ok(typeof failed === "object");
+  assert.equal(dirty.isEnabled(), false);
+  assert.equal(clean.isEnabled(), true);
+  failed.release();
+  assert.equal(dirty.isEnabled(), true);
+  // An installer failure before handoff must not approve a later close.
+  choice = 1;
+  assert.equal(allowDiscard(dirty, "en-US"), false);
+  assert.equal(prompts, 3);
+  choice = 0;
+  const commit = await check();
+  assert.ok(typeof commit === "object");
+  commit.approve();
+  commit.release();
+  choice = 1;
+  assert.equal(allowDiscard(dirty, "en-US"), true);
+  assert.equal(prompts, 4);
+  assert.equal(allowDiscard(clean, "en-US"), false);
+  assert.equal(allowDiscard(dirty, "en-US"), false);
+  assert.equal(prompts, 6);
+});
+
+test("a later Windows update veto restores only windows disabled after consent", async () => {
+  const enabled = [true, false, true];
+  const windows = enabled.map((_, i) => ({
+    isDestroyed: () => false,
+    isEnabled: () => enabled[i],
+    setEnabled: (value: boolean) => { enabled[i] = value; },
+    webContents: { executeJavaScript: async () => false },
+  } as unknown as Electron.BrowserWindow));
+  const { confirmWindowsUpdate } = loadWindowManagers({
+    dialog: { showMessageBoxSync(win: Electron.BrowserWindow) {
+      if (win !== windows[2]) return 0;
+      assert.deepEqual(enabled, [false, false, true]);
+      return 1;
+    } },
+  });
+  assert.equal(await confirmWindowsUpdate(windows, "en-US", async () => {}), "cancel");
+  assert.deepEqual(enabled, [true, false, true]);
+});
+
+test("a new task during the Windows renderer probe blocks even a clean install", async () => {
+  const { confirmWindowsUpdate } = loadWindowManagers({});
+  let busy = false;
+  const win = {
+    isDestroyed: () => false,
+    webContents: { executeJavaScript: async () => { busy = true; return true; } },
+  } as unknown as Electron.BrowserWindow;
+  await assert.rejects(confirmWindowsUpdate([win], "en-US", async () => {
+    if (busy) throw new Error("desktop_restart_busy");
+  }), /desktop_restart_busy/);
+});
+
+test("closing the main window respects note drafts and retains cancelled windows", () => {
+  let nextId = 0;
+  let prompts = 0;
+  let forced = 0;
+  let choice = 1;
+  class Window extends EventEmitter {
+    static getFocusedWindow = () => null;
+    closed = false;
+    webContents = Object.assign(new EventEmitter(), {
+      id: ++nextId,
+      isDestroyed: () => this.closed,
+      setWindowOpenHandler() {},
+    });
+    isDestroyed() { return this.closed; }
+    async loadURL() {}
+    close() {
+      this.emit("close");
+      if (this.webContents.id === dirtyId) {
+        let leave = false;
+        this.webContents.emit("will-prevent-unload", {
+          preventDefault: () => { leave = true; },
+        });
+        if (!leave) return;
+      }
+      this.closed = true;
+      this.emit("closed");
+    }
+    destroy() {
+      forced++;
+      this.closed = true;
+      this.emit("closed");
+    }
+  }
+  const windows = loadWindowManagers({
+    BrowserWindow: Window,
+    nativeTheme: {},
+    dialog: { showMessageBoxSync: () => { prompts++; return choice; } },
+    screen: {
+      getCursorScreenPoint: () => ({}),
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1200, height: 900 } }),
+    },
+  });
+  const manager = new windows.AuxiliaryWindowManager({
+    dataDir: "", getTrustedOrigin: () => "http://localhost", getPairUrl: () => "",
+    getAdditionalArguments: () => [], getAnchorWindow: () => null,
+    getLocale: () => "en-US", preloadPath: "", isDev: false,
+    viewShortcuts: { onReload() {}, onZoom() {}, onToggleDevTools() {} },
+  });
+  for (const key of ["dirty", "clean"]) {
+    manager.open({ kind: "note", key, path: "/popout/note?id=" + key });
+  }
+  const [dirty, clean] = manager.getWindows();
+  assert.ok(dirty && clean);
+  const dirtyId = dirty.webContents.id;
+  manager.closeAll();
+  assert.equal(prompts, 1);
+  assert.equal(forced, 0);
+  assert.equal(clean.isDestroyed(), true);
+  assert.equal(manager.isAuxiliaryWebContents(dirty.webContents), true);
+  assert.deepEqual(manager.listKeys(), ["dirty"]);
+  manager.updateKey(dirty.webContents, "edited");
+  assert.deepEqual(manager.listKeys(), ["edited"]);
+  choice = 0;
+  manager.closeAll();
+  assert.equal(prompts, 2);
+  assert.equal(forced, 0);
+  assert.deepEqual(manager.listKeys(), []);
+});
 
 test("validateAuxiliaryWindowRequest accepts valid html, media, and note requests and normalizes fields", () => {
   const htmlReq = validateAuxiliaryWindowRequest({

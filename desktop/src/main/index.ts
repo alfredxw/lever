@@ -48,7 +48,7 @@ import {
   readJsonFile,
   writeJsonFileAtomic,
 } from "./util";
-import { applyWindowsCaptionTheme, createMainWindow } from "./window";
+import { applyWindowsCaptionTheme, confirmWindowsUpdate, createMainWindow } from "./window";
 
 interface CliFlags {
   dataDir: string;
@@ -363,7 +363,8 @@ app.on("second-instance", () => {
   }
 });
 
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
+  if (event.defaultPrevented) return;
   appQuitting = true;
   trayService?.markQuitting();
 });
@@ -377,7 +378,7 @@ app.on("will-quit", () => {
   unregisterPowerListeners?.();
   unregisterPowerListeners = null;
   browserService.reset();
-  auxWindowsService?.closeAll();
+  auxWindowsService?.destroyAll();
   auxWindowsService = null;
   updatesService?.stop();
   trayService?.stop();
@@ -402,7 +403,11 @@ app.on("window-all-closed", () => {
 
 app.on("activate", (_event, hasVisibleWindows) => {
   if (appQuitting || trayService?.isQuitting()) return;
-  if (!hasVisibleWindows) {
+  // A note can stay open after its main window has closed.
+  if (
+    !hasVisibleWindows ||
+    (!trayService?.getMainWindow() && auxWindowsService?.hasVisibleWindows())
+  ) {
     trayService?.showMainWindow();
   }
 });
@@ -681,12 +686,18 @@ async function boot(): Promise<void> {
     mainWindow = win;
     browserService.attachWindow(win);
     tray.attachMainWindow(win);
+    // An auxiliary window may veto an app quit before this window finishes
+    // closing. Do not ask it to close a second time after that cancellation.
+    let closingForQuit = false;
+    win.on("close", () => {
+      closingForQuit = appQuitting;
+    });
     win.on("closed", () => {
       if (mainWindow === win) {
         mainWindow = null;
         browserService.attachWindow(null);
       }
-      if (!appQuitting && !tray.shouldCloseToTray()) {
+      if (!closingForQuit && !appQuitting && !tray.shouldCloseToTray()) {
         auxWindows.closeAll();
       }
     });
@@ -740,6 +751,14 @@ async function boot(): Promise<void> {
     showMainWindow: () => tray.showMainWindow(),
     onStateChange: (state) => tray.onUpdateState(state),
     prepareRestart: prepareUpdateRestart,
+    confirmWindowsUpdate: (checkBusy) => {
+      const main = tray.getMainWindow();
+      return confirmWindowsUpdate(
+        main ? [main, ...auxWindows.getWindows()] : auxWindows.getWindows(),
+        activeLocale,
+        checkBusy,
+      );
+    },
     onBeforeQuitAndInstall: () => {
       appQuitting = true;
       tray.markQuitting();

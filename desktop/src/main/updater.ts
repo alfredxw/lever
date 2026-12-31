@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import type { UpdatePreferences, UpdateState } from "../shared/contract";
 import { formatReleaseNotes, macAppBundlePath } from "../shared/validation";
 import { isDesktopRestartBusy } from "./sidecar";
+import type { WindowsUpdateConsent } from "./window";
 import { readJsonFile, writeJsonFileAtomic } from "./util";
 
 const UPDATE_STATE_FILE = "updater.json";
@@ -99,6 +100,9 @@ export class UpdatesService {
       showMainWindow: () => void;
       onStateChange?: (state: UpdateState) => void;
       prepareRestart: () => Promise<() => Promise<void>>;
+      confirmWindowsUpdate?: (
+        checkBusy: () => Promise<void>,
+      ) => Promise<"clean" | "cancel" | WindowsUpdateConsent>;
       onBeforeQuitAndInstall?: () => void;
       onQuitAndInstallFailed?: () => void;
       onLog?: (msg: string) => void;
@@ -566,7 +570,7 @@ export class UpdatesService {
 
   // quitAndInstall returns void, including when it reports a synchronous
   // error event. Only the native quit signal hands ownership to the installer.
-  private handOffInstall(): Promise<void> {
+  private handOffInstall(approveClose?: () => void): Promise<void> {
     return new Promise((resolve, reject) => {
       const cleanup = () => {
         nativeUpdater.off("before-quit-for-update", committed);
@@ -574,10 +578,23 @@ export class UpdatesService {
       };
       const committed = () => {
         cleanup();
+        approveClose?.();
         resolve();
       };
+      let returned = false;
       const failed = (error: unknown) => {
         cleanup();
+        // A rejected Windows spawn can still have a native quit queued
+        // for the next tick. Veto only the quit paired with that signal.
+        if (process.platform === "win32" && returned) {
+          const veto = (event: Electron.Event) => event.preventDefault();
+          const cancel = () => {
+            app.prependOnceListener("before-quit", veto);
+            queueMicrotask(() => app.off("before-quit", veto));
+          };
+          nativeUpdater.once("before-quit-for-update", cancel);
+          setImmediate(() => nativeUpdater.off("before-quit-for-update", cancel));
+        }
         reject(error);
       };
       nativeUpdater.once("before-quit-for-update", committed);
@@ -585,6 +602,7 @@ export class UpdatesService {
       try {
         this.opts.onBeforeQuitAndInstall?.();
         autoUpdater.quitAndInstall(false, true);
+        returned = true;
       } catch (error) {
         failed(error);
       }
@@ -597,14 +615,26 @@ export class UpdatesService {
       throw new Error("No downloaded update is ready to install");
     }
     this.restartPending = true;
+    const cancelled = Symbol("cancelled");
+    let consent: WindowsUpdateConsent | undefined;
     let rollback: (() => Promise<void>) | undefined;
     try {
       if (allowSuspend) rollback = await this.opts.prepareRestart();
-      // Retain the final database check even after an approved suspension.
-      if (
-        await isDesktopRestartBusy(this.opts.sidecarBinary, this.opts.dataDir)
-      ) {
-        throw new Error("desktop_restart_busy");
+      const checkBusy = async () => {
+        if (await isDesktopRestartBusy(this.opts.sidecarBinary, this.opts.dataDir)) {
+          throw new Error("desktop_restart_busy");
+        }
+      };
+      if (process.platform === "win32" && this.opts.confirmWindowsUpdate) {
+        const decision = await this.opts.confirmWindowsUpdate(checkBusy);
+        if (decision === "cancel") throw cancelled;
+        if (decision !== "clean") {
+          consent = decision;
+          // Another device may have started work while a dialog was open.
+          if (!allowSuspend) await checkBusy();
+        }
+      } else {
+        await checkBusy();
       }
       // Native errors can invalidate a staged update during the backend call.
       if (this.status !== "ready" || this.stopped) {
@@ -613,8 +643,11 @@ export class UpdatesService {
       this.status = "installing";
       this.errorText = "";
       this.emitState();
-      await this.handOffInstall();
+      await this.handOffInstall(consent?.approve);
     } catch (error) {
+      // Rollback can involve a slow backend. Restore editing immediately.
+      consent?.release();
+      consent = undefined;
       if (this.status === "installing") this.opts.onQuitAndInstallFailed?.();
       if (rollback) {
         try {
@@ -629,12 +662,14 @@ export class UpdatesService {
           return;
         }
       }
+      if (error === cancelled) return;
       if (this.status !== "installing") throw error;
       this.status = "error";
       this.errorText = error instanceof Error ? error.message : String(error);
       this.emitState();
       this.opts.onLog?.(`Update installation failed: ${this.errorText}`);
     } finally {
+      consent?.release();
       this.restartPending = false;
     }
   }
