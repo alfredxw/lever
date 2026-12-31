@@ -209,8 +209,8 @@ func (a *App) ComparisonResultsLazy(ctx context.Context, id string, lazyToolOutp
 	return results, nil
 }
 
-func (a *App) launchComparisonWorktreePrep(comparisonID, chatID string, slots []preparedComparisonSlot) {
-	if len(slots) == 0 {
+func (a *App) launchComparisonWorktreePrepLocked(comparisonID, chatID string, slots []preparedComparisonSlot) {
+	if len(slots) == 0 || a.closed {
 		return
 	}
 	prepCtx, cancel := context.WithCancel(a.ctx)

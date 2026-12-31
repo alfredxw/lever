@@ -99,6 +99,100 @@ func TestRunDependenciesWaitForAllParallelTasksToSucceed(t *testing.T) {
 	}
 }
 
+func TestRunDependenciesFollowConfirmedSteer(t *testing.T) {
+	f := newFixture(t)
+	chat := f.chat(f.agent("codex"))
+	active := f.send(chat.ID, "main", "", "[hang] waiting for instructions")
+	f.wait(active.ID, "running")
+	var queued model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), ChatID: chat.ID, Operation: "main", Delivery: "queue", Text: "[hang] add tests",
+	}, 200, &queued)
+	var waiters []model.Run
+	for _, deps := range [][]string{{queued.ID}, {active.ID, queued.ID}} {
+		var waiter model.Run
+		f.request("POST", "/messages", model.SendInput{
+			CommandID: app.ID(), ChatID: chat.ID, Operation: "topic", Text: "check results", AfterRunIDs: deps,
+		}, 200, &waiter)
+		waiters = append(waiters, waiter)
+	}
+	f.request("POST", "/runs/"+queued.ID+"/queue", map[string]string{"action": "send"}, 200, nil)
+	f.wait(queued.ID, "steered")
+	for _, waiter := range waiters {
+		var got model.Run
+		f.request("GET", "/runs/"+waiter.ID, nil, 200, &got)
+		if got.Status != "queued" || !slices.Equal(got.AfterRunIDs, []string{active.ID}) || len(got.WaitingOn) != 1 || got.WaitingOn[0].RunID != active.ID {
+			t.Fatalf("dependent still waits on merged message: ids=%v waitingOn=%+v", got.AfterRunIDs, got.WaitingOn)
+		}
+	}
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), ChatID: chat.ID, Operation: "main", Delivery: "steer", Text: "finish now",
+	}, 200, nil)
+	f.wait(active.ID, "completed")
+	for _, waiter := range waiters {
+		f.wait(waiter.ID, "completed")
+	}
+}
+
+func TestRunDependenciesRejectCycleThroughQueueOrder(t *testing.T) {
+	f := newFixture(t)
+	chat := f.chat(f.agent("codex"))
+	active := f.send(chat.ID, "main", "", "[hang] hold queue")
+	f.wait(active.ID, "running")
+	var first, second, other model.Run
+	input := model.SendInput{CommandID: app.ID(), ChatID: chat.ID, Operation: "main", Delivery: "queue", Text: "first"}
+	f.request("POST", "/messages", input, 200, &first)
+	input.CommandID, input.Text = app.ID(), "second"
+	f.request("POST", "/messages", input, 200, &second)
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), ChatID: chat.ID, Operation: "topic", Text: "after second", AfterRunIDs: []string{second.ID},
+	}, 200, &other)
+	// first -> other -> second -> first, with the last edge implied by FIFO.
+	input.CommandID, input.EditRunID, input.Text, input.AfterRunIDs = app.ID(), first.ID, first.Input, []string{other.ID}
+	f.request("POST", "/messages", input, 400, nil)
+
+	// Moving an independent Topic behind its own waiter creates the same
+	// problem even if the move removes every explicit dependency on the Topic.
+	var independent model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), ChatID: chat.ID, Operation: "topic", Text: "after active", AfterRunIDs: []string{active.ID},
+	}, 200, &independent)
+	input.CommandID, input.AfterRunIDs = app.ID(), []string{independent.ID}
+	f.request("POST", "/messages", input, 200, nil)
+	input.CommandID, input.EditRunID, input.Text, input.AfterRunIDs = app.ID(), independent.ID, independent.Input, nil
+	f.request("POST", "/messages", input, 400, nil)
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), ChatID: chat.ID, Operation: "main", Delivery: "steer", Text: "finish now",
+	}, 200, nil)
+	for _, run := range []model.Run{active, independent, first, second, other} {
+		f.wait(run.ID, "completed")
+	}
+}
+
+func TestRunDependenciesRejectNewMessageAheadOfReceipt(t *testing.T) {
+	f := newFixture(t)
+	chat := f.chat(f.agent("codex"))
+	active := f.send(chat.ID, "main", "", "[hang] hold queue")
+	f.wait(active.ID, "running")
+
+	var first, receipt, second model.Run
+	input := model.SendInput{CommandID: app.ID(), ChatID: chat.ID, Operation: "main", Delivery: "queue", Text: "first"}
+	f.request("POST", "/messages", input, 200, &first)
+	input.CommandID, input.Text = "delegation-receipt:"+app.ID(), "receipt"
+	f.request("POST", "/messages", input, 200, &receipt)
+	// Even a newly appended user message runs ahead of pending receipts.
+	input.CommandID, input.Text, input.AfterRunIDs = app.ID(), "after receipt", []string{receipt.ID}
+	f.request("POST", "/messages", input, 400, nil)
+	input.CommandID, input.Text, input.AfterRunIDs = app.ID(), "after first", []string{first.ID}
+	f.request("POST", "/messages", input, 200, &second)
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), ChatID: chat.ID, Operation: "main", Delivery: "steer", Text: "finish now",
+	}, 200, nil)
+	for _, run := range []model.Run{active, first, second, receipt} {
+		f.wait(run.ID, "completed")
+	}
+}
+
 func TestRunDependenciesFailClosedEditAndRunNow(t *testing.T) {
 	f := newFixture(t)
 	agent := f.agent("codex")

@@ -330,8 +330,8 @@ func (a *App) SendComparison(ctx context.Context, input model.ComparisonInput) (
 	if fresh {
 		a.analytics.ActionCompleted(analytics.ActionComparisonStarted)
 		if mode == model.ComparisonModeWorktree {
+			a.launchComparisonWorktreePrepLocked(comparison.ID, comparison.ChatID, preparedSlots)
 			a.mu.Unlock()
-			a.launchComparisonWorktreePrep(comparison.ID, comparison.ChatID, preparedSlots)
 			return comparison, nil
 		}
 		for _, sessionID := range comparison.SessionIDs {

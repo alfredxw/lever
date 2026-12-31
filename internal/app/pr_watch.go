@@ -77,9 +77,15 @@ func (a *App) prForgeClient() gitforge.Client {
 // alerts, marks old-SHA evidences stale on new pushes, and auto-stops on merge,
 // close, or consecutive read failures.
 func (a *App) StartPRWatches() {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
 	a.prWatchMu.Lock()
 	if a.prWatchesStarted {
 		a.prWatchMu.Unlock()
+		a.mu.Unlock()
 		return
 	}
 	a.prWatchesStarted = true
@@ -90,8 +96,9 @@ func (a *App) StartPRWatches() {
 		a.prPollActive = make(map[string]struct{})
 	}
 	a.prWatchMu.Unlock()
-
 	a.wg.Add(1)
+	a.mu.Unlock()
+
 	go func() {
 		defer a.wg.Done()
 		ticker := time.NewTicker(prWatchTickInterval)

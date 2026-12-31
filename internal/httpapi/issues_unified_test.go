@@ -397,8 +397,16 @@ func TestNoteIssuesSingleSourceBoundaryDeleteReasonAndExternalEdit(t *testing.T)
 	if err := os.WriteFile(notePath, []byte(extDisk), 0600); err != nil {
 		t.Fatal(err)
 	}
+	// A library-wide refresh must still find the one note linked to the Board.
+	if err := os.WriteFile(filepath.Join(notesDir, "Unlinked.md"), []byte("Unlinked"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	futureTime := time.Now().Add(2 * time.Second)
 	_ = os.Chtimes(notePath, futureTime, futureTime)
+	// Opening the composer can refresh the file cache before the Board.
+	if _, err := f.a.NoteReferences(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	f.request("GET", "/tasks/issues/"+keepIssue.ID, nil, 200, &keepIssue)
 	if keepIssue.Title != "Keep task edited externally" || !strings.Contains(keepIssue.Body, "External body detail") {
 		t.Fatalf("expected external .md edit reconciled into issue, got %+v", keepIssue)
@@ -419,6 +427,27 @@ func TestNoteIssuesSingleSourceBoundaryDeleteReasonAndExternalEdit(t *testing.T)
 	if len(afterRestore) != 1 || afterRestore[0].ID != keepIssue.ID {
 		t.Fatalf("expected only keepIssue restored (user-deleted issue must stay deleted), got %+v", afterRestore)
 	}
+
+	// Moving the file back with a file manager must restore the same Board
+	// projection, including local fields, without reviving user deletions.
+	var trashed model.TaskNote
+	f.request("PATCH", "/tasks/notes/"+noteID, map[string]any{"state": "deleted"}, 200, &trashed)
+	if err := os.Rename(filepath.Join(notesDir, trashed.Path), notePath); err != nil {
+		t.Fatal(err)
+	}
+	var snapshot model.WorksSnapshot
+	f.request("GET", "/tasks/snapshot", nil, 200, &snapshot)
+	if len(snapshot.Issues) != 1 || snapshot.Issues[0].ID != keepIssue.ID ||
+		snapshot.Issues[0].LocalNote != boardNote || snapshot.Issues[0].Priority != high {
+		t.Fatalf("unexpected issues after external restore: %+v", snapshot.Issues)
+	}
+	// Opening a saved issue link directly must work without visiting the Board.
+	f.request("PATCH", "/tasks/notes/"+noteID, map[string]any{"state": "deleted"}, 200, &trashed)
+	if err := os.Rename(filepath.Join(notesDir, trashed.Path), notePath); err != nil {
+		t.Fatal(err)
+	}
+	f.request("GET", "/tasks/issues/"+keepIssue.ID, nil, 200, &keepIssue)
+	f.request("GET", "/tasks/issues/"+delIssue.ID, nil, 404, nil)
 
 	// Toggling done on Board preserves custom frontmatter and rolls back SQLite if .md is read-only.
 	doneTrue := true
@@ -537,4 +566,35 @@ func indexOfSubstring(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+func TestNoteSearchAfterReferenceRefresh(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	dir := f.a.TaskNotesDirectory().Path
+	write := func(name, text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name+".md"), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	search := func(want int) {
+		t.Helper()
+		got, err := f.a.SearchNotes(ctx, "lighthouse")
+		if err != nil || len(got) != want {
+			t.Fatalf("search got %d notes, want %d: %v", len(got), want, err)
+		}
+	}
+	write("First", "lighthouse")
+	search(1)
+	write("Second", "lighthouse")
+	if _, err := f.a.NoteReferences(ctx); err != nil {
+		t.Fatal(err)
+	}
+	search(2)
+	write("Third", "lighthouse")
+	if _, err := f.a.SearchNotes(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	search(3)
 }

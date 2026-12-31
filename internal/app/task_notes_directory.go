@@ -109,6 +109,8 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, dir); err != nil {
 	}
 	a.notesDir = dir
 	a.noteFiles = nil
+	a.pendingNoteIssues = nil
+	a.noteSearchSynced = false
 	_, _ = notes.MigrateLegacyXMLDir(a.notesDir)
 	return model.TaskNotesDirectory{Path: dir}, nil
 }

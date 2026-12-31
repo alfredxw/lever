@@ -84,8 +84,8 @@ func (a *App) StartRemoteDelegationFollower() {
 		return
 	}
 	a.remoteDelegationStarted = true
-	a.mu.Unlock()
 	a.wg.Add(1)
+	a.mu.Unlock()
 	go a.runRemoteDelegationFollower()
 }
 

@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"lever/internal/model"
 )
@@ -135,5 +137,36 @@ func TestBrowserLiveBinaryFrameEncoding(t *testing.T) {
 	}
 	if got := binary.BigEndian.Uint32(buf[5:9]); got != 42 {
 		t.Fatalf("seq=%d want 42", got)
+	}
+}
+
+func TestBrowserLiveStopInterruptsBlockedWriter(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	h := &browserLiveHub{manager: newBrowserLiveManager(nil), stdin: w, closedCh: make(chan struct{})}
+	sent := make(chan error, 1)
+	go func() { sent <- h.sendBridge(strings.Repeat("x", 2<<20)) }()
+	// Synchronize with the write, then stop consuming the pipe.
+	if _, err := r.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	go func() { h.stop("shutdown"); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stop waited on a blocked bridge write")
+	}
+	select {
+	case err := <-sent:
+		if err == nil {
+			t.Fatal("unexpected complete write")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("command writer still running")
 	}
 }

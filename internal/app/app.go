@@ -92,7 +92,9 @@ type App struct {
 	memoryLocksMu            sync.Mutex
 	memoryLocks              map[string]*sync.Mutex
 	noteFiles                map[string]parsedNote
+	pendingNoteIssues        map[string]struct{}
 	noteSearchSynced         bool
+	noteSearchSyncing        bool
 	noteMutations            map[string]noteMutationRecord
 	noteMutationOrder        []string
 	taskAdapters             map[[2]string]plugin.TaskSourceAdapter
@@ -230,6 +232,7 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		a.Terminals.SetDefaultShell(termCfg.Shell)
 	}
 	a.mcpGateway = newMCPGateway(a)
+	a.browserLive = newBrowserLiveManager(a)
 	a.registerBuiltinChannelAdapters()
 	if err = migrateAgentPermissionPolicies(ctx, s); err != nil {
 		cancel()
@@ -350,7 +353,7 @@ func (a *App) Shutdown() {
 	a.mcpGateway.Close()
 	a.revokeSessionMCPToken("")
 	a.Terminals.Close()
-	a.browserLive.Close()
+	a.currentBrowserLiveManager().Close()
 	a.cancelEgoLiteSetup()
 	a.closeWorktreeTrashQueue()
 	a.footprints.Close()
@@ -2273,6 +2276,11 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 			if err = saveRunDependencies(ctx, tx, run.ID, afterRunIDs); err != nil {
 				return err
 			}
+			if len(afterRunIDs) > 0 || (!create && editing.SessionID != session.ID) {
+				if err := validateQueueCycle(ctx, tx, run.ID); err != nil {
+					return err
+				}
+			}
 			if err = store.SaveRun(tx, run); err != nil {
 				return err
 			}
@@ -2355,6 +2363,12 @@ SELECT 1 FROM runs WHERE session_id=? AND (
 			if len(afterRunIDs) > 0 {
 				if err = saveRunDependencies(ctx, tx, run.ID, afterRunIDs); err != nil {
 					return err
+				}
+				// New messages can jump ahead of queued delegation receipts.
+				if !create {
+					if err := validateQueueCycle(ctx, tx, run.ID); err != nil {
+						return err
+					}
 				}
 			}
 			if origin.automation != nil {
@@ -2486,6 +2500,9 @@ SELECT 1 FROM runs WHERE session_id=? AND (
 	}
 	if !fresh {
 		return run, nil
+	}
+	if origin.retry != nil {
+		a.cancelAutoRetryTimerLocked(origin.retry.ID)
 	}
 	a.recordRunAcceptedLocked(ctx, run, session, origin)
 	if origin.delegationWake == nil && !origin.idleCompaction {
@@ -2826,26 +2843,7 @@ func (a *App) stopInactiveLocked(ctx context.Context, runID string, pause bool) 
 		return conflict("This reply is no longer running")
 	}
 	if !pause && run.Status == "failed" && run.AutoRetryAt != "" {
-		a.cancelAutoRetryTimerLocked(runID)
-		var latest model.Run
-		cleared := false
-		err := a.Store.Write(ctx, func(tx *sql.Tx) error {
-			var err error
-			latest, err = store.Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE id=?", runID)
-			if err != nil {
-				return err
-			}
-			if latest.AutoRetryAt == "" && latest.AutoRetryReason == "" {
-				return nil
-			}
-			latest.AutoRetryAt = ""
-			latest.AutoRetryReason = ""
-			cleared = true
-			return store.SaveRun(tx, latest)
-		})
-		if err == nil && cleared && latest.Status == "failed" {
-			a.onRunTerminatedLocked(latest, runTerminationOptions{})
-		}
+		_, err := a.cancelAutoRetryLocked(ctx, runID)
 		return err
 	}
 	if !pause && model.Active(run.Status) {

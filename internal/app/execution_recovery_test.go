@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"lever/internal/model"
+	"lever/internal/provider"
 	"lever/internal/store"
 )
 
@@ -38,6 +39,44 @@ func seedActiveRunForRecoveryTest(t *testing.T, a *App, run model.Run) (model.Se
 		t.Fatal(err)
 	}
 	return session, run
+}
+
+func TestRestartDoesNotResumeUserCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		pause        bool
+		result       error
+	}{
+		{"stop", "interrupted", false, context.Canceled},
+		{"pause", "paused", true, provider.ErrPaused},
+		{"unconfirmed pause", "unknown", true, provider.ErrUnconfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Close()
+			session, run := seedActiveRunForRecoveryTest(t, a, model.Run{
+				ID: "stopping", Status: "running", CanPause: true,
+			})
+			e := a.newExecution(run, session, model.Profile{}, "", model.Provider{Type: "codex"}, nil)
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if err := e.stop(t.Context(), tc.pause); err != nil {
+				t.Fatal(err)
+			}
+			// The update begins while the provider is still acknowledging the user's request.
+			a.closed = true
+			if err := e.suspend(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			e.finalizeOutcome(tc.result)
+			if e.run.Status != tc.status || e.run.ResumeAfterShutdown {
+				t.Fatalf("status=%q resumeAfterShutdown=%v, want %q without automatic resume", e.run.Status, e.run.ResumeAfterShutdown, tc.status)
+			}
+		})
+	}
 }
 
 func TestIsTransientStoreErrorRecognizesCantOpen(t *testing.T) {

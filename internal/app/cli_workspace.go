@@ -112,10 +112,19 @@ func (a *App) SearchNotes(ctx context.Context, query string) ([]model.TaskNoteSu
 		a.notesMu.Unlock()
 		return nil, err
 	}
-	if len(catalog.changedNoteIDs) > 0 || len(catalog.removedNoteIDs) > 0 {
-		a.reconcileCatalogNoteIssuesLocked(ctx, catalog)
+	a.reconcileCatalogNoteIssuesLocked(ctx, catalog)
+	if len(catalog.summaries) == 0 && catalog.unavailable != nil {
+		a.notesMu.Unlock()
+		return nil, catalog.unavailable
 	}
-	needSync := !a.noteSearchSynced || len(catalog.changedNoteIDs) > 0 || len(catalog.removedNoteIDs) > 0
+	if query == "" {
+		a.notesMu.Unlock()
+		return catalog.summaries, nil
+	}
+	// A concurrent search can match the catalog directly while the index
+	// is being refreshed. Never publish overlapping snapshots out of order.
+	useIndex := a.Store != nil && !a.noteSearchSyncing
+	needSync := useIndex && !a.noteSearchSynced
 	var docs []store.NoteSearchDoc
 	if needSync {
 		docs = make([]store.NoteSearchDoc, 0, len(catalog.summaries))
@@ -133,22 +142,20 @@ func (a *App) SearchNotes(ctx context.Context, query string) ([]model.TaskNoteSu
 				Markdown:    n.Markdown,
 			})
 		}
+		a.noteSearchSyncing = true
 		a.noteSearchSynced = true
 	}
 	a.notesMu.Unlock()
 
-	if len(catalog.summaries) == 0 && catalog.unavailable != nil {
-		return nil, catalog.unavailable
-	}
-	if query == "" {
-		return catalog.summaries, nil
-	}
-	if needSync && a.Store != nil {
-		if syncErr := a.Store.SyncNoteSearchDocs(ctx, docs, catalog.unavailable == nil && len(catalog.broken) == 0); syncErr != nil {
-			a.notesMu.Lock()
+	if needSync {
+		syncErr := a.Store.SyncNoteSearchDocs(ctx, docs, catalog.unavailable == nil && len(catalog.broken) == 0)
+		a.notesMu.Lock()
+		a.noteSearchSyncing = false
+		if syncErr != nil {
 			a.noteSearchSynced = false
-			a.notesMu.Unlock()
+			useIndex = false
 		}
+		a.notesMu.Unlock()
 	}
 
 	parsed := store.ParseSearchQuery(query, false)
@@ -161,7 +168,7 @@ func (a *App) SearchNotes(ctx context.Context, query string) ([]model.TaskNoteSu
 	}
 
 	result := []model.TaskNoteSummary{}
-	if a.Store != nil {
+	if useIndex {
 		if ids, usedFTS, err := a.Store.SearchNoteIDs(ctx, query, 200); err == nil && usedFTS && len(ids) > 0 {
 			for _, id := range ids {
 				s, ok := byID[id]

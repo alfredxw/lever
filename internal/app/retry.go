@@ -58,7 +58,6 @@ func (a *App) RetryWithProvider(ctx context.Context, runID, commandID, targetPro
 	if a.closed {
 		return model.Run{}, conflict("Backend is shutting down")
 	}
-	a.cancelAutoRetryTimerLocked(runID)
 	run, err := store.Get[model.Run](ctx, a.Store.DB, "SELECT data FROM runs WHERE id=?", runID)
 	if err != nil {
 		return model.Run{}, err
@@ -229,6 +228,7 @@ func (a *App) continueInterruptedWithCountLocked(ctx context.Context, runID, com
 		return model.Run{}, err
 	}
 	if fresh {
+		a.cancelAutoRetryTimerLocked(runID)
 		a.launchLocked(run, session, profile, config, &provider.Recovery{
 			NativeTurnID:     run.NativeTurnID,
 			Continue:         true,

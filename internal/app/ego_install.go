@@ -270,6 +270,10 @@ func (a *App) SetupEgoLite(ctx context.Context, action string) (model.EgoLiteSet
 			return a.EgoLiteSetup(), invalid("Ego Lite one-click install unavailable: " + reason)
 		}
 		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return a.EgoLiteSetup(), conflict("Backend is shutting down")
+		}
 		if a.egoSetup != nil && isEgoSetupBusyPhase(a.egoSetup.state.Phase) {
 			st := a.egoSetup.state
 			a.mu.Unlock()

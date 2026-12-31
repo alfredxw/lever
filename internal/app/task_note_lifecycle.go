@@ -2,16 +2,15 @@ package app
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"lever/internal/model"
 	"lever/internal/notes"
-	"lever/internal/store"
 	"lever/internal/workspace"
 )
 
@@ -65,13 +64,22 @@ func (a *App) SetTaskNoteState(ctx context.Context, id string, state model.TaskN
 	}
 
 	root := a.notesDir
-	// Ensure external Markdown notes without YAML frontmatter preserve their ID across moves.
-	if file, rErr := workspace.Read(root, note.Path); rErr == nil && !strings.HasPrefix(strings.TrimPrefix(file.Content, "\xef\xbb\xbf"), "---\n") && !strings.HasPrefix(strings.TrimPrefix(file.Content, "\xef\xbb\xbf"), "---\r\n") {
-		if encoded, eErr := notes.Encode(notes.Document{ID: note.ID, Title: note.Title, Project: note.Project, Markdown: note.Markdown}); eErr == nil {
-			if written, wErr := workspace.Write(root, note.Path, encoded, note.Version); wErr == nil {
-				note.Version = written.Version
-			}
+	// External notes may have YAML metadata but no stable ID. Moving one
+	// before saving its ID would detach its links and Board issues.
+	if a.noteFiles[note.Path].derivedID {
+		file, err := workspace.Read(root, note.Path)
+		if err != nil {
+			return model.TaskNote{}, err
 		}
+		encoded, err := notes.WithStableID(note.Path, file.Content)
+		if err != nil {
+			return model.TaskNote{}, err
+		}
+		written, err := workspace.WriteContext(ctx, root, note.Path, encoded, note.Version)
+		if err != nil {
+			return model.TaskNote{}, err
+		}
+		note.Version = written.Version
 	}
 	relative := note.Path
 	if note.State != model.TaskNoteActive {
@@ -98,37 +106,16 @@ func (a *App) SetTaskNoteState(ctx context.Context, id string, state model.TaskN
 		}
 		prevState := note.State
 		note.Path, note.State = entry.Path, state
+		// A file manager can move the note back before our next scan, with
+		// the exact same path and mtime. Keep the change pending until then.
+		a.markNoteChangedLocked(id)
 		if state == model.TaskNoteDeleted {
-			_ = a.Store.Write(ctx, func(tx *sql.Tx) error {
-				res, err := tx.ExecContext(ctx, "UPDATE issues SET deleted=1, delete_reason='note_trashed', snoozed_until=0, updated_at=? WHERE source_kind='note' AND note_id=? AND deleted=0", now(), id)
-				if err != nil {
-					return err
-				}
-				if n, _ := res.RowsAffected(); n > 0 {
-					return store.Event(tx, model.Event{Type: "issues"})
-				}
-				return nil
-			})
-		} else if prevState == model.TaskNoteDeleted && state == model.TaskNoteActive {
-			extracted := catalog.noteTasks[id]
-			if len(extracted) > 0 {
-				_ = a.Store.Write(ctx, func(tx *sql.Tx) error {
-					changed := false
-					ts := now()
-					for _, task := range extracted {
-						res, err := tx.ExecContext(ctx, "UPDATE issues SET deleted=0, delete_reason='', updated_at=? WHERE id=? AND source_kind='note' AND note_id=? AND deleted=1 AND delete_reason='note_trashed'", ts, task.ID, id)
-						if err == nil {
-							if n, _ := res.RowsAffected(); n > 0 {
-								changed = true
-							}
-						}
-					}
-					if changed {
-						return store.Event(tx, model.Event{Type: "issues"})
-					}
-					return nil
-				})
-			}
+			err = a.softDeleteNoteIssues(ctx, id, "note_trashed")
+		} else if prevState == model.TaskNoteDeleted {
+			err = a.syncPromotedNoteIssues(ctx, id, note.Project, note.Markdown, catalog.noteTasks[id])
+		}
+		if err != nil {
+			slog.Warn("sync moved note issues failed", "noteId", id, "err", err)
 		}
 		a.notifyTaskNote(ctx, id, note.Version)
 		return note, nil

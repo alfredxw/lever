@@ -31,15 +31,13 @@ func markdownPath(path string) bool {
 }
 
 type noteCatalog struct {
-	summaries      []model.TaskNoteSummary
-	noteTasks      map[string][]notes.Task
-	notes          map[string]model.TaskNote
-	tasks          map[string]noteTask
-	broken         map[string]error
-	conflicts      map[string]error
-	unavailable    error
-	changedNoteIDs []string
-	removedNoteIDs []string
+	summaries   []model.TaskNoteSummary
+	noteTasks   map[string][]notes.Task
+	notes       map[string]model.TaskNote
+	tasks       map[string]noteTask
+	broken      map[string]error
+	conflicts   map[string]error
+	unavailable error
 }
 
 type parsedNote struct {
@@ -48,6 +46,7 @@ type parsedNote struct {
 	sessionLinks   []string
 	note           model.TaskNote
 	rawFrontmatter string
+	derivedID      bool
 	markers        map[string]notes.Marker
 	tasks          []notes.Task
 }
@@ -63,6 +62,16 @@ type noteTask struct {
 	Deleted bool   `json:"deleted,omitempty"`
 }
 
+// A reference lookup may refresh the file cache before the Board or search
+// reads it. Each consumer acknowledges its own changes under notesMu.
+func (a *App) markNoteChangedLocked(id string) {
+	if a.pendingNoteIssues == nil {
+		a.pendingNoteIssues = make(map[string]struct{})
+	}
+	a.pendingNoteIssues[id] = struct{}{}
+	a.noteSearchSynced = false
+}
+
 // The file library is authoritative. Every snapshot can be rebuilt after an
 // external move or edit without updating the Chat database.
 func (a *App) readNotes(ctx context.Context) (noteCatalog, error) {
@@ -75,13 +84,6 @@ func (a *App) readNotes(ctx context.Context) (noteCatalog, error) {
 		noteTasks: map[string][]notes.Task{},
 	}
 	root := a.notesDir
-	prevNoteIDs := make(map[string]struct{}, len(a.noteFiles))
-	for _, prev := range a.noteFiles {
-		if prev.note.ID != "" {
-			prevNoteIDs[prev.note.ID] = struct{}{}
-		}
-	}
-	changedSet := make(map[string]struct{})
 	files := make(map[string]parsedNote)
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -149,7 +151,7 @@ func (a *App) readNotes(ctx context.Context) (noteCatalog, error) {
 		files[rel] = parsed
 		note := parsed.note
 		if reloaded {
-			changedSet[note.ID] = struct{}{}
+			a.markNoteChangedLocked(note.ID)
 		}
 		note.Path = rel
 		note.Directory = root
@@ -185,16 +187,9 @@ func (a *App) readNotes(ctx context.Context) (noteCatalog, error) {
 		return nil
 	})
 	if err == nil {
-		for id := range changedSet {
-			if catalog.conflicts[id] == nil {
-				catalog.changedNoteIDs = append(catalog.changedNoteIDs, id)
-			}
-		}
-		if catalog.unavailable == nil && len(catalog.broken) == 0 {
-			for id := range prevNoteIDs {
-				if _, ok := catalog.notes[id]; !ok && catalog.conflicts[id] == nil {
-					catalog.removedNoteIDs = append(catalog.removedNoteIDs, id)
-				}
+		for path, prev := range a.noteFiles {
+			if files[path].note.ID != prev.note.ID {
+				a.markNoteChangedLocked(prev.note.ID)
 			}
 		}
 		a.noteFiles = files
@@ -237,6 +232,7 @@ func decodeTaskNote(file model.FileContent) (parsedNote, error) {
 	return parsedNote{
 		note:           model.TaskNote{ID: doc.ID, Title: doc.Title, Project: doc.Project, Version: file.Version, Markdown: doc.Markdown},
 		rawFrontmatter: doc.RawFrontmatter,
+		derivedID:      doc.DerivedID,
 		markers:        markers,
 		links:          notes.Links(doc.Markdown),
 		sessionLinks:   notes.SessionLinks(doc.Markdown),
@@ -248,7 +244,7 @@ func (a *App) TaskNotes(ctx context.Context) ([]model.TaskNoteSummary, error) {
 	a.notesMu.Lock()
 	defer a.notesMu.Unlock()
 	catalog, err := a.readNotes(ctx)
-	if err == nil && (len(catalog.changedNoteIDs) > 0 || len(catalog.removedNoteIDs) > 0) {
+	if err == nil {
 		a.reconcileCatalogNoteIssuesLocked(ctx, catalog)
 	}
 	if err == nil && len(catalog.summaries) == 0 {
@@ -264,9 +260,7 @@ func (a *App) TaskNote(ctx context.Context, id string) (model.TaskNote, error) {
 	if err != nil {
 		return model.TaskNote{}, err
 	}
-	if len(catalog.changedNoteIDs) > 0 || len(catalog.removedNoteIDs) > 0 {
-		a.reconcileCatalogNoteIssuesLocked(ctx, catalog)
-	}
+	a.reconcileCatalogNoteIssuesLocked(ctx, catalog)
 	note, err := catalog.lookupNote(id)
 	if note.State == model.TaskNoteDeleted {
 		return model.TaskNote{}, os.ErrNotExist
@@ -685,15 +679,19 @@ func (a *App) writeNoteTaskCheckLocked(ctx context.Context, noteID, taskID strin
 	return written.Version, nil
 }
 
+// A note's return from the trash can reactivate its issues. Explicit Board
+// deletions and tasks removed from the Markdown must stay deleted.
+const syncableNoteIssue = "source_kind='note' AND (deleted=0 OR delete_reason='note_trashed')"
+
 func (a *App) reconcileNoteIssues(ctx context.Context) {
 	var hasNoteIssues bool
-	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM issues WHERE source_kind='note' AND (deleted=0 OR delete_reason='note_trashed'))").Scan(&hasNoteIssues); err != nil || !hasNoteIssues {
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM issues WHERE "+syncableNoteIssue+")").Scan(&hasNoteIssues); err != nil || !hasNoteIssues {
 		return
 	}
 	a.notesMu.Lock()
 	defer a.notesMu.Unlock()
 	catalog, err := a.readNotes(ctx)
-	if err == nil && (len(catalog.changedNoteIDs) > 0 || len(catalog.removedNoteIDs) > 0) {
+	if err == nil {
 		a.reconcileCatalogNoteIssuesLocked(ctx, catalog)
 	}
 }
@@ -701,32 +699,51 @@ func (a *App) reconcileNoteIssues(ctx context.Context) {
 // reconcileCatalogNoteIssuesLocked propagates external .md edits, moves, and
 // deletions into promoted source_kind='note' issues. Caller holds a.notesMu.
 func (a *App) reconcileCatalogNoteIssuesLocked(ctx context.Context, catalog noteCatalog) {
-	var hasNoteIssues bool
-	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM issues WHERE source_kind='note' AND (deleted=0 OR delete_reason='note_trashed'))").Scan(&hasNoteIssues); err != nil || !hasNoteIssues {
+	if len(a.pendingNoteIssues) == 0 {
 		return
 	}
-	for _, noteID := range catalog.changedNoteIDs {
-		note, ok := catalog.notes[noteID]
-		if !ok || catalog.conflicts[noteID] != nil {
-			continue
+	var hasNoteIssues bool
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM issues WHERE "+syncableNoteIssue+")").Scan(&hasNoteIssues); err != nil {
+		return
+	}
+	if !hasNoteIssues {
+		clear(a.pendingNoteIssues)
+		return
+	}
+	// On a full library refresh, avoid opening one write transaction per
+	// file when only a few notes have tasks on the Board.
+	if len(a.pendingNoteIssues) > 1 && len(a.pendingNoteIssues) >= len(catalog.notes) {
+		ids, err := store.List[string](ctx, a.Store.ReadDB(), `SELECT DISTINCT json_quote(note_id)
+FROM issues WHERE `+syncableNoteIssue+` AND note_id IN (SELECT key FROM json_each(?))`, store.JSON(a.pendingNoteIssues))
+		if err != nil {
+			return
 		}
-		if note.State == model.TaskNoteDeleted {
-			if err := a.softDeleteNoteIssues(ctx, noteID, "note_trashed"); err != nil {
-				slog.Warn("soft-delete trashed note issues failed", "noteId", noteID, "err", err)
-			}
-			continue
-		}
-		if err := a.syncPromotedNoteIssues(ctx, noteID, note.Project, note.Markdown, catalog.noteTasks[noteID]); err != nil {
-			slog.Warn("reconcile promoted note issues failed", "noteId", noteID, "err", err)
+		clear(a.pendingNoteIssues)
+		for _, id := range ids {
+			a.pendingNoteIssues[id] = struct{}{}
 		}
 	}
-	for _, noteID := range catalog.removedNoteIDs {
-		if catalog.conflicts[noteID] != nil {
+	for noteID := range a.pendingNoteIssues {
+		note, ok := catalog.notes[noteID]
+		var err error
+		switch {
+		case catalog.conflicts[noteID] != nil:
+			continue
+		case !ok:
+			if catalog.unavailable != nil || len(catalog.broken) > 0 {
+				continue
+			}
+			err = a.softDeleteNoteIssues(ctx, noteID, "note_deleted")
+		case note.State == model.TaskNoteDeleted:
+			err = a.softDeleteNoteIssues(ctx, noteID, "note_trashed")
+		default:
+			err = a.syncPromotedNoteIssues(ctx, noteID, note.Project, note.Markdown, catalog.noteTasks[noteID])
+		}
+		if err != nil {
+			slog.Warn("reconcile promoted note issues failed", "noteId", noteID, "err", err)
 			continue
 		}
-		if err := a.softDeleteNoteIssues(ctx, noteID, "note_deleted"); err != nil {
-			slog.Warn("soft-delete removed note issues failed", "noteId", noteID, "err", err)
-		}
+		delete(a.pendingNoteIssues, noteID)
 	}
 }
 
@@ -753,7 +770,7 @@ func (a *App) syncPromotedNoteIssues(ctx context.Context, noteID, noteProject, n
 		byID[item.ID] = item
 	}
 	return a.Store.Write(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, "SELECT id, title, body, project, status FROM issues WHERE source_kind='note' AND note_id=? AND deleted=0", noteID)
+		rows, err := tx.QueryContext(ctx, "SELECT id, title, body, project, status, deleted FROM issues WHERE note_id=? AND "+syncableNoteIssue, noteID)
 		if err != nil {
 			return err
 		}
@@ -763,11 +780,12 @@ func (a *App) syncPromotedNoteIssues(ctx context.Context, noteID, noteProject, n
 			body    string
 			project string
 			status  string
+			deleted bool
 		}
 		var existing []existingNoteIssue
 		for rows.Next() {
 			var row existingNoteIssue
-			if err := rows.Scan(&row.id, &row.title, &row.body, &row.project, &row.status); err != nil {
+			if err := rows.Scan(&row.id, &row.title, &row.body, &row.project, &row.status, &row.deleted); err != nil {
 				rows.Close()
 				return err
 			}
@@ -805,10 +823,10 @@ func (a *App) syncPromotedNoteIssues(ctx context.Context, noteID, noteProject, n
 			if marker.Repository != "" {
 				nextProject = marker.Repository
 			}
-			if item.title == nextTitle && item.body == nextBody && item.project == nextProject && item.status == nextStatus {
+			if !item.deleted && item.title == nextTitle && item.body == nextBody && item.project == nextProject && item.status == nextStatus {
 				continue
 			}
-			query := "UPDATE issues SET title=?, body=?, summary=?, project=?, status=?, updated_at=?"
+			query := "UPDATE issues SET deleted=0, delete_reason='', title=?, body=?, summary=?, project=?, status=?, updated_at=?"
 			if clearSnooze {
 				query += ", snoozed_until=0"
 			}

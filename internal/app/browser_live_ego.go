@@ -33,6 +33,10 @@ func (m *browserLiveManager) startOrReuseEgoHub(ctx context.Context, opts Browse
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, conflict("Host is shutting down")
+	}
 	if existing := m.hubs[sessionName]; existing != nil && !existing.isClosed() {
 		m.mu.Unlock()
 		return existing, nil

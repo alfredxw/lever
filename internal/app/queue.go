@@ -14,6 +14,8 @@ import (
 	"lever/internal/workspace"
 )
 
+const queuedRunOrder = "CASE WHEN command_id LIKE 'delegation-receipt:%' THEN 1 ELSE 0 END, sequence"
+
 func (a *App) pauseQueueLocked(ctx context.Context, sessionID string) error {
 	return a.Store.Write(ctx, func(tx *sql.Tx) error { return pauseQueue(tx, sessionID) })
 }
@@ -72,7 +74,7 @@ func (a *App) advanceQueueLocked(sessionID string) error {
 		if session.QueuePaused {
 			return nil
 		}
-		run, err = store.Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE session_id=? AND status='queued' ORDER BY CASE WHEN command_id LIKE 'delegation-receipt:%' THEN 1 ELSE 0 END, sequence LIMIT 1", sessionID)
+		run, err = store.Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE session_id=? AND status='queued' ORDER BY "+queuedRunOrder+" LIMIT 1", sessionID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -301,7 +303,7 @@ func (a *App) QueueAction(ctx context.Context, runID, action, target string) err
 				return err
 			}
 			var headID string
-			if err := tx.QueryRowContext(ctx, "SELECT id FROM runs WHERE session_id=? AND status='queued' ORDER BY sequence LIMIT 1", run.SessionID).Scan(&headID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if err := tx.QueryRowContext(ctx, "SELECT id FROM runs WHERE session_id=? AND status='queued' ORDER BY "+queuedRunOrder+" LIMIT 1", run.SessionID).Scan(&headID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
 			if headID == run.ID && !a.hasActiveSessionLocked(run.SessionID) {
@@ -492,6 +494,13 @@ func (e *execution) Steered(id string, deliveryErr error) error {
 			run.Status, run.Delivery, run.SteerRunID, run.FinishedAt = "queued", "queue", "", ""
 		} else {
 			run.Selection = e.run.Selection
+		}
+		// A confirmed steer finishes as part of this turn. Its waiters must
+		// still wait for that turn to succeed, not just for delivery.
+		if deliveryErr == nil {
+			if err := replaceRunDependencyTarget(context.Background(), tx, run.ID, e.run.ID); err != nil {
+				return err
+			}
 		}
 		for i, item := range next.Items {
 			if item.ID != id {

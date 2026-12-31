@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -2068,8 +2069,20 @@ func (s *Server) StartLocalCLI(desktop http.Handler) error {
 		mux.HandleFunc("POST /desktop/restart", guardDesktop)
 	}
 	s.mountSharedCLIRoutes(mux, false)
-	local := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, MaxHeaderBytes: 32 << 10}
+	parentCtx := s.serverCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	cliCtx, cliCancel := context.WithCancel(parentCtx)
+	local := &http.Server{
+		Handler:           mux,
+		BaseContext:       func(net.Listener) context.Context { return cliCtx },
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		MaxHeaderBytes:    32 << 10,
+	}
 	s.localCLI = local
+	s.localCLICancel = cliCancel
 	go func() {
 		if err := local.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("serve local CLI", "error", err)
@@ -2082,9 +2095,11 @@ func (s *Server) CloseLocalCLI(ctx context.Context) error {
 	if s.localCLI == nil {
 		return nil
 	}
+	if s.localCLICancel != nil {
+		s.localCLICancel()
+	}
 	defer func() {
 		localipc.RemoveOperatorToken(s.App.Store.Dir)
-		s.cliOperatorToken = ""
 	}()
 	if err := s.localCLI.Shutdown(ctx); err != nil {
 		_ = s.localCLI.Close()

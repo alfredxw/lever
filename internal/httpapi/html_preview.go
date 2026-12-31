@@ -69,6 +69,7 @@ func (s *Server) initHTMLPreviews(loopbackHost string) error {
 	}
 	hp.http = &http.Server{
 		Handler:           s.htmlPreviewHandler(hp),
+		BaseContext:       func(net.Listener) context.Context { return s.baseContext() },
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    32 << 10,
@@ -85,6 +86,9 @@ func (s *Server) closeHTMLPreviews(ctx context.Context) error {
 	var err error
 	hp.closeOnce.Do(func() {
 		err = hp.http.Shutdown(ctx)
+		if err != nil {
+			_ = hp.http.Close()
+		}
 		if closeErr := hp.listener.Close(); closeErr != nil && !isNetClosed(closeErr) {
 			if err == nil {
 				err = closeErr
@@ -248,21 +252,23 @@ func (s *Server) isBlockedHostAgentCredential(ctx context.Context, canonical str
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		if providers, perr := store.List[model.Provider](ctx, s.App.Store.ReadDB(), "SELECT data FROM providers"); perr == nil {
-			for _, cfg := range providers {
-				switch cfg.Type {
-				case "claude":
-					add(&claudeDirs, cfg.ConfigDir)
-					add(&claudeDirs, cfg.Env["CLAUDE_CONFIG_DIR"])
-				case "codex":
-					add(&codexDirs, cfg.ConfigDir)
-					add(&codexDirs, cfg.Env["CODEX_HOME"])
-				case "antigravity":
-					add(&agyDirs, cfg.ConfigDir)
-					addGemini(cfg.ConfigDir)
-					add(&agyDirs, cfg.Env["ANTIGRAVITY_CLI_CONFIG_DIR"])
-					addGemini(cfg.Env["GEMINI_HOME"])
-				}
+		providers, perr := store.List[model.Provider](ctx, s.App.Store.ReadDB(), "SELECT data FROM providers")
+		if perr != nil {
+			return true
+		}
+		for _, cfg := range providers {
+			switch cfg.Type {
+			case "claude":
+				add(&claudeDirs, cfg.ConfigDir)
+				add(&claudeDirs, cfg.Env["CLAUDE_CONFIG_DIR"])
+			case "codex":
+				add(&codexDirs, cfg.ConfigDir)
+				add(&codexDirs, cfg.Env["CODEX_HOME"])
+			case "antigravity":
+				add(&agyDirs, cfg.ConfigDir)
+				addGemini(cfg.ConfigDir)
+				add(&agyDirs, cfg.Env["ANTIGRAVITY_CLI_CONFIG_DIR"])
+				addGemini(cfg.Env["GEMINI_HOME"])
 			}
 		}
 	}

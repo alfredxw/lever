@@ -353,16 +353,15 @@ func (e *execution) canSuspendLocked() error {
 func (e *execution) suspend(ctx context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.finished || e.suspendForRestart {
+	// A stop or pause that predates the update must retain the user's intent.
+	// Only an interruption initiated here is eligible for automatic resume.
+	if e.finished || e.suspendForRestart || e.run.Status == "cancelling" {
 		return nil
 	}
 	if err := e.canSuspendLocked(); err != nil {
 		return err
 	}
 	e.suspendForRestart = true
-	if e.run.Status == "cancelling" {
-		return nil
-	}
 	pause := e.run.CanPause
 	run := e.run
 	run.Status = "cancelling"

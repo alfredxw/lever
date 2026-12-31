@@ -8,6 +8,24 @@ import (
 	"testing"
 )
 
+func TestWithStableIDHandlesExistingYAML(t *testing.T) {
+	for _, header := range []string{"id:\ntags: [a]", "{title: Draft, tags: [a]}"} {
+		source := "---\n" + header + "\n---\n\nBody"
+		updated, err := WithStableID("Original.md", source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc, err := Decode("Moved.md", updated)
+		if err != nil || doc.ID != DeriveID("Original.md") || doc.DerivedID ||
+			doc.Markdown != "Body" || !strings.Contains(doc.RawFrontmatter, "tags: [a]") {
+			t.Fatalf("moved note: %+v, %v", doc, err)
+		}
+		if again, err := WithStableID("Moved.md", updated); err != nil || again != updated {
+			t.Fatalf("rewrote stable note: %q, %v", again, err)
+		}
+	}
+}
+
 func TestEncodeDecodeRoundTrip(t *testing.T) {
 	id := "11111111-1111-1111-1111-111111111111"
 	taskID := "22222222-2222-2222-2222-222222222222"

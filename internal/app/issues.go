@@ -291,8 +291,8 @@ func (a *App) Issues(ctx context.Context) ([]model.Issue, error) {
 }
 
 func (a *App) Issue(ctx context.Context, id string) (model.Issue, error) {
-	var sourceKind string
-	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT source_kind FROM issues WHERE id=? AND deleted=0", id).Scan(&sourceKind); err == nil && sourceKind == string(model.IssueSourceNote) {
+	var syncNote bool
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM issues WHERE id=? AND "+syncableNoteIssue+")", id).Scan(&syncNote); err == nil && syncNote {
 		a.reconcileNoteIssues(ctx)
 	}
 	return getIssue(ctx, a.Store.ReadDB(), id, true)

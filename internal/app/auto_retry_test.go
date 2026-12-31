@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 	"time"
@@ -76,6 +77,66 @@ func TestAutoRetrySettingsAndOverview(t *testing.T) {
 	}
 	if ov.AutoRetrySettings != saved {
 		t.Fatalf("overview autoRetrySettings = %+v, want %+v", ov.AutoRetrySettings, saved)
+	}
+}
+
+func TestUnappliedRetryPreservesPendingTimer(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	wake := time.Now().Add(time.Hour)
+	_, run := seedActiveRunForRecoveryTest(t, a, model.Run{
+		ID: "failed", Status: "failed", ContinuationCommandID: "prior-retry",
+		AutoRetryAt: wake.UTC().Format(time.RFC3339Nano), AutoRetryReason: autoRetryReasonTrans,
+	})
+	a.mu.Lock()
+	a.scheduleAutoRetryTimerLocked(run.ID, wake)
+	timer := a.autoRetryTimers[run.ID]
+	a.mu.Unlock()
+
+	if _, err := a.RetryWithProvider(t.Context(), run.ID, "retry", "missing-provider"); err == nil {
+		t.Fatal("expected retry with unavailable provider to fail")
+	}
+	if _, err := a.RetryWithProvider(t.Context(), run.ID, "prior-retry", ""); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := a.CancelAutoRetry(cancelled, run.ID); err == nil {
+		t.Fatal("expected cancelled transaction to fail")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if timer == nil || a.autoRetryTimers[run.ID] != timer {
+		t.Fatal("uncommitted action removed the scheduled automatic retry")
+	}
+}
+
+func TestRestartRollbackRearmsAutoRetry(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	_, run := seedActiveRunForRecoveryTest(t, a, model.Run{
+		ID: "deferred", Status: "failed", AutoRetryAt: now(), AutoRetryReason: autoRetryReasonTrans,
+	})
+	a.mu.Lock()
+	a.scheduleAutoRetryTimerLocked(run.ID, time.Now().Add(time.Hour))
+	entry := a.autoRetryTimers[run.ID]
+	entry.timer.Stop()
+	a.closed = true
+	a.mu.Unlock()
+	// Deliver the timer deterministically while restart admission is closed.
+	a.fireAutoRetry(run.ID, entry)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.rollbackDesktopRestartLocked(nil)
+	defer a.cancelAutoRetryTimerLocked(run.ID)
+	if retry := a.autoRetryTimers[run.ID]; retry == nil || retry == entry {
+		t.Fatal("restart rollback left an elapsed automatic retry without a timer")
 	}
 }
 

@@ -113,6 +113,12 @@ func (a *App) SaveAutoRetrySettings(ctx context.Context, input model.AutoRetrySe
 		MaxTransientRetries: input.MaxTransientRetries,
 		WaitForUsageReset:   input.WaitForUsageReset,
 	}
+	if !stored.Enabled {
+		// Scheduling reads the settings and arms a timer under the same lock.
+		// A failure must not persist a retry between clearing rows and timers.
+		a.mu.Lock()
+		defer a.mu.Unlock()
+	}
 	var clearedRuns []model.Run
 	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
@@ -130,7 +136,6 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, autoRetrySettingsKey, stor
 		return store.Event(tx, model.Event{Type: "auto-retry-settings"})
 	})
 	if err == nil && !stored.Enabled {
-		a.mu.Lock()
 		for id := range a.autoRetryTimers {
 			a.cancelAutoRetryTimerLocked(id)
 		}
@@ -139,13 +144,12 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, autoRetrySettingsKey, stor
 				a.onRunTerminatedLocked(r, runTerminationOptions{})
 			}
 		}
-		a.mu.Unlock()
 	}
 	return stored, err
 }
 
 func clearAllScheduledAutoRetriesTx(ctx context.Context, tx *sql.Tx) ([]model.Run, error) {
-	runs, err := store.List[model.Run](ctx, tx, `SELECT data FROM runs WHERE coalesce(json_extract(data,'$.autoRetryAt'),'')<>''`)
+	runs, err := store.List[model.Run](ctx, tx, `SELECT data FROM runs WHERE status='failed' AND coalesce(json_extract(data,'$.autoRetryAt'),'')<>''`)
 	if err != nil {
 		return nil, err
 	}
@@ -477,7 +481,10 @@ ORDER BY sequence`)
 func (a *App) CancelAutoRetry(ctx context.Context, runID string) (model.Run, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.cancelAutoRetryTimerLocked(runID)
+	return a.cancelAutoRetryLocked(ctx, runID)
+}
+
+func (a *App) cancelAutoRetryLocked(ctx context.Context, runID string) (model.Run, error) {
 	var updated model.Run
 	cleared := false
 	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
@@ -498,10 +505,14 @@ func (a *App) CancelAutoRetry(ctx context.Context, runID string) (model.Run, err
 		cleared = true
 		return nil
 	})
-	if err == nil && cleared && updated.Status == "failed" {
+	if err != nil {
+		return model.Run{}, err
+	}
+	a.cancelAutoRetryTimerLocked(runID)
+	if cleared && updated.Status == "failed" {
 		a.onRunTerminatedLocked(updated, runTerminationOptions{})
 	}
-	return updated, err
+	return updated, nil
 }
 
 func (a *App) fireAutoRetry(runID string, entry *autoRetryTimer) {
@@ -563,21 +574,6 @@ func (a *App) fireAutoRetry(runID string, entry *autoRetryTimer) {
 }
 
 func (a *App) clearAutoRetryFieldsLocked(runID string) error {
-	var clearedRun model.Run
-	cleared := false
-	err := a.Store.Write(context.Background(), func(tx *sql.Tx) error {
-		run, err := store.Get[model.Run](context.Background(), tx, "SELECT data FROM runs WHERE id=?", runID)
-		if err != nil || (run.AutoRetryAt == "" && run.AutoRetryReason == "") {
-			return err
-		}
-		run.AutoRetryAt = ""
-		run.AutoRetryReason = ""
-		clearedRun = run
-		cleared = true
-		return store.SaveRun(tx, run)
-	})
-	if err == nil && cleared && clearedRun.Status == "failed" {
-		a.onRunTerminatedLocked(clearedRun, runTerminationOptions{})
-	}
+	_, err := a.cancelAutoRetryLocked(context.Background(), runID)
 	return err
 }

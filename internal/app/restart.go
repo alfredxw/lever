@@ -85,6 +85,8 @@ func (a *App) rollbackDesktopRestartLocked(active []*execution) {
 	}
 	a.closed = false
 	a.resumeSuspendedRunsLocked()
+	// A retry timer may have fired while admission was closed.
+	a.reschedulePendingAutoRetriesLocked()
 	a.advanceReadyQueuesLocked()
 }
 

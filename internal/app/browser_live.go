@@ -259,7 +259,7 @@ func (a *App) BrowserLiveStatus(ctx context.Context, sessionID string) model.Bro
 			return out
 		}
 		out.Ready = true
-		if a.browserLive != nil && a.browserLive.hasActive(sessionName) {
+		if mgr := a.currentBrowserLiveManager(); mgr != nil && mgr.hasActive(sessionName) {
 			out.Connected = true
 			out.Sessions = []model.BrowserLiveSession{{
 				SessionID:   out.SessionID,
@@ -519,6 +519,7 @@ type browserLiveHub struct {
 	closedCh    chan struct{}
 	closeErr    string
 	shotsMu     sync.Mutex
+	shotsClosed bool
 	shots       map[string]chan browserScreenshotResult
 	shotCounter atomic.Uint64
 }
@@ -538,15 +539,26 @@ type browserLiveManager struct {
 	closed      bool
 }
 
+func newBrowserLiveManager(a *App) *browserLiveManager {
+	return &browserLiveManager{
+		app:         a,
+		hubs:        map[string]*browserLiveHub{},
+		attachLocks: map[string]*sync.Mutex{},
+	}
+}
+
+func (a *App) currentBrowserLiveManager() *browserLiveManager {
+	a.mu.Lock()
+	mgr := a.browserLive
+	a.mu.Unlock()
+	return mgr
+}
+
 func (a *App) ensureBrowserLiveManager() *browserLiveManager {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.browserLive == nil {
-		a.browserLive = &browserLiveManager{
-			app:         a,
-			hubs:        map[string]*browserLiveHub{},
-			attachLocks: map[string]*sync.Mutex{},
-		}
+		a.browserLive = newBrowserLiveManager(a)
 	}
 	return a.browserLive
 }
@@ -622,8 +634,6 @@ func (h *browserLiveHub) stop(reason string) {
 		h.idleTimer = nil
 	}
 	cmd := h.cmd
-	stdin := h.stdin
-	h.stdin = nil
 	viewers := make([]*browserLiveViewer, 0, len(h.viewers))
 	for v := range h.viewers {
 		viewers = append(viewers, v)
@@ -633,23 +643,20 @@ func (h *browserLiveHub) stop(reason string) {
 	h.mu.Unlock()
 
 	h.shotsMu.Lock()
+	h.shotsClosed = true
 	for id, ch := range h.shots {
 		ch <- browserScreenshotResult{Err: errors.New("browser stream closed")}
 		delete(h.shots, id)
 	}
 	h.shotsMu.Unlock()
 
-	if stdin != nil {
-		h.writeMu.Lock()
-		_, _ = stdin.Write([]byte("{\"type\":\"close\"}\n"))
-		_ = stdin.Close()
-		h.writeMu.Unlock()
-	}
+	// Both bridges shut down on EOF. Close the immutable pipe directly so a
+	// blocked command writer cannot prevent shutdown or the kill fallback.
 	if cmd != nil && cmd.Process != nil {
-		go func(proc *os.Process) {
-			time.Sleep(1500 * time.Millisecond)
-			_ = proc.Kill()
-		}(cmd.Process)
+		time.AfterFunc(1500*time.Millisecond, func() { _ = cmd.Process.Kill() })
+	}
+	if h.stdin != nil {
+		_ = h.stdin.Close()
 	}
 	for _, v := range viewers {
 		v.markClosed()
@@ -925,6 +932,10 @@ func (m *browserLiveManager) getOrStartHub(ctx context.Context, opts BrowserStre
 			return nil, conflict("Browser session is not connected yet")
 		}
 		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, conflict("Host is shutting down")
+		}
 		if existing := m.hubs[sessionName]; existing != nil && !existing.isClosed() {
 			m.mu.Unlock()
 			return existing, nil
@@ -950,7 +961,7 @@ func (h *browserLiveHub) captureScreenshot(ctx context.Context) (browserScreensh
 	id := fmt.Sprintf("shot-%d", h.shotCounter.Add(1))
 	ch := make(chan browserScreenshotResult, 1)
 	h.shotsMu.Lock()
-	if h.closed {
+	if h.shotsClosed {
 		h.shotsMu.Unlock()
 		return browserScreenshotResult{}, conflict("Browser stream closed")
 	}
@@ -987,6 +998,22 @@ func (a *App) CaptureBrowserScreenshot(ctx context.Context, sessionID string) ([
 	if err != nil {
 		return nil, err
 	}
+	// Always arm idle teardown on exit if no viewers are watching so cold-start
+	// timeouts or screenshot errors never leak the bridge subprocess.
+	defer func() {
+		hub.mu.Lock()
+		if len(hub.viewers) == 0 && hub.idleTimer == nil && !hub.closed {
+			hub.idleTimer = time.AfterFunc(browserLiveIdleGrace, func() {
+				hub.mu.Lock()
+				empty := len(hub.viewers) == 0 && !hub.closed
+				hub.mu.Unlock()
+				if empty {
+					hub.stop("idle_timeout")
+				}
+			})
+		}
+		hub.mu.Unlock()
+	}()
 	// Hold a temporary idle guard while capturing if no viewers exist.
 	select {
 	case <-hub.readyCh:
@@ -1001,19 +1028,6 @@ func (a *App) CaptureBrowserScreenshot(ctx context.Context, sessionID string) ([
 	if err != nil {
 		return nil, err
 	}
-	// If nobody is watching, schedule idle teardown.
-	hub.mu.Lock()
-	if len(hub.viewers) == 0 && hub.idleTimer == nil && !hub.closed {
-		hub.idleTimer = time.AfterFunc(browserLiveIdleGrace, func() {
-			hub.mu.Lock()
-			empty := len(hub.viewers) == 0 && !hub.closed
-			hub.mu.Unlock()
-			if empty {
-				hub.stop("idle_timeout")
-			}
-		})
-	}
-	hub.mu.Unlock()
 	return res.PNG, nil
 }
 

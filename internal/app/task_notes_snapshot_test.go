@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"lever/internal/model"
+	"lever/internal/notes"
 )
 
 func TestWorksSnapshotMetadataBrokenNotesAndThreeWayMerge(t *testing.T) {
@@ -185,5 +186,79 @@ func TestTaskNoteMutationIdempotencyAndVersionedEvent(t *testing.T) {
 	}
 	if lastNoteEvent == nil || lastNoteEvent.TaskNoteVersion != saved2.Version {
 		t.Fatalf("expected task-note event with version %s, got %+v", saved2.Version, lastNoteEvent)
+	}
+}
+
+func TestExternalNoteKeepsIdentityAcrossMoves(t *testing.T) {
+	a := openForStarterAgentTest(t, t.TempDir())
+	ctx := t.Context()
+	path := filepath.Join(a.notesDir, "External.md")
+	source := "---\n# keep me\ntags: [project]\ntitle: External\n---\n\nOriginal body\n"
+	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	id := notes.DeriveID("External.md")
+	for _, state := range []model.TaskNoteState{model.TaskNoteArchived, model.TaskNoteActive, model.TaskNoteDeleted, model.TaskNoteActive} {
+		moved, err := a.SetTaskNoteState(ctx, id, state, a.notesDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := a.TaskNotes(ctx)
+		found := false
+		for _, summary := range list {
+			if summary.ID == id && summary.Version == moved.Version && summary.State == state {
+				found = true
+			}
+		}
+		if err != nil || !found {
+			t.Fatalf("after %s: %v %v, want %s", state, list, err, id)
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(raw), "# keep me") || !strings.Contains(string(raw), "tags: [project]") || !strings.Contains(string(raw), "Original body") {
+		t.Fatalf("metadata or body lost: %q %v", raw, err)
+	}
+}
+
+func TestExternalNoteMoveNeedsStableID(t *testing.T) {
+	a := openForStarterAgentTest(t, t.TempDir())
+	ctx := t.Context()
+	path := filepath.Join(a.notesDir, "Readonly.md")
+	if err := os.WriteFile(path, []byte("Original body"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SetTaskNoteState(ctx, notes.DeriveID("Readonly.md"), model.TaskNoteArchived, a.notesDir); err == nil {
+		t.Fatal("moved a note that could not retain its ID")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "Original body" {
+		t.Fatalf("original file changed: %q %v", data, err)
+	}
+}
+
+func TestExternalNoteMovePreservesSourceFormatting(t *testing.T) {
+	a := openForStarterAgentTest(t, t.TempDir())
+	for name, source := range map[string]string{
+		"Comment.md": "\ufeff---\r\n# keep this comment\r\n---\r\nBody without a final newline",
+		"Custom.md":  "---\ntags:    [a, b]\ntitle: '  Leading space'\n---\n\nOriginal\n\n",
+	} {
+		if err := os.WriteFile(filepath.Join(a.notesDir, name), []byte(source), 0600); err != nil {
+			t.Fatal(err)
+		}
+		id := notes.DeriveID(name)
+		archived, err := a.SetTaskNoteState(t.Context(), id, model.TaskNoteArchived, a.notesDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(filepath.Join(a.notesDir, archived.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		eol := "\n"
+		if strings.Contains(source, "\r\n") {
+			eol = "\r\n"
+		}
+		if strings.Replace(string(raw), "id: "+id+eol, "", 1) != source {
+			t.Errorf("moving %s changed content beyond the ID: %q", name, raw)
+		}
 	}
 }

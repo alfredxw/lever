@@ -143,7 +143,13 @@ func openFixture(t *testing.T, open func(string) (*app.App, error)) *fixture {
 		t.Fatal(err)
 	}
 	go s.Serve()
-	t.Cleanup(func() { a.Close(); s.HTTP.Close() })
+	t.Cleanup(func() {
+		a.Shutdown()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = s.Close(ctx)
+		_ = a.Store.Close()
+	})
 	return &fixture{t, a, s, t.TempDir()}
 }
 

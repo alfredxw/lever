@@ -26,6 +26,7 @@ type Document struct {
 	Project        string
 	Markdown       string
 	RawFrontmatter string
+	DerivedID      bool // A path-based ID must be persisted before moving the file.
 }
 
 type frontmatter struct {
@@ -204,6 +205,7 @@ func Decode(relPath, source string) (Document, error) {
 	}
 	if doc.ID == "" {
 		doc.ID = DeriveID(relPath)
+		doc.DerivedID = true
 	}
 	if !hasFM && doc.Title == "" {
 		base := filepath.Base(relPath)
@@ -214,6 +216,29 @@ func Decode(relPath, source string) (Document, error) {
 		return Document{}, err
 	}
 	return doc, nil
+}
+
+// WithStableID pins a path-derived ID before a move. A regular YAML mapping
+// needs just one new line. Keep the original comments, BOM, line endings and
+// body untouched. Empty id keys and flow mappings need the YAML encoder.
+func WithStableID(relPath, source string) (string, error) {
+	doc, err := Decode(relPath, source)
+	if err != nil || !doc.DerivedID {
+		return source, err
+	}
+	if doc.RawFrontmatter != "" {
+		field := "id: " + doc.ID
+		var fm frontmatter
+		if err := yaml.Unmarshal([]byte(field+"\n"+doc.RawFrontmatter), &fm); err == nil && fm.ID == doc.ID {
+			i := strings.IndexAny(source, "\r\n")
+			eol := source[i : i+1]
+			if strings.HasPrefix(source[i:], "\r\n") {
+				eol = "\r\n"
+			}
+			return source[:i] + eol + field + source[i:], nil
+		}
+	}
+	return Encode(doc)
 }
 
 func splitFrontmatter(source string) (frontmatter, string, string, bool, error) {

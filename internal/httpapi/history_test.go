@@ -228,6 +228,20 @@ func TestHistoryOffloadsToolsStepsAndThroughReveal(t *testing.T) {
 		t.Fatalf("unexpected steps=lazy projection: %+v", projected)
 	}
 
+	// The first page may contain only a reply. Its bundled root must still
+	// match the standalone session response, including deferred tool steps.
+	sessionPath := "/sessions/" + latest.SessionID
+	var info model.SessionView
+	var history model.SessionRuns
+	f.request("GET", sessionPath+"?toolOutput=lazy&steps=lazy", nil, 200, &info)
+	f.request("GET", sessionPath+"/runs?limit=1&toolOutput=lazy&steps=lazy&includeSession=1", nil, 200, &history)
+	if len(history.Runs) != 1 || history.Runs[0].ID == latest.ID {
+		t.Fatal("bundling the session changed the requested history window")
+	}
+	if info.Root == nil || info.Root.ID != latest.ID || !reflect.DeepEqual(history.SessionView, &info) {
+		t.Fatal("bundled session does not match the standalone lazy session")
+	}
+
 	var lazyStepsRun, fullRun model.Run
 	f.request("GET", "/runs/"+latest.ID+"?toolOutput=lazy", nil, 200, &lazyStepsRun)
 	if len(lazyStepsRun.Items) != 3 || lazyStepsRun.Items[1].Text != "" || !slices.Equal(lazyStepsRun.Items[1].DetailIDs, []string{"tool-1"}) {

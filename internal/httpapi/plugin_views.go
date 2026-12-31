@@ -52,6 +52,9 @@ func (srv *pluginOriginServer) close(ctx context.Context) error {
 	var err error
 	srv.closeOnce.Do(func() {
 		err = srv.http.Shutdown(ctx)
+		if err != nil {
+			_ = srv.http.Close()
+		}
 		if closeErr := srv.listener.Close(); closeErr != nil && !isNetClosed(closeErr) {
 			if err == nil {
 				err = closeErr
@@ -129,6 +132,7 @@ func (s *Server) pluginOriginFor(installID string) (*pluginOriginServer, error) 
 	}
 	srv.http = &http.Server{
 		Handler:           s.pluginViewHandler(srv),
+		BaseContext:       func(net.Listener) context.Context { return s.baseContext() },
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    32 << 10,

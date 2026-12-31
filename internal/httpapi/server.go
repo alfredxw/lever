@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -48,8 +49,12 @@ type Server struct {
 	URL, Token       string
 	listener         net.Listener
 	unregisterPort   func()
+	serverCtx        context.Context
+	serverCancel     context.CancelFunc
+	realtimeDone     chan struct{}
 	renderer         atomic.Pointer[devRenderer]
 	localCLI         *http.Server
+	localCLICancel   context.CancelFunc
 	cliOperatorToken string
 	cliAPI           *http.ServeMux
 	pluginViews      *pluginViewManager
@@ -81,26 +86,42 @@ func (s *Server) SetDevOrigin(origin string) error {
 	return nil
 }
 
+func (s *Server) baseContext() context.Context {
+	if s != nil && s.serverCtx != nil {
+		return s.serverCtx
+	}
+	return context.Background()
+}
+
 func (s *Server) allowsOrigin(origin string) bool {
 	renderer := s.renderer.Load()
 	return origin == "" || origin == s.URL || (renderer != nil && origin == renderer.origin)
 }
 
 func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
-	s := &Server{App: a, Token: app.ID() + app.ID()}
+	baseParent := context.Background()
+	if a != nil && a.Context() != nil {
+		baseParent = a.Context()
+	}
+	serverCtx, serverCancel := context.WithCancel(baseParent)
+	s := &Server{App: a, Token: app.ID() + app.ID(), serverCtx: serverCtx, serverCancel: serverCancel}
 	if err := s.SetDevOrigin(devOrigin); err != nil {
+		serverCancel()
 		return nil, err
 	}
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
+		serverCancel()
 		return nil, err
 	}
 	ip := net.ParseIP(host)
 	if ip == nil || !ip.IsLoopback() {
+		serverCancel()
 		return nil, errors.New("Lever currently listens only on a loopback address")
 	}
 	l, err := net.Listen("tcp", address)
 	if err != nil {
+		serverCancel()
 		return nil, err
 	}
 	s.unregisterPort = device.RegisterInternalAddr(l.Addr())
@@ -108,12 +129,14 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 	if err := s.initPluginViews(loopbackHost); err != nil {
 		s.unregisterPort()
 		_ = l.Close()
+		serverCancel()
 		return nil, err
 	}
 	if err := s.initHTMLPreviews(loopbackHost); err != nil {
 		_ = s.closePluginViews(context.Background())
 		s.unregisterPort()
 		_ = l.Close()
+		serverCancel()
 		return nil, err
 	}
 	works := http.NewServeMux()
@@ -130,11 +153,18 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 		OnSubscribe:   func(_ context.Context, _, channel string) { s.workspaceWatch.onSubscribe(channel) },
 		OnUnsubscribe: func(_ context.Context, _, channel string) { s.workspaceWatch.onUnsubscribe(channel) },
 	}); rtErr == nil {
-		rtCtx, rtCancel := context.WithCancel(a.Context())
+		rtCtx, rtCancel := context.WithCancel(serverCtx)
+		rtDone := make(chan struct{})
 		s.Realtime = broker
 		s.realtimeCancel = rtCancel
+		s.realtimeDone = rtDone
 		s.Remote.SetLocalRealtimeBroker(broker)
-		go realtime.BridgeStore(rtCtx, a.Store, broker, realtime.BridgeOptions{})
+		go func() {
+			defer close(rtDone)
+			realtime.BridgeStore(rtCtx, a.Store, broker, realtime.BridgeOptions{})
+		}()
+	} else {
+		slog.Error("initialize realtime broker", "error", rtErr)
 	}
 	a.StartChannels()
 	mux := http.NewServeMux()
@@ -237,7 +267,7 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 			return
 		}
 		mux.ServeHTTP(w, r)
-	}), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	}), BaseContext: func(net.Listener) context.Context { return s.baseContext() }, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 	return s, nil
 }
 
@@ -248,7 +278,9 @@ func (s *Server) Serve() error {
 	s.App.StartRemoteDelegationFollower()
 	if s.pluginViews != nil {
 		defer func() {
-			_ = s.closePluginViews(context.Background())
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = s.closePluginViews(closeCtx)
 		}()
 	}
 	if s.htmlPreviews != nil {
@@ -256,17 +288,28 @@ func (s *Server) Serve() error {
 			_ = s.htmlPreviews.http.Serve(s.htmlPreviews.listener)
 		}()
 		defer func() {
-			_ = s.closeHTMLPreviews(context.Background())
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = s.closeHTMLPreviews(closeCtx)
 		}()
 	}
 	return s.HTTP.Serve(s.listener)
 }
 func (s *Server) Close(ctx context.Context) error {
+	if s.serverCancel != nil {
+		s.serverCancel()
+	}
 	if s.workspaceWatch != nil {
 		s.workspaceWatch.close()
 	}
 	if s.realtimeCancel != nil {
 		s.realtimeCancel()
+	}
+	if s.realtimeDone != nil {
+		select {
+		case <-s.realtimeDone:
+		case <-ctx.Done():
+		}
 	}
 	if s.Realtime != nil {
 		_ = s.Realtime.Close(ctx)
@@ -275,6 +318,9 @@ func (s *Server) Close(ctx context.Context) error {
 		s.Remote.Close()
 	}
 	err := s.HTTP.Shutdown(ctx)
+	if err != nil {
+		_ = s.HTTP.Close()
+	}
 	// The listener may already be bound before Serve registers it with HTTP.
 	if closeErr := s.listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
 		err = errors.Join(err, closeErr)
@@ -1380,17 +1426,27 @@ func (s *Server) routes(mux *http.ServeMux) {
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		lazyTools := q.Get("toolOutput") == "lazy"
 		lazySteps := q.Get("steps") == "lazy"
+		includeSession := q.Get("includeSession") == "1"
 		v, err := a.Store.SessionRunPageWithOptions(r.Context(), r.PathValue("id"), before, limit, store.PageOptions{
 			ThroughID:       q.Get("through"),
 			After:           afterPosition(r),
 			LazyToolOutputs: lazyTools || lazySteps,
 			LazySteps:       lazySteps,
+			IncludeSession:  includeSession,
 		})
 		if lazyTools {
 			deferHistoryToolOutput(v.Runs)
 		}
 		if lazySteps {
 			deferHistorySteps(v.Runs)
+		}
+		if v.SessionView != nil && v.SessionView.Root != nil {
+			if lazyTools {
+				deferRunToolOutput(v.SessionView.Root)
+			}
+			if lazySteps {
+				v.SessionView.Root.DeferCompletedSteps()
+			}
 		}
 		respond(w, v, err)
 	})

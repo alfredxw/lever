@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"lever/internal/model"
@@ -77,20 +78,29 @@ func validateAfterRuns(ctx context.Context, tx *sql.Tx, afterRunIDs []string, ed
 		if editing.ID != "" && dep.SessionID == sessionID && dep.Status == "queued" && dep.Sequence >= editing.Sequence {
 			return invalid("Cannot wait for a later queued message in the same conversation")
 		}
-		if editing.ID != "" {
-			var cycle bool
-			err := tx.QueryRowContext(ctx, `WITH RECURSIVE chain(id) AS (
-  SELECT ?
+	}
+	return nil
+}
+
+// Check the updated queue inside the transaction. Each queued message also
+// waits implicitly for the previous message in its destination session.
+func validateQueueCycle(ctx context.Context, tx *sql.Tx, runID string) error {
+	var cycle bool
+	err := tx.QueryRowContext(ctx, `WITH RECURSIVE queued AS (
+  SELECT id, lag(id) OVER (PARTITION BY session_id ORDER BY `+queuedRunOrder+`) AS previous
+  FROM runs WHERE status='queued'
+), chain(id, initial) AS (
+  SELECT ?1, 1
   UNION
-  SELECT rd.after_run_id FROM run_dependencies rd JOIN chain c ON rd.run_id=c.id
-) SELECT EXISTS(SELECT 1 FROM chain WHERE id=?)`, depID, editing.ID).Scan(&cycle)
-			if err != nil {
-				return err
-			}
-			if cycle {
-				return invalid("Cannot create a circular task dependency")
-			}
-		}
+  SELECT rd.after_run_id, 0 FROM chain c JOIN run_dependencies rd ON rd.run_id=c.id
+  UNION
+  SELECT q.previous, 0 FROM chain c JOIN queued q ON q.id=c.id WHERE q.previous IS NOT NULL
+) SELECT EXISTS(SELECT 1 FROM chain WHERE id=?1 AND initial=0)`, runID).Scan(&cycle)
+	if err != nil {
+		return err
+	}
+	if cycle {
+		return invalid("Cannot create a circular task dependency")
 	}
 	return nil
 }
@@ -108,8 +118,10 @@ func saveRunDependencies(ctx context.Context, tx *sql.Tx, runID string, afterRun
 }
 
 func replaceRunDependencyTarget(ctx context.Context, tx *sql.Tx, oldRunID, newRunID string) error {
-	waiters, err := store.List[model.Run](ctx, tx, `SELECT r.data FROM runs r
-JOIN run_dependencies rd ON rd.run_id=r.id
+	// Most steers have no waiters. Start with the indexed dependency lookup
+	// instead of walking every queued run in unrelated sessions.
+	waiters, err := store.List[model.Run](ctx, tx, `SELECT r.data FROM run_dependencies rd
+CROSS JOIN runs r ON r.id=rd.run_id
 WHERE rd.after_run_id=? AND r.status='queued'`, oldRunID)
 	if err != nil {
 		return err
@@ -117,11 +129,16 @@ WHERE rd.after_run_id=? AND r.status='queued'`, oldRunID)
 	if len(waiters) == 0 {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE run_dependencies SET after_run_id=?
-WHERE after_run_id=? AND run_id IN (SELECT id FROM runs WHERE status='queued')`, newRunID, oldRunID); err != nil {
+	// A waiter can already depend on both the current turn and its new steer.
+	// Keep the merged dependency at the old row's position in both projections.
+	if _, err := tx.ExecContext(ctx, `UPDATE OR REPLACE run_dependencies SET after_run_id=?
+WHERE after_run_id=? AND EXISTS(SELECT 1 FROM runs WHERE id=run_dependencies.run_id AND status='queued')`, newRunID, oldRunID); err != nil {
 		return err
 	}
 	for _, waiter := range waiters {
+		if i := slices.Index(waiter.AfterRunIDs, newRunID); i >= 0 {
+			waiter.AfterRunIDs = slices.Delete(waiter.AfterRunIDs, i, i+1)
+		}
 		for i, depID := range waiter.AfterRunIDs {
 			if depID == oldRunID {
 				waiter.AfterRunIDs[i] = newRunID
