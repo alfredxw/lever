@@ -237,7 +237,8 @@ test("docked provider question component works across Antigravity/ACP, Claude, C
 
   const codexDone = await waitRunStatus(page.request, codexRun.id, "completed");
   expect(runText(codexDone)).toContain("Canary");
-  expect(runText(codexDone)).toContain("s3cr3t");
+  expect(runText(codexDone)).toContain("[REDACTED]");
+  expect(runText(codexDone)).not.toContain("s3cr3t");
 
   const codexAnsweredCard = page.locator(
     `[data-run-id="${codexRun.id}"] [data-answered-question][data-outcome="answered"]`,
@@ -494,7 +495,9 @@ test("resolved question card stays anchored at question time rather than pinned 
   const steerMessage = runLocator.getByText("Check git history too", {
     exact: true,
   });
-  const steeredReply = runLocator.getByText(/Steered: Check git history too/);
+  const steeredReply = runLocator
+    .locator(".chat-response")
+    .filter({ hasText: /^Steered:[\s\S]*Check git history too/ });
   await expect(steerMessage).toBeVisible();
   await expect(steeredReply).toBeVisible();
 

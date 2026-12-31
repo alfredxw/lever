@@ -141,6 +141,7 @@ import {
 } from "./ActiveDelegationsBar";
 import { BackgroundTasksDock } from "./BackgroundTasksDock";
 import { SubagentInspectorShell } from "./SubagentInspector";
+import { useConversationContentReady } from "@/components/workbench/useConversationSwitchGate";
 import { useEventCallback } from "@/hooks/useEventCallback";
 import { useFocusComposer } from "./useFocusComposer";
 import { TopicOpeningContent, TopicSourceContent } from "./TopicSourceContent";
@@ -683,7 +684,7 @@ export const Topic = memo(function Topic({
     () => mergeTopicRuns(session.id, root, query.data?.runs ?? [], activeRuns),
     [session.id, root, query.data?.runs, activeRuns],
   );
-  const intent = conversationIntent(session.chatId, session.id, host.client);
+  const intent = conversationIntent(session, host.client);
   const latest = runs.at(-1) ?? root;
   const preview = useMemo(
     () =>
@@ -1660,6 +1661,11 @@ export const TopicConversation = memo(function TopicConversation(
     ...topicHistoryQuery(props.sessionId, anchor),
     enabled: props.enabled,
     subscribed: props.enabled,
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[0] === "session" &&
+      prevQuery?.queryKey[1] === props.sessionId
+        ? prev
+        : undefined,
   });
   const view = useQuery({
     ...sessionQuery(props.sessionId),
@@ -1671,9 +1677,18 @@ export const TopicConversation = memo(function TopicConversation(
     enabled: props.enabled && Boolean(props.chatId),
     subscribed: false,
   });
+  const errorPanelRef = useRef<HTMLElement>(null);
+  useConversationContentReady(
+    errorPanelRef,
+    props.enabled && !view.data && Boolean(view.error),
+  );
   if (!view.data)
     return (
-      <section className="topic-conversation" aria-label={t("chat.topic")}>
+      <section
+        ref={errorPanelRef}
+        className="topic-conversation"
+        aria-label={t("chat.topic")}
+      >
         <div className="topic-timeline-wrap">
           {props.onCollapseTopic && (
             <div className="topic-floating-actions">
@@ -1801,6 +1816,7 @@ function TopicConversationContent({
   const [topicDockRef, topicDockHeight] = useFloatingDockHeight<HTMLElement>(
     `${props.session.id}:${Boolean(props.composerOverride)}`,
     topicSendSyncSeq,
+    "topic",
   );
   const { session, agent } = props;
   const handoffFrom = session.handoffFrom;
@@ -1913,21 +1929,22 @@ function TopicConversationContent({
   const handleForkRun = useEventCallback((sessionId: string, runId: string) => {
     forkFromRun.mutate({ sessionId, runId });
   });
+  const hasWorkingCopyTools = Boolean(
+    session.workingCopyId || session.comparison,
+  );
   const gitRoots = useGitRoots(
-    enabled ? agent.id : undefined,
+    enabled && hasWorkingCopyTools ? agent.id : undefined,
     undefined,
-    enabled && (session.workingCopyId || session.comparison)
-      ? session.id
-      : undefined,
+    enabled && hasWorkingCopyTools ? session.id : undefined,
   );
   const cwd = session.roots.find(
     (root) => root.id === session.primaryRootId,
   )?.path;
   const readCursor =
-    query.isSuccess && !query.hasPreviousPage
+    query.isSuccess && !query.isPlaceholderData && !query.hasPreviousPage
       ? query.data.pages[0]?.cursor
       : undefined;
-  const latestRun = query.hasPreviousPage ? undefined : runs.at(-1);
+  const latestRun = query.isPlaceholderData || query.hasPreviousPage ? undefined : runs.at(-1);
   const effectiveReadCursor = resolveVisibleReadCursor({
     pageCursor: readCursor,
     conversationUnreadSequence: unreadSequence,
@@ -2100,6 +2117,14 @@ function TopicConversationContent({
       ? latestRun
       : undefined);
   const panel = useRef<HTMLElement>(null);
+  const waitingForHistory =
+    !query.data ||
+    (Boolean(handoffFrom) && !query.hasNextPage && runs.length === 0 &&
+      inheritedQuery.isPending && !inheritedQuery.data);
+  useConversationContentReady(
+    panel,
+    enabled && Boolean(overview && (!waitingForHistory || query.error)),
+  );
   const findScope = useMemo(
     () => ({ kind: "topic" as const, sessionId: session.id }),
     [session.id],
@@ -2193,7 +2218,16 @@ function TopicConversationContent({
     mainConversation.unreadSequence > (mainConversation.readSequence ?? 0)
       ? mainConversation.unreadSequence
       : 0;
-  const topicEntryKey = visible && enabled ? session.id : "";
+  // Metadata alone can arrive while history is pending or has failed.
+  // Only acknowledge a visit once this session's timeline can be shown.
+  const topicEntryKey =
+    visible &&
+    enabled &&
+    overview &&
+    !waitingForHistory &&
+    !query.isPlaceholderData
+      ? session.id
+      : "";
   const lastAcknowledgedTopicEntryRef = useRef("");
   const lastBidirectionalMainReadRef = useRef("");
   useEffect(() => {
@@ -2267,7 +2301,7 @@ function TopicConversationContent({
     if (ack > 0) onRead(session.id, ack);
     if (anchor) {
       const targetKey = topicHistoryQuery(session.id).queryKey;
-      const anchoredData = query.data;
+      const anchoredData = query.isPlaceholderData ? undefined : query.data;
       if (
         anchoredData?.pages?.length &&
         !anchoredData.pages[0]?.nextAfter &&
@@ -2282,7 +2316,7 @@ function TopicConversationContent({
     }
     setAnchor(undefined);
     setTopicSendSyncSeq((seq) => seq + 1);
-  }, [anchor, host.client, onRead, query.data, readCursor, session.id, setAnchor, unreadSequence]);
+  }, [anchor, host.client, onRead, query.data, query.isPlaceholderData, readCursor, session.id, setAnchor, unreadSequence]);
   const handleOpenHandoffTopic = useEventCallback((run: Run) => {
     if (onOpenSiblingTopic) onOpenSiblingTopic(run.sessionId);
     else
@@ -2354,6 +2388,198 @@ function TopicConversationContent({
     activeRun,
     enabled,
   });
+  const handoffLabelTitle =
+    handoffSourceTitle ||
+    (handoffFrom?.kind === "topic" ? t("chat.topic") : t("workspace.chat"));
+  const openHandoffOrigin = useEventCallback(() => {
+    if (!handoffFrom) return;
+    onOpenRun(
+      {
+        chatId: session.chatId,
+        sessionId: handoffFrom.sessionId,
+        runId: handoffFrom.upToRunId ?? "",
+        agentId: session.agentId,
+        topic: handoffFrom.kind === "topic",
+      },
+      handoffLabelTitle,
+    );
+  });
+  const handleOpenHandoffOrigin = handoffFrom ? openHandoffOrigin : undefined;
+  const retryInherited = useEventCallback(() => void inheritedQuery.refetch());
+  const estimateTopicItemSize = useCallback((row: TopicTimelineRow) => {
+    if ("inheritedTruncated" in row || "forkBoundary" in row) return 32;
+    if ("inheritedRun" in row) return estimateRunHeight(row.inheritedRun);
+    if ("opening" in row) return 200;
+    if ("message" in row) return 320;
+    return estimateRunHeight(row);
+  }, []);
+  const overviewAgents = overview?.agents;
+  const overviewRequests = overview?.requests;
+  const firstTopicRun = runs[0];
+  const hasTopicForkHandler = Boolean(onOpenTopic || onOpenSiblingTopic);
+  const renderTopicTimelineRow = useCallback(
+    (run: TopicTimelineRow) => {
+      if ("inheritedTruncated" in run) {
+        return (
+          <InheritedTruncatedBanner
+            shown={run.inheritedTruncated.shown}
+            total={run.inheritedTruncated.total}
+            onOpenOrigin={handleOpenHandoffOrigin}
+          />
+        );
+      }
+      if ("forkBoundary" in run) {
+        return (
+          <ForkBoundaryDivider
+            handoff={run.forkBoundary.handoff}
+            shownCount={run.forkBoundary.shownCount}
+            loading={run.forkBoundary.loading}
+            error={run.forkBoundary.error}
+            onRetry={retryInherited}
+            onOpenOrigin={handleOpenHandoffOrigin}
+          />
+        );
+      }
+      if ("inheritedRun" in run) {
+        return (
+          <RunContent
+            inherited
+            showRuntimeHandoff={false}
+            showChangeActions={false}
+            canRecover={false}
+            run={run.inheritedRun}
+            agent={agent}
+            session={session}
+            onOpenFile={onOpenFile}
+            agents={overviewAgents ?? []}
+            delegatedRuns={delegations?.outgoing[run.inheritedRun.id]}
+            onOpenRun={onOpenRun}
+            onOpenAgent={onOpenAgent}
+            requests={emptyRequests}
+            allRequests={overviewRequests ?? emptyRequests}
+            sessionBusy={!!activeRun}
+            onQuote={onQuote}
+            onForward={onForward}
+            onFork={
+              !agent.archived &&
+              run.inheritedRun.status === "completed" &&
+              !run.inheritedRun.superseded &&
+              hasTopicForkHandler
+                ? handleForkRun
+                : undefined
+            }
+            forkingRunId={
+              forkFromRun.isPending ? forkFromRun.variables?.runId : undefined
+            }
+          />
+        );
+      }
+      if ("opening" in run) {
+        return (
+          <TopicOpeningContent
+            opening={run.opening}
+            session={session}
+            onOpenFile={onOpenFile}
+            onOpenRun={onOpenRun}
+          />
+        );
+      }
+      if ("message" in run) {
+        return (
+          <TopicSourceContent
+            source={run}
+            session={session}
+            agent={agent}
+            onOpenFile={onOpenFile}
+            onQuote={onQuote}
+            onForward={onForward}
+          />
+        );
+      }
+      return (
+        <RunContent
+          hideUserMessage={
+            run.localDelegation &&
+            session.opening?.autoCreated &&
+            run.id === props.root?.id &&
+            !query.hasNextPage &&
+            run.input === session.opening.brief
+          }
+          showRuntimeHandoff={
+            run !== firstTopicRun ||
+            (!props.source &&
+              !session.handoffFrom &&
+              !session.opening?.brief.trim())
+          }
+          run={
+            run.id === activeRun?.id
+              ? withPendingSteers(run, pendingSteerRuns)
+              : run
+          }
+          agent={agent}
+          session={session}
+          onOpenFile={onOpenFile}
+          agents={overviewAgents ?? []}
+          delegatedRuns={delegations?.outgoing[run.id]}
+          onOpenRun={onOpenRun}
+          onOpenAgent={onOpenAgent}
+          requests={requestsByRun.get(run.id) ?? emptyRequests}
+          allRequests={overviewRequests ?? emptyRequests}
+          resolvedQuestions={resolvedQuestionsByRun.get(run.id)}
+          resolvedApprovals={resolvedApprovalsByRun?.get(run.id)}
+          dockedRequestIds={dockedTopicQuestionIds}
+          sessionBusy={!!activeRun}
+          showChangeActions={run.id === latestChangeRunId}
+          canRecover={run.id === latestRun?.id}
+          onQuote={onQuote}
+          onForward={onForward}
+          onEdit={onEdit}
+          onFork={
+            !agent.archived &&
+            run.status === "completed" &&
+            !run.superseded &&
+            hasTopicForkHandler
+              ? handleForkRun
+              : undefined
+          }
+          forkingRunId={
+            forkFromRun.isPending ? forkFromRun.variables?.runId : undefined
+          }
+        />
+      );
+    },
+    [
+      activeRun,
+      agent,
+      delegations?.outgoing,
+      dockedTopicQuestionIds,
+      firstTopicRun,
+      forkFromRun.isPending,
+      forkFromRun.variables?.runId,
+      handleForkRun,
+      handleOpenHandoffOrigin,
+      hasTopicForkHandler,
+      latestChangeRunId,
+      latestRun?.id,
+      onEdit,
+      onForward,
+      onOpenAgent,
+      onOpenFile,
+      onOpenRun,
+      onQuote,
+      overviewAgents,
+      overviewRequests,
+      pendingSteerRuns,
+      props.root?.id,
+      props.source,
+      query.hasNextPage,
+      requestsByRun,
+      resolvedApprovalsByRun,
+      resolvedQuestionsByRun,
+      retryInherited,
+      session,
+    ],
+  );
   if (!overview)
     return (
       <section
@@ -2369,22 +2595,6 @@ function TopicConversationContent({
         </div>
       </section>
     );
-  const handoffLabelTitle =
-    handoffSourceTitle ||
-    (handoffFrom?.kind === "topic" ? t("chat.topic") : t("workspace.chat"));
-  const handleOpenHandoffOrigin = handoffFrom
-    ? () =>
-        onOpenRun(
-          {
-            chatId: session.chatId,
-            sessionId: handoffFrom.sessionId,
-            runId: handoffFrom.upToRunId ?? "",
-            agentId: session.agentId,
-            topic: handoffFrom.kind === "topic",
-          },
-          handoffLabelTitle,
-        )
-    : undefined;
   const delegationSource =
     delegations?.sources?.[session.id] ??
     (session.kind === "main" ? delegations?.source : undefined);
@@ -2406,9 +2616,6 @@ function TopicConversationContent({
       linkedNotes.length > 0 ||
       hasWatches ||
       evidences.length > 0,
-  );
-  const hasWorkingCopyTools = Boolean(
-    session.workingCopyId || session.comparison,
   );
   const showBarQuietPin =
     hasContextBar && !agent.archived && evidences.length === 0;
@@ -2755,12 +2962,7 @@ function TopicConversationContent({
             onClose={find.onClose}
           />
         )}
-        {!query.data ||
-        (Boolean(handoffFrom) &&
-          !query.hasNextPage &&
-          runs.length === 0 &&
-          inheritedQuery.isPending &&
-          !inheritedQuery.data) ? (
+        {waitingForHistory ? (
           <div className="min-h-0 flex-1">
             {query.error ? (
               <ErrorNotice
@@ -2782,13 +2984,7 @@ function TopicConversationContent({
             tailContentSig={tailContentSig}
             itemKey={topicRowKey}
             messageId={topicMessageId}
-            estimateItemSize={(row) => {
-              if ("inheritedTruncated" in row || "forkBoundary" in row) return 32;
-              if ("inheritedRun" in row) return estimateRunHeight(row.inheritedRun);
-              if ("opening" in row) return 200;
-              if ("message" in row) return 320;
-              return estimateRunHeight(row);
-            }}
+            estimateItemSize={estimateTopicItemSize}
             busy={
               query.isFetchingNextPage ||
               (!!activeRun && isWorking(activeRun.status))
@@ -2823,122 +3019,7 @@ function TopicConversationContent({
               )
             }
           >
-            {(run) =>
-              "inheritedTruncated" in run ? (
-                <InheritedTruncatedBanner
-                  shown={run.inheritedTruncated.shown}
-                  total={run.inheritedTruncated.total}
-                  onOpenOrigin={handleOpenHandoffOrigin}
-                />
-              ) : "forkBoundary" in run ? (
-                <ForkBoundaryDivider
-                  handoff={run.forkBoundary.handoff}
-                  shownCount={run.forkBoundary.shownCount}
-                  loading={run.forkBoundary.loading}
-                  error={run.forkBoundary.error}
-                  onRetry={() => void inheritedQuery.refetch()}
-                  onOpenOrigin={handleOpenHandoffOrigin}
-                />
-              ) : "inheritedRun" in run ? (
-                <RunContent
-                  inherited
-                  showRuntimeHandoff={false}
-                  showChangeActions={false}
-                  canRecover={false}
-                  run={run.inheritedRun}
-                  agent={agent}
-                  session={session}
-                  onOpenFile={onOpenFile}
-                  agents={overview.agents}
-                  delegatedRuns={delegations?.outgoing[run.inheritedRun.id]}
-                  onOpenRun={onOpenRun}
-                  onOpenAgent={onOpenAgent}
-                  requests={emptyRequests}
-                  allRequests={overview.requests}
-                  sessionBusy={!!activeRun}
-                  onQuote={onQuote}
-                  onForward={onForward}
-                  onFork={
-                    !agent.archived &&
-                    run.inheritedRun.status === "completed" &&
-                    !run.inheritedRun.superseded &&
-                    (onOpenTopic || onOpenSiblingTopic)
-                      ? handleForkRun
-                      : undefined
-                  }
-                  forkingRunId={
-                    forkFromRun.isPending
-                      ? forkFromRun.variables?.runId
-                      : undefined
-                  }
-                />
-              ) : "opening" in run ? (
-                <TopicOpeningContent
-                  opening={run.opening}
-                  session={session}
-                  onOpenFile={onOpenFile}
-                  onOpenRun={onOpenRun}
-                />
-              ) : "message" in run ? (
-                <TopicSourceContent
-                  source={run}
-                  session={session}
-                  agent={agent}
-                  onOpenFile={onOpenFile}
-                  onQuote={onQuote}
-                  onForward={onForward}
-                />
-              ) : (
-                <RunContent
-                  hideUserMessage={
-                    run.localDelegation && session.opening?.autoCreated &&
-                    run.id === props.root?.id && !query.hasNextPage && run.input === session.opening.brief
-                  }
-                  showRuntimeHandoff={
-                    run !== runs[0] ||
-                    (!props.source &&
-                      !session.handoffFrom &&
-                      !session.opening?.brief.trim())
-                  }
-                  run={
-                    run.id === activeRun?.id
-                      ? withPendingSteers(run, pendingSteerRuns)
-                      : run
-                  }
-                  agent={agent}
-                  session={session}
-                  onOpenFile={onOpenFile}
-                  agents={overview.agents}
-                  delegatedRuns={delegations?.outgoing[run.id]}
-                  onOpenRun={onOpenRun}
-                  onOpenAgent={onOpenAgent}
-                  requests={requestsByRun.get(run.id) ?? emptyRequests}
-                  allRequests={overview.requests}
-                  resolvedQuestions={resolvedQuestionsByRun.get(run.id)}
-                  resolvedApprovals={resolvedApprovalsByRun?.get(run.id)}
-                  dockedRequestIds={dockedTopicQuestionIds}
-                  sessionBusy={!!activeRun}
-                  showChangeActions={run.id === latestChangeRunId}
-                  canRecover={run.id === latestRun?.id}
-                  onQuote={onQuote}
-                  onForward={onForward}
-                  onEdit={onEdit}
-                  onFork={
-                    !agent.archived &&
-                    run.status === "completed" &&
-                    !run.superseded &&
-                    (onOpenTopic || onOpenSiblingTopic)
-                      ? handleForkRun
-                      : undefined
-                  }
-                  forkingRunId={
-                    forkFromRun.isPending
-                      ? forkFromRun.variables?.runId
-                      : undefined
-                  }
-                />
-              )
-            }
+            {renderTopicTimelineRow}
           </MessageTimeline>
         )}
       </div>

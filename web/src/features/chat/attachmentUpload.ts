@@ -1,6 +1,9 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { APIError, clientApi, localQueryClient } from "../../api/client.ts";
-import type { Attachment, AttachmentUploadSession } from "../../api/types.gen.ts";
+import type {
+  Attachment,
+  AttachmentUploadSession,
+} from "../../api/types.gen.ts";
 import {
   ATTACHMENT_UPLOAD_CHUNK_BYTES,
   MAX_SINGLE_SHOT_ATTACHMENT_BYTES,
@@ -15,6 +18,8 @@ export interface UploadAttachmentOptions {
   signal?: AbortSignal;
   onProgress?: (loaded: number, total: number) => void;
   client?: QueryClient;
+  /** Owned by one file in one draft. Keep only an unconfirmed completion across retries. */
+  retryState?: { pendingUploadId?: string };
 }
 
 const CHUNK_RETRY_DELAYS_MS = [300, 900];
@@ -59,35 +64,29 @@ async function uploadSingleShot(
   return saved;
 }
 
-async function putChunkWithRetry(
-  client: QueryClient,
-  uploadId: string,
-  offset: number,
-  chunk: Blob,
+function retryable(error: unknown) {
+  return (
+    !isAbortError(error) &&
+    (!(error instanceof APIError) ||
+      error.status === 408 ||
+      (error.status >= 500 && error.status !== 501))
+  );
+}
+
+async function withUploadRetry<T>(
+  send: () => Promise<T>,
   signal?: AbortSignal,
-): Promise<void> {
-  const path = `/attachment-uploads/${encodeURIComponent(uploadId)}?offset=${offset}`;
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= CHUNK_RETRY_DELAYS_MS.length; attempt += 1) {
-    if (signal?.aborted) {
-      throw signal.reason ?? new DOMException("Aborted", "AbortError");
-    }
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
     try {
-      await clientApi<{ offset: number }>(client, path, chunk, "PUT", signal);
-      return;
+      return await send();
     } catch (error) {
-      if (isAbortError(error)) throw error;
-      lastError = error;
-      if (error instanceof APIError && error.status < 500) {
-        throw error;
-      }
       const delay = CHUNK_RETRY_DELAYS_MS[attempt];
-      if (delay !== undefined) {
-        await sleepAbortable(delay, signal);
-      }
+      if (delay === undefined || !retryable(error)) throw error;
+      await sleepAbortable(delay, signal);
     }
   }
-  throw lastError;
 }
 
 /**
@@ -103,9 +102,41 @@ export async function uploadAttachmentFile({
   signal,
   onProgress,
   client = localQueryClient,
+  retryState = {},
 }: UploadAttachmentOptions): Promise<Attachment> {
   if (file.size <= ATTACHMENT_UPLOAD_CHUNK_BYTES) {
     return uploadSingleShot(client, file, singleShotPath, signal, onProgress);
+  }
+  async function complete(uploadId: string, replayable: boolean) {
+    const send = async () => {
+      const saved = await clientApi<Attachment>(
+        client,
+        `/attachment-uploads/${encodeURIComponent(uploadId)}/complete`,
+        {},
+        "POST",
+        signal,
+      );
+      if (!saved?.id || (replayable && saved.id !== uploadId)) {
+        throw new Error("Invalid attachment upload response");
+      }
+      return saved;
+    };
+    if (!replayable) return send();
+    try {
+      const saved = await withUploadRetry(send, signal);
+      delete retryState.pendingUploadId;
+      return saved;
+    } catch (error) {
+      if (!signal?.aborted && retryable(error))
+        retryState.pendingUploadId = uploadId;
+      else delete retryState.pendingUploadId;
+      throw error;
+    }
+  }
+
+  if (retryState.pendingUploadId) {
+    onProgress?.(file.size, file.size);
+    return complete(retryState.pendingUploadId, true);
   }
   let session: AttachmentUploadSession;
   try {
@@ -128,28 +159,21 @@ export async function uploadAttachmentFile({
             onProgress,
           );
         }
-        throw new APIError(
-          error.message,
-          426,
-          "upload_upgrade_required",
-        );
+        throw new APIError(error.message, 426, "upload_upgrade_required");
       }
       if (
         error.status === 503 &&
         file.size > MAX_SINGLE_SHOT_ATTACHMENT_BYTES
       ) {
-        throw new APIError(
-          error.message,
-          503,
-          "upload_offline_too_large",
-        );
+        throw new APIError(error.message, 503, "upload_offline_too_large");
       }
     }
     throw error;
   }
 
   const chunkBytes =
-    session.chunkBytes > 0 && session.chunkBytes <= ATTACHMENT_UPLOAD_CHUNK_BYTES
+    session.chunkBytes > 0 &&
+    session.chunkBytes <= ATTACHMENT_UPLOAD_CHUNK_BYTES
       ? session.chunkBytes
       : ATTACHMENT_UPLOAD_CHUNK_BYTES;
   let committed = false;
@@ -159,21 +183,22 @@ export async function uploadAttachmentFile({
     while (offset < file.size) {
       const end = Math.min(offset + chunkBytes, file.size);
       const chunk = file.slice(offset, end);
-      await putChunkWithRetry(client, session.uploadId, offset, chunk, signal);
+      const path = `/attachment-uploads/${encodeURIComponent(session.uploadId)}?offset=${offset}`;
+      await withUploadRetry(
+        () => clientApi(client, path, chunk, "PUT", signal),
+        signal,
+      );
       offset = end;
       onProgress?.(offset, file.size);
     }
-    const saved = await clientApi<Attachment>(
-      client,
-      `/attachment-uploads/${encodeURIComponent(session.uploadId)}/complete`,
-      {},
-      "POST",
-      signal,
+    const saved = await complete(
+      session.uploadId,
+      session.attachmentId === session.uploadId,
     );
     committed = true;
     return saved;
   } finally {
-    if (!committed) {
+    if (!committed && !retryState.pendingUploadId) {
       void clientApi(
         client,
         `/attachment-uploads/${encodeURIComponent(session.uploadId)}`,

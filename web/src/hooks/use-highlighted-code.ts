@@ -10,12 +10,32 @@ import {
   type CodeHighlighter,
 } from "@/lib/highlighter";
 
-// Tokenize tiny snippets inline, but defer larger uncached code blocks off
-// Frame 1 with a tight per-frame time budget so cold switches and fast
-// scrolling never accumulate multi-block tokenization into a single long frame.
-const SYNC_HIGHLIGHT_CHAR_LIMIT = 120;
+// Show syntax colors on first paint when the grammar is available. Stop
+// starting synchronous work once the frame budget is spent or while scrolling.
+const SYNC_HIGHLIGHT_CHAR_LIMIT = 3_200;
+const SYNC_HIGHLIGHT_FRAME_BUDGET_MS = 6;
 const HIGHLIGHT_FRAME_BUDGET_MS = 4;
 const MANUAL_SCROLL_YIELD_MS = 220;
+
+let syncBudgetUsedMs = 0;
+let resetScheduled = false;
+
+function tryReserveSyncHighlight(codeLength: number): boolean {
+  if (codeLength > SYNC_HIGHLIGHT_CHAR_LIMIT) return false;
+  const lastScroll = getLastManualScrollAt();
+  if (lastScroll > 0 && performance.now() - lastScroll < MANUAL_SCROLL_YIELD_MS)
+    return false;
+  // A long render can span multiple 16 ms intervals without a single paint.
+  // Only replenish the budget when the browser actually starts another frame.
+  if (!resetScheduled && typeof requestAnimationFrame === "function") {
+    resetScheduled = true;
+    requestAnimationFrame(() => {
+      syncBudgetUsedMs = 0;
+      resetScheduled = false;
+    });
+  }
+  return syncBudgetUsedMs < SYNC_HIGHLIGHT_FRAME_BUDGET_MS;
+}
 
 type HighlightJob = {
   run: () => void;
@@ -115,15 +135,72 @@ export function useHighlightedCode(value: string, language: string) {
     state?: Parameters<CodeHighlighter["highlight"]>[1];
   }>({ highlighter: null, seenCode: "", text: "", lines: [] });
 
-  // Even cached multi-line blocks can contain hundreds of spans. Mount them
-  // after the first paint, just as for uncached blocks.
-  const deferBlock =
-    code.length > SYNC_HIGHLIGHT_CHAR_LIMIT && code.includes("\n");
+  const renderResult = React.useMemo(() => {
+    if (!highlighter) {
+      return { lines: code.split("\n"), needsDeferred: false };
+    }
+
+    const cache = cacheRef.current;
+    const end = code.lastIndexOf("\n") + 1;
+    const isStreamingAppend =
+      cache.highlighter === highlighter &&
+      cache.seenCode.length > 0 &&
+      code.length > cache.seenCode.length &&
+      code.startsWith(cache.seenCode) &&
+      code.length - cache.text.length <= SYNC_HIGHLIGHT_CHAR_LIMIT;
+
+    if (!isStreamingAppend) {
+      // Keep the grammar state seeded by the deferred job on its own commit.
+      if (deferred?.highlighter === highlighter && deferred.code === code) {
+        return { lines: deferred.lines, needsDeferred: false };
+      }
+      cache.highlighter = highlighter;
+      cache.seenCode = code;
+      cache.text = "";
+      cache.lines = [];
+      cache.state = undefined;
+      let block = highlighter.getCached(code);
+      if (!block && tryReserveSyncHighlight(code.length)) {
+        const started = performance.now();
+        block = highlighter.highlightCached(code, end);
+        syncBudgetUsedMs += performance.now() - started;
+      }
+      if (block) {
+        // A reopened streaming block also needs its cached grammar state.
+        if (end > 0) {
+          cache.text = code.slice(0, end);
+          cache.lines = block.lines.slice(0, -1);
+          cache.state = block.stateBeforeTail;
+        }
+        return { lines: block.lines, needsDeferred: false };
+      }
+      return { lines: code.split("\n"), needsDeferred: true };
+    }
+
+    cache.seenCode = code;
+    if (end > cache.text.length) {
+      const result = highlighter.highlight(
+        code.slice(cache.text.length, end - 1),
+        cache.state,
+      );
+      cache.text = code.slice(0, end);
+      cache.lines.push(...result.lines);
+      cache.state = result.state;
+    }
+
+    // The last line is still being written, so it is tokenized on demand.
+    const tail = code.slice(end);
+    return {
+      lines: [
+        ...cache.lines,
+        highlighter.highlight(tail, cache.state).lines[0],
+      ],
+      needsDeferred: false,
+    };
+  }, [code, highlighter, deferred]);
+
   const needsDeferredHighlight =
-    highlighter !== null &&
-    code.length > SYNC_HIGHLIGHT_CHAR_LIMIT &&
-    (deferBlock || !highlighter.getCached(code)) &&
-    !(deferred?.highlighter === highlighter && deferred.code === code);
+    highlighter !== null && renderResult.needsDeferred;
 
   React.useEffect(() => {
     if (!highlighter || !needsDeferredHighlight) return;
@@ -152,7 +229,10 @@ export function useHighlightedCode(value: string, language: string) {
         if (cancelled || done || !isPanelActive()) return;
         done = true;
         const end = code.lastIndexOf("\n") + 1;
-        const { lines, stateBeforeTail } = highlighter.highlightCached(code, end);
+        const { lines, stateBeforeTail } = highlighter.highlightCached(
+          code,
+          end,
+        );
         if (end > 0) {
           // Streaming appends mutate the local prefix, never the shared LRU.
           cacheRef.current = {
@@ -179,53 +259,5 @@ export function useHighlightedCode(value: string, language: string) {
     };
   }, [code, highlighter, needsDeferredHighlight, scrollerStore]);
 
-  return React.useMemo(() => {
-    if (!highlighter) {
-      return code.split("\n");
-    }
-
-    const cache = cacheRef.current;
-    const end = code.lastIndexOf("\n") + 1;
-    const isStreamingAppend =
-      cache.highlighter === highlighter &&
-      cache.seenCode.length > 0 &&
-      code.length > cache.seenCode.length &&
-      code.startsWith(cache.seenCode) &&
-      (cache.text.length > 0 || end <= SYNC_HIGHLIGHT_CHAR_LIMIT);
-
-    if (!isStreamingAppend) {
-      // Keep the grammar state seeded by the deferred job on its own commit.
-      if (deferred?.highlighter === highlighter && deferred.code === code) {
-        return deferred.lines;
-      }
-      cache.highlighter = highlighter;
-      cache.seenCode = code;
-      cache.text = "";
-      cache.lines = [];
-      cache.state = undefined;
-      if (code.length <= SYNC_HIGHLIGHT_CHAR_LIMIT) {
-        return highlighter.highlightCached(code).lines;
-      }
-      if (!deferBlock) {
-        const cached = highlighter.getCached(code);
-        if (cached) return cached.lines;
-      }
-      return code.split("\n");
-    }
-
-    cache.seenCode = code;
-    if (end > cache.text.length) {
-      const result = highlighter.highlight(
-        code.slice(cache.text.length, end - 1),
-        cache.state,
-      );
-      cache.text = code.slice(0, end);
-      cache.lines.push(...result.lines);
-      cache.state = result.state;
-    }
-
-    // The last line is still being written, so it is tokenized on demand.
-    const tail = code.slice(end);
-    return [...cache.lines, highlighter.highlight(tail, cache.state).lines[0]];
-  }, [code, highlighter, deferred, deferBlock]);
+  return renderResult.lines;
 }

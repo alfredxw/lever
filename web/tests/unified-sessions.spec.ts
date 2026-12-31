@@ -26,7 +26,7 @@ async function waitRunCompleted(
     .toBe("settled");
 }
 
-test("unified all-sessions hub merges main and topic sessions, stays in list on send, and opens sessions symmetrically", async ({
+test("legacy all-sessions workspaces restore the main Chat, keep drafts separate and open Topics in the opposite pane", async ({
   page,
 }) => {
   const { url, scope } = context();
@@ -81,107 +81,116 @@ test("unified all-sessions hub merges main and topic sessions, stays in list on 
   const topicRun = (await topicSend.json()) as Run;
   await waitRunCompleted(page, topicRun.id);
 
+  // Older workspaces saved the aggregate tab. On restore the main Chat
+  // must show both its continuous messages and its independent Topic cards.
+  await page.evaluate(
+    ({ agentId, chatId }) => {
+      const workspaces = JSON.parse(
+        localStorage.getItem("lever:workspaces") ?? "{}",
+      );
+      const id = `chats:${agentId}`;
+      workspaces[agentId] = {
+        tabs: [
+          { id, kind: "chats", chatMode: "all", chatId, title: "全部会话" },
+        ],
+        selected: id,
+      };
+      localStorage.setItem("lever:workspaces", JSON.stringify(workspaces));
+    },
+    { agentId: agent.id, chatId: mainRun.chatId },
+  );
   await page.reload();
-  await page.getByRole("button", { name: agent.name, exact: true }).click();
+  const agentButton = page.getByRole("button", {
+    name: agent.name,
+    exact: true,
+  });
+  await agentButton.click();
 
   const mainStrip = page.locator('.tab-strip[data-pane="main"]');
   const sideStrip = page.locator('.tab-strip[data-pane="side"]');
-
-  // 1. Hub tab is titled "全部会话" and hides the redundant scope dropdown/label inside the strip.
-  const hubTab = mainStrip.getByRole("tab", { name: "全部会话", exact: true });
+  const hubTab = mainStrip.getByRole("tab", { name: "对话", exact: true });
+  const chat = page.locator(
+    '.tab-panel[data-visible="true"][data-pane="main"]',
+  );
   await expect(hubTab).toHaveAttribute("aria-selected", "true");
-  await expect(page.locator(".chat-active-strip.is-filters-only")).toBeVisible();
-  await expect(page.locator(".chat-scope-trigger")).toHaveCount(0);
+  await expect(chat.locator(".chat-scope-trigger")).toHaveCount(0);
+  await expect(
+    chat.locator(".run-content").filter({ hasText: "历史连续对话任务" }),
+  ).toBeVisible();
+  const topicCard = chat.locator(
+    `.topic-thread[data-session-id="${topicRun.sessionId}"]`,
+  );
+  await expect(topicCard).toContainText("独立话题排查任务");
 
-  // 2. Both the legacy main session and topic session render together as unified cards.
-  const mainCard = page
-    .locator(".topic-thread")
-    .filter({ hasText: "历史连续对话任务" });
-  const topicCard = page
-    .locator(".topic-thread")
-    .filter({ hasText: "独立话题排查任务" });
-  await expect(mainCard).toBeVisible();
-  await expect(topicCard).toBeVisible();
-
-  // 3. Bottom composer in "全部会话" has no obsolete Topic/Chat mode toggle and stays in list after sending.
-  const hubComposer = page.locator(".chat-composer-wrap:visible .composer");
-  await expect(hubComposer.locator(".composer-mode-button")).toHaveCount(0);
-  const textbox = hubComposer.getByRole("textbox", { name: "发送消息" });
+  const composer = chat.locator(".chat-composer-wrap .composer");
+  const textbox = composer.getByRole("textbox", { name: "发送消息" });
+  const mode = composer.getByRole("button", { name: "话题", exact: true });
+  await expect(mode).toHaveAttribute("aria-pressed", "false");
+  await mode.click();
   await textbox.fill("列表底部新发起的会话");
-  await hubComposer.getByRole("button", { name: "发送", exact: true }).click();
-
-  const newCard = page
+  await composer.getByRole("button", { name: "发送", exact: true }).click();
+  const newCard = chat
     .locator(".topic-thread")
     .filter({ hasText: "列表底部新发起的会话" });
   await expect(newCard).toHaveAttribute("data-status", "completed");
-  // Stayed in "全部会话" list — no side pane opened automatically.
   await expect(sideStrip).toHaveCount(0);
   await expect(hubTab).toHaveAttribute("aria-selected", "true");
 
-  // The zoom control follows visits, not the newest message. A reply may
-  // continue in an empty list, but list-native text never becomes a reply.
-  const zoom = page.locator('.tab-panel[data-visible="true"] .composer-topic-zoom');
-  await expect(zoom).toBeDisabled();
-  await topicCard.getByRole("button", { name: "在当前对话展开话题" }).click();
-  const inline = page.locator(".chat-topic-detail:visible");
-  const reply = inline.getByRole("textbox", { name: "回复话题" });
-  await expect(zoom).toHaveAttribute("aria-expanded", "true");
-  await expect(zoom).toHaveText("");
-  await page.mouse.move(0, 0);
-  await expect(zoom).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  await expect(inline.locator(".composer-new-topic-toggle")).toHaveCount(0);
+  // Toggling the inline composer preserves the Topic reply and caret.
+  const expand = topicCard.getByRole("button", { name: "在当前对话展开话题" });
+  await expand.click();
+  const reply = chat.getByRole("textbox", { name: "回复话题", exact: true });
+  const create = chat.getByRole("textbox", { name: "新话题", exact: true });
   await reply.fill("继续核对");
   await reply.press("ArrowLeft");
-  await zoom.click();
-  await expect(textbox).toBeFocused();
-  await expect(textbox).toHaveText("继续核对");
-  await expect(zoom).toHaveAttribute("title", /独立话题排查任务/);
-  await textbox.press("Shift+ArrowLeft");
-  expect(await page.evaluate(() => getSelection()?.toString())).toBe("核");
-  await textbox.press("Alt+KeyT");
+  await reply.press("Alt+KeyT");
+  await expect(create).toBeFocused();
+  await expect(create).toHaveText("");
+  await create.press("Alt+KeyT");
+  await expect(reply).toBeFocused();
   await expect(reply).toHaveText("继续核对");
+  await reply.press("Shift+ArrowLeft");
+  expect(await page.evaluate(() => getSelection()?.toString())).toBe("核");
 
-  // The Agent shortcut opens the list without moving the reply into a new topic.
-  await page.getByRole("button", { name: agent.name, exact: true }).hover();
+  // The Agent shortcut returns to the main Chat without moving the reply.
+  await reply.press("Alt+KeyT");
+  await expect(create).toBeFocused();
+  await agentButton.hover();
   await page
     .getByRole("button", { name: `打开 ${agent.name} 的对话`, exact: true })
     .click();
   await expect(hubTab).toHaveAttribute("aria-selected", "true");
-  await expect(inline).toBeHidden();
-  await expect(textbox).toBeVisible();
+  await expect(reply).toHaveCount(0);
   await expect(textbox).toHaveText("");
   await textbox.fill("独立的列表草稿");
-  await zoom.click();
+  await expand.click();
   await expect(reply).toHaveText("继续核对");
   await reply.fill("只属于这个话题");
-  await zoom.click();
+  const collapse = chat.getByRole("button", { name: "收起并返回消息列表" });
+  await collapse.click();
   await expect(textbox).toHaveText("独立的列表草稿");
-  await zoom.click();
+  await expand.click();
   await expect(reply).toHaveText("只属于这个话题");
-  await zoom.click();
+  await collapse.click();
 
-  // 4. Opening the legacy main session card opens it as a unified TopicConversation in the opposite (right) pane.
-  await mainCard.locator(".topic-open").click();
-  await expect(sideStrip).toBeVisible();
-  const openedMainTab = sideStrip.getByRole("tab", { selected: true });
-  await expect(openedMainTab).toContainText("历史连续对话任务");
-  const topicView = page.locator(".topic-conversation:visible");
-  await expect(topicView).toBeVisible();
-  await expect(topicView).toContainText("历史连续对话任务");
-
-  // Replying inside the opened main session works seamlessly.
-  const replyBox = topicView.getByRole("textbox", { name: "回复话题", exact: true });
-  await replyBox.fill("在统一详情里继续追问连续对话");
+  // Open a different card beside the main Chat and continue in its own session.
+  await newCard.locator(".topic-open").click();
+  await expect(sideStrip.getByRole("tab", { selected: true })).toContainText(
+    "列表底部新发起的会话",
+  );
+  const topicView = page.locator(
+    '.tab-panel[data-visible="true"][data-pane="side"] .topic-conversation',
+  );
+  await expect(topicView).toContainText("列表底部新发起的会话");
+  await topicView
+    .getByRole("textbox", { name: "回复话题", exact: true })
+    .fill("在详情里继续追问");
   await topicView.getByRole("button", { name: "发送", exact: true }).click();
   await expect(
-    topicView
-      .locator(".run-content")
-      .filter({ hasText: "在统一详情里继续追问连续对话" }),
+    topicView.locator(".run-content").filter({ hasText: "在详情里继续追问" }),
   ).toHaveAttribute("data-status", "completed");
 
-  // 5. Place "全部会话" in the right (side) pane with the opened main session in the left (main) pane, then reload:
-  //    - Reload preserves "全部会话" in the right pane and the session tab in the left pane.
-  //    - Clicking another session card inside right-pane "全部会话" opens it in the opposite (left / main) pane.
+  // Reload with the Chat on the right. Its cards should now open on the left.
   await page.evaluate((agentId) => {
     const raw = localStorage.getItem("lever:workspaces");
     if (!raw) return;
@@ -220,13 +229,12 @@ test("unified all-sessions hub merges main and topic sessions, stays in list on 
   await page.getByRole("button", { name: agent.name, exact: true }).click();
 
   await expect(
-    sideStrip.getByRole("tab", { name: "全部会话", exact: true }),
+    sideStrip.getByRole("tab", { name: "对话", exact: true }),
   ).toHaveAttribute("aria-selected", "true");
   await expect(mainStrip.getByRole("tab", { selected: true })).toContainText(
-    "历史连续对话任务",
+    "列表底部新发起的会话",
   );
 
-  // Click a session card inside the right-pane "全部会话" -> opens in the left (main) pane!
   await page
     .locator(".topic-thread")
     .filter({ hasText: "独立话题排查任务" })
@@ -237,11 +245,11 @@ test("unified all-sessions hub merges main and topic sessions, stays in list on 
     "独立话题排查任务",
   );
   await expect(
-    sideStrip.getByRole("tab", { name: "全部会话", exact: true }),
+    sideStrip.getByRole("tab", { name: "对话", exact: true }),
   ).toBeVisible();
 });
 
-test("master defaults to continuous chat, keeps topics inline and can return from all sessions", async ({
+test("master resumes its main session after visiting a Topic and restores an unsent topic draft", async ({
   page,
 }) => {
   await page.goto(context().url);
@@ -251,7 +259,10 @@ test("master defaults to continuous chat, keeps topics inline and can return fro
     .filter({ hasText: /^Lever$/i })
     .first();
   await master.click();
-  const composer = page.locator(".workbench .composer:visible").first();
+  const chat = page.locator(
+    '.tab-panel[data-visible="true"][data-pane="main"]',
+  );
+  const composer = chat.locator(".chat-composer-wrap .composer");
   const mode = composer.locator(".composer-mode-button");
   const send = async (text: string) => {
     await composer.getByRole("textbox", { name: "发送消息" }).fill(text);
@@ -275,12 +286,18 @@ test("master defaults to continuous chat, keeps topics inline and can return fro
   const topic = await send("独立的主助手话题");
   expect(topic.operation).toBe("topic");
   expect(topic.chatId).toBe(first.chatId);
-  await expect(
-    page.locator(".topic-thread").filter({ hasText: "独立的主助手话题" }),
-  ).toBeVisible();
-  await page.getByRole("button", { name: "返回全部会话" }).click();
-  await expect(mode).toHaveCount(0);
-  await master.click();
+  const card = chat.locator(
+    `.topic-thread[data-session-id="${topic.sessionId}"]`,
+  );
+  await expect(card).toContainText("独立的主助手话题");
+  await card.getByRole("button", { name: "在当前对话展开话题" }).click();
+  await expect(chat.getByRole("textbox", { name: "回复话题" })).toBeFocused();
+  await master.hover();
+  await page
+    .getByRole("button", { name: "打开 Lever 的对话", exact: true })
+    .click();
+  await expect(mode).toHaveAttribute("aria-pressed", "true");
+  await mode.click();
   await expect(mode).toHaveAttribute("aria-pressed", "false");
   const next = await send("继续刚才的主对话");
   expect(next.sessionId).toBe(first.sessionId);

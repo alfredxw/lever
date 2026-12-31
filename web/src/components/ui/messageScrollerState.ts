@@ -342,12 +342,14 @@ export function reconcileVirtualizerLayout<
   }
 
   let changed = false;
-  for (const { node, index, measured, reattach, staleSize } of mounted) {
+  // measureElement may already resize a reattached row. Let the virtualizer
+  // account for every remaining delta, including scroll-anchor adjustments.
+  for (const { node, index, key, measured, reattach, staleSize } of mounted) {
     if (reattach) {
       instance.measureElement(node);
       changed = true;
     }
-    if (staleSize) {
+    if (staleSize && instance.itemSizeCache.get(key) !== measured) {
       instance.resizeItem(index, measured);
       changed = true;
     }

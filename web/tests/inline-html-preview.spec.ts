@@ -161,6 +161,14 @@ test("HTML links stay collapsed by default, open quick preview on click, and sup
   await expect(standaloneLink).toHaveClass(/chat-html-card/);
   await expect(boldStandaloneLink).toHaveClass(/chat-html-card/);
   await expect(standaloneLink).toHaveAttribute("aria-expanded", "false");
+  // The named hover group should highlight only this card's expand icon.
+  const expandIcon = standaloneLink.locator("svg").last();
+  const foreground = await standaloneLink.evaluate((el) => getComputedStyle(el).color);
+  await standaloneLink.hover();
+  await expect(expandIcon).toHaveCSS("color", foreground);
+  await boldStandaloneLink.hover();
+  await expect(expandIcon).not.toHaveCSS("color", foreground);
+  await expect(boldStandaloneLink.locator("svg").last()).toHaveCSS("color", foreground);
 
   // Multi-link commit item links stay inline text links, open Quick Preview with disambiguated
   // index.html titles, reload control, and sibling prev/next switching.

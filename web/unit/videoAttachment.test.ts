@@ -233,3 +233,80 @@ test("uploadAttachmentFile sends DELETE abort on failure and maps 404/503 fallba
     },
   );
 });
+
+test("lost completion responses retry only the receipt, including a manual retry", async () => {
+  const file = new File([new Uint8Array(ATTACHMENT_UPLOAD_CHUNK_BYTES + 1)], "clip.mp4");
+  const retryState: { pendingUploadId?: string } = {};
+  const options = {
+    file,
+    retryState,
+    singleShotPath: "/chats/c/attachments",
+    chunkedPath: "/chats/c/attachment-uploads",
+  };
+  const calls: string[] = [];
+  let attempts = 0;
+  await withMockFetch(async (input, init) => {
+    const path = String(input);
+    calls.push(init?.method + " " + path);
+    if (path.endsWith("/attachment-uploads")) {
+      return Response.json({ uploadId: "u", attachmentId: "u" });
+    }
+    if (init?.method === "PUT") return Response.json({});
+    assert.equal(path, "/api/attachment-uploads/u/complete");
+    attempts++;
+    if (attempts === 1) return new Response('{"id":');
+    if (attempts === 2) return new Response("offline", { status: 503 });
+    if (attempts === 3) throw new TypeError("connection lost");
+    return Response.json({ id: "u", name: file.name, size: file.size });
+  }, async () => {
+    await assert.rejects(uploadAttachmentFile(options), /connection lost/);
+    assert.equal(retryState.pendingUploadId, "u");
+    assert.equal((await uploadAttachmentFile(options)).id, "u");
+    assert.equal(retryState.pendingUploadId, undefined);
+    assert.deepEqual(calls, [
+      "POST /api/chats/c/attachment-uploads",
+      "PUT /api/attachment-uploads/u?offset=0",
+      "PUT /api/attachment-uploads/u?offset=1048576",
+      ...Array(4).fill("POST /api/attachment-uploads/u/complete"),
+    ]);
+  });
+});
+
+test("completion respects old hosts, permission failures and explicit cancel", async () => {
+  for (const mode of ["legacy", "denied", "cancel", "recover"]) {
+    const controller = new AbortController();
+    let completes = 0;
+    let deletes = 0;
+    const retryState: { pendingUploadId?: string } = {};
+    await withMockFetch(async (input, init) => {
+      if (String(input).endsWith("/attachment-uploads")) {
+        return Response.json({ uploadId: "u", attachmentId: mode === "legacy" ? undefined : "u" });
+      }
+      if (init?.method === "PUT") return Response.json({});
+      if (init?.method === "DELETE") {
+        deletes++;
+        return Response.json({});
+      }
+      completes++;
+      if (mode === "cancel") {
+        controller.abort();
+        throw controller.signal.reason;
+      }
+      if (mode === "recover" && completes > 1) return Response.json({ id: "u" });
+      return new Response("error", { status: mode === "denied" ? 403 : 500 });
+    }, async () => {
+      const upload = uploadAttachmentFile({
+        file: new File([new Uint8Array(ATTACHMENT_UPLOAD_CHUNK_BYTES + 1)], "clip.mp4"),
+        retryState,
+        singleShotPath: "/chats/c/attachments",
+        chunkedPath: "/chats/c/attachment-uploads",
+        signal: controller.signal,
+      });
+      if (mode === "recover") assert.equal((await upload).id, "u");
+      else await assert.rejects(upload);
+      assert.equal(completes, mode === "recover" ? 2 : 1);
+      assert.equal(deletes, mode === "recover" ? 0 : 1);
+      assert.equal(retryState.pendingUploadId, undefined);
+    });
+  }
+});

@@ -1,6 +1,37 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAutoSaver } from "../src/lib/autoSave.ts";
+import { createAutoSaver, guardUnsavedWork } from "../src/lib/autoSave.ts";
+
+test("update probes never run unload side effects or leave guards behind", () => {
+  const target = new EventTarget();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { value: target, configurable: true });
+  try {
+    let dirty = false;
+    let flushes = 0;
+    const remove = guardUnsavedWork((unloading) => {
+      if (unloading) flushes++;
+      return dirty;
+    });
+    const probe = () =>
+      target.dispatchEvent(new Event("lever:check-unsaved", { cancelable: true }));
+    assert.equal(probe(), true);
+    dirty = true;
+    assert.equal(probe(), false);
+    assert.equal(flushes, 0);
+    const unload = new Event("beforeunload", { cancelable: true });
+    Object.defineProperty(unload, "returnValue", { writable: true });
+    assert.equal(target.dispatchEvent(unload), false);
+    assert.equal(flushes, 1);
+    remove();
+    assert.equal(probe(), true);
+    target.dispatchEvent(new Event("beforeunload"));
+    assert.equal(flushes, 1);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

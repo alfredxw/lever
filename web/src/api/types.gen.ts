@@ -3205,6 +3205,10 @@ export interface Attachment {
 }
 export interface AttachmentUploadSession {
   uploadId: string;
+  /**
+   * When present, complete can be replayed to recover this attachment.
+   */
+  attachmentId?: string;
   name: string;
   size: number /* int64 */;
   chunkBytes: number /* int */;
@@ -3904,6 +3908,7 @@ export interface SessionRuns {
   syncCursor?: SyncCursor;
   nextBefore?: number /* int64 */;
   nextAfter?: number /* int64 */;
+  sessionView?: SessionView;
 }
 export interface ProviderInfo extends Provider {
   contributionName?: string;

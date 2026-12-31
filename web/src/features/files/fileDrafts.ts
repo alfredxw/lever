@@ -5,6 +5,7 @@ import { APIError, clientApi } from "@/api/client";
 import { useHost } from "@/api/hostContext";
 import type { FileContent, FileWrite, Root } from "@/api/types.gen";
 import i18n from "@/i18n";
+import { guardUnsavedWork } from "@/lib/autoSave";
 import { absoluteFilePath, type DirectorySelection } from "./filePaths";
 import {
   fileEndpoint,
@@ -297,8 +298,9 @@ export function useFileDraft(target: FileTarget, source?: FileContent) {
       const session = sessions.get(key);
       if (!session || session.draft.saving || session.draft.reloading) return;
       clearTimeout(session.timer);
+      const previous = session.draft;
       const requested = {
-        ...session.draft,
+        ...previous,
         reloading: true,
         externalChange: undefined,
         error: null,
@@ -311,9 +313,23 @@ export function useFileDraft(target: FileTarget, source?: FileContent) {
         await cacheFile(session.client, session.target, fresh);
         // A second editor may have supplied a newer draft while the read ran.
         if (session.draft === requested) sessions.delete(key);
+      } catch (error) {
+        session.draft = {
+          ...session.draft,
+          error: previous.error,
+          externalChange:
+            session.draft.externalChange ?? previous.externalChange,
+        };
+        throw error;
       } finally {
         session.draft = { ...session.draft, reloading: false };
-        if (sessions.has(key) && !session.draft.error) {
+        // A failed read must never reschedule the text the user discarded.
+        if (
+          sessions.get(key) === session &&
+          session.draft.content !== requested.content &&
+          !session.draft.error &&
+          !session.draft.externalChange
+        ) {
           session.timer = setTimeout(() => void save(session), 500);
         }
         notify();
@@ -323,13 +339,5 @@ export function useFileDraft(target: FileTarget, source?: FileContent) {
 }
 
 export function useUnsavedFileWarning() {
-  useEffect(() => {
-    const warn = (event: BeforeUnloadEvent) => {
-      if (sessions.size === 0) return;
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, []);
+  useEffect(() => guardUnsavedWork(() => sessions.size > 0), []);
 }

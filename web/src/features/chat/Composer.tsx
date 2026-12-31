@@ -122,7 +122,8 @@ import {
 import { ComposerContext, KeepConversationOpen } from "./ComposerContext";
 import {
   clearSubmission,
-  hasInput as hasDraftInput,
+  finishFirstSendDraft,
+  sameDraftInput,
   isComparisonInput,
   readSavedComparisonMode,
   recoverTopicLauncherDraft,
@@ -376,6 +377,26 @@ export function areComposerPropsEqual(
   );
 }
 
+function clearedAfterSend(previous: Draft): Draft {
+  return {
+    ...previous,
+    content: textPrompt(""),
+    files: [],
+    quote: null,
+    sourceNoteDraft: undefined,
+    side: undefined,
+    workingCopyId: undefined,
+    comparisonSlots: undefined,
+    comparisonMode: undefined,
+    comparisonAgents: undefined,
+    comparisonSelection: undefined,
+    comparisonModels: undefined,
+    comparisonSharedScope: undefined,
+    afterRunIds: undefined,
+    topicSelection: undefined,
+  };
+}
+
 export const Composer = memo(function Composer({
   agentId,
   agents = [],
@@ -423,7 +444,25 @@ export const Composer = memo(function Composer({
   const [stagingSecrets, setStagingSecrets] = useState(false);
   const sending =
     useIsMutating({ mutationKey: ["message", key] }) > 0 || stagingSecrets;
-  const [draft, setDraft] = useComposerDraft(draftKey, defaultToMain);
+  const [savedDraft, setDraft, currentDraft] = useComposerDraft(
+    draftKey,
+    defaultToMain,
+  );
+  // Clear the editor immediately, but keep the submitted draft on disk until
+  // the server acknowledges it. Closing the tab can skip every callback.
+  const [optimisticDraft, setOptimisticDraft] = useState<{
+    key: string;
+    sent: Draft;
+    cleared: Draft;
+  }>();
+  const draft = useMemo(
+    () =>
+      optimisticDraft?.key === draftKey &&
+      sameDraftInput(savedDraft, optimisticDraft.sent)
+        ? optimisticDraft.cleared
+        : savedDraft,
+    [draftKey, savedDraft, optimisticDraft],
+  );
   const preferences = useRuntimePreferences(agentId);
   const pending = readSubmission(draftKey);
   const prompt = useMemo(() => serializePrompt(draft.content), [draft.content]);
@@ -539,6 +578,7 @@ export const Composer = memo(function Composer({
     file: File;
     singleShotPath: string;
     chunkedPath: string;
+    pendingUploadId?: string;
     controller?: AbortController;
     applySaved: (saved: Attachment) => void;
   };
@@ -580,15 +620,17 @@ export const Composer = memo(function Composer({
       jobs.clear();
     };
   }, []);
-  const actionsDisabled = Boolean(
-    uploading || sending || archived || visible === false,
-  );
+  const controlsDisabled = Boolean(sending || archived || visible === false);
+  const actionsDisabled = uploading || controlsDisabled;
   useEffect(() => {
     setActionMenu(null);
+  }, [key, actionsDisabled]);
+  // Model and permission controls stay available while attachments upload.
+  useEffect(() => {
     setModelOpen(false);
     setModelFocus("search");
     setPermissionOpen(false);
-  }, [key, actionsDisabled]);
+  }, [key, controlsDisabled]);
   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
   const canDropFiles = !archived && !sending && visible !== false;
@@ -614,6 +656,12 @@ export const Composer = memo(function Composer({
   const fileInput = useRef<HTMLInputElement>(null);
   const textbox = useRef<ComposerInputHandle>(null);
   const composerRoot = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // Reload can skip React cleanup while the editor still has a pending change.
+    const flushDraft = () => textbox.current?.flush();
+    window.addEventListener("pagehide", flushDraft);
+    return () => window.removeEventListener("pagehide", flushDraft);
+  }, []);
   const typingState = useRef<{ sessionId?: string; active: boolean; lastSent: number }>({
     active: false,
     lastSent: 0,
@@ -1088,24 +1136,25 @@ export const Composer = memo(function Composer({
         ? host.api<Comparison>("/comparisons", input)
         : host.api<Run>("/messages", input),
     onMutate: ({ input, preserveDraft }) => {
+      if (preserveDraft) return;
+      const previousDraft = currentDraft();
       // Optimistically paint normal idle sends AND active-turn steers on frame 0
       // so pressing Enter immediately clears the composer and renders the user's
       // message directly in the conversation without waiting for POST /messages
       // RTT or flashing the queued messages tray.
       if (
-        preserveDraft ||
+        draftAgentId ||
         !("operation" in input) ||
         (input.operation !== "main" && input.operation !== "reply") ||
         input.editRunId ||
         input.replaceRunId ||
         input.handoffFromSessionId ||
         input.afterRunIds?.length ||
-        draftAgentId ||
         input.delivery === "queue" ||
         !chatId ||
         !session?.id
       ) {
-        return undefined;
+        return { previousDraft };
       }
       const isOptimisticSteer =
         input.delivery === "steer" &&
@@ -1122,9 +1171,8 @@ export const Composer = memo(function Composer({
           queuedRuns.length > 0 ||
           Boolean(session.queuePaused))
       ) {
-        return undefined;
+        return { previousDraft };
       }
-      const previousDraft = draft;
       const tempId = optimisticRunId(input.commandId);
       const nextSeq = (() => {
         let maxSeq = 0;
@@ -1172,24 +1220,6 @@ export const Composer = memo(function Composer({
         items: [],
         createdAt: new Date().toISOString(),
       };
-      const clearedDraft: Draft = {
-        ...previousDraft,
-        content: textPrompt(""),
-        files: [],
-        quote: null,
-        sourceNoteDraft: undefined,
-        side: undefined,
-        topic: previousDraft.topic,
-        workingCopyId: undefined,
-        comparisonSlots: undefined,
-        comparisonMode: undefined,
-        comparisonAgents: undefined,
-        comparisonSelection: undefined,
-        comparisonModels: undefined,
-        comparisonSharedScope: undefined,
-        afterRunIds: undefined,
-        topicSelection: undefined,
-      };
       if (preview.file) preview.close({ restoreFocus: false });
       notifyManager.batch(() => {
         if (isOptimisticSteer) {
@@ -1197,33 +1227,45 @@ export const Composer = memo(function Composer({
         } else {
           seedOptimisticRunInCaches(queryClient, optimisticRun, session);
         }
-        setDraft(clearedDraft);
+        setOptimisticDraft({
+          key: draftKey,
+          sent: previousDraft,
+          cleared: clearedAfterSend(previousDraft),
+        });
       });
       return {
+        previousDraft,
         optimistic: {
           runId: tempId,
           chatId,
           sessionId: session.id,
-          previousDraft,
+          previewFile: preview.file,
         },
       };
     },
     onError: (_error, _variables, context) => {
       if (!context?.optimistic) return;
-      const { runId, chatId: optChatId, sessionId: optSessionId, previousDraft } =
-        context.optimistic;
-      notifyManager.batch(() => {
-        removeOptimisticRunFromCaches(queryClient, {
-          runId,
-          chatId: optChatId,
-          sessionId: optSessionId,
-        });
-        setDraft(previousDraft);
-      });
+      const { previewFile, ...target } = context.optimistic;
+      removeOptimisticRunFromCaches(queryClient, target);
+      if (
+        previewFile &&
+        !preview.file &&
+        currentDraft().files.some((file) => file.id === previewFile.id)
+      ) {
+        preview.open(previewFile);
+      }
+    },
+    onSettled: (_result, _error, _variables, context) => {
+      if (context?.optimistic) {
+        setOptimisticDraft((current) =>
+          current?.sent === context.previousDraft ? undefined : current,
+        );
+      }
     },
     onSuccess: (result, { input, launchedFromTopicId, preserveDraft }, context) => {
-      if (preview.file) preview.close({ restoreFocus: false });
-      const baseDraft = context?.optimistic?.previousDraft ?? draft;
+      if (preview.file && !context?.optimistic)
+        preview.close({ restoreFocus: false });
+      const baseDraft = context?.previousDraft ?? draft;
       const isSessionMessage =
         "operation" in input && input.operation !== "topic";
       const isHandoffTopic =
@@ -1239,25 +1281,10 @@ export const Composer = memo(function Composer({
       const nextDraft = baseDraft.editing
         ? baseDraft.editing.previous
         : {
-            ...baseDraft,
-            content: textPrompt(""),
-            files: [],
-            quote: null,
-            sourceNoteDraft: undefined,
-            side: undefined,
-            topic: baseDraft.topic,
-            workingCopyId: undefined,
-            comparisonSlots: undefined,
-            comparisonMode: undefined,
-            comparisonAgents: undefined,
-            comparisonSelection: undefined,
-            comparisonModels: undefined,
-            comparisonSharedScope: undefined,
-            afterRunIds: undefined,
+            ...clearedAfterSend(baseDraft),
             sessionSelection: isSessionMessage
               ? queuedSelection
               : baseDraft.sessionSelection,
-            topicSelection: undefined,
           };
       // Seed the canonical Run returned by POST /messages synchronously in the
       // same batch as draft clearing so the new topic/message appears without
@@ -1308,6 +1335,8 @@ export const Composer = memo(function Composer({
         onSent(result, launchedFromTopicId);
         return;
       }
+      // Another window may already be submitting a newer draft.
+      if (readSubmission(draftKey)?.commandId !== input.commandId) return;
       clearSubmission(draftKey);
       if (
         !baseDraft.editing &&
@@ -1325,15 +1354,14 @@ export const Composer = memo(function Composer({
       }
       // If the user already started typing a follow-up while the optimistic
       // send was in flight, preserve their new input instead of wiping it.
-      if (!context?.optimistic || !hasDraftInput(draft)) {
-        setDraft(
-          draftAgentId
-            ? { ...nextDraft, sessionSelection: undefined }
-            : nextDraft,
+      if (draftAgentId) {
+        finishFirstSendDraft(draftKey, scope + result.chatId, baseDraft, nextDraft);
+      } else {
+        setDraft((latest) =>
+          sameDraftInput(baseDraft, latest) ? nextDraft : latest,
         );
+        if (!reply && !fixedSession) recoverTopicLauncherDraft(chatId, scope);
       }
-      if (draftAgentId) saveComposerDraft(scope + result.chatId, nextDraft);
-      else if (!reply && !fixedSession) recoverTopicLauncherDraft(chatId, scope);
       if ("operation" in input && input.replaceRunId)
         void queryClient.invalidateQueries({ queryKey: ["message-search"] });
       const openHandoffTopic =
@@ -2324,6 +2352,7 @@ export const Composer = memo(function Composer({
         file: job.file,
         singleShotPath: job.singleShotPath,
         chunkedPath: job.chunkedPath,
+        retryState: job,
         signal: controller.signal,
         client: host.client,
         onProgress: (loaded, total) => {
@@ -2346,7 +2375,9 @@ export const Composer = memo(function Composer({
           if (isAbortError(error)) return;
           const current = uploadJobsRef.current.get(job.id);
           if (!current || current.controller !== controller) return;
-          const message = uploadErrorMessage(error);
+          const message = current.pendingUploadId
+            ? t("attachments.uploadUnconfirmed")
+            : uploadErrorMessage(error);
           current.status = "error";
           current.error = message;
           current.controller = undefined;
@@ -2371,7 +2402,7 @@ export const Composer = memo(function Composer({
     const job = uploadJobsRef.current.get(id);
     if (!job || job.status !== "error") return;
     job.status = "queued";
-    job.loaded = 0;
+    if (!job.pendingUploadId) job.loaded = 0;
     job.error = undefined;
     syncPendingUploads();
     pumpUploads();
@@ -3445,7 +3476,10 @@ export const Composer = memo(function Composer({
                           )
                     }
                     disabled={sending || uploading || archived}
-                    onClick={newTopicToggle.onToggle}
+                    onClick={() => {
+                      textbox.current?.rememberSelection();
+                      newTopicToggle.onToggle();
+                    }}
                   >
                     <MessagesCircle
                       data-icon="inline-start"

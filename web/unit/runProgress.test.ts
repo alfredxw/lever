@@ -158,6 +158,63 @@ test("resetProgressRevisions resets per-node revisions after host restart withou
   resetProgressRevisions();
 });
 
+test("late failures cannot stop a newer continuation of the same turn", () => {
+  const failed = {
+    id: "continued",
+    status: "failed",
+    unreadSequence: 12,
+    items: [{ id: "before", kind: "text", text: "partial", status: "interrupted" }],
+    attachments: [],
+  } as Run;
+  const resumed = {
+    ...failed,
+    status: "running",
+    continued: true,
+    continuationCommandId: "resume-1",
+    items: [...failed.items, { id: "after", kind: "text", status: "running", text: "more" }],
+  } as Run;
+  const failedAgain = {
+    ...resumed,
+    status: "interrupted",
+    unreadSequence: 20,
+  };
+  const resumedAgain = {
+    ...failedAgain,
+    status: "starting",
+    continuationCommandId: "resume-2",
+  };
+  for (const [older, newer] of [
+    [failed, resumed],
+    [resumed, failedAgain],
+    [failedAgain, resumedAgain],
+    [resumed, { ...resumedAgain, status: "failed", unreadSequence: 30 }],
+  ]) {
+    assert.equal(mergeRunSnapshot(older, newer), newer);
+    assert.equal(mergeRunSnapshot(newer, older), newer);
+  }
+  // Peer overviews omit items. Keep the previous partial text while resuming.
+  const live = mergeRunSnapshot({ ...resumed, items: [] }, failed);
+  assert.equal(live.status, "running");
+  assert.equal(live.items, failed.items);
+  const client = new QueryClient();
+  client.setQueryData(["overview"], { runs: [resumed] });
+  syncOverviewRunItems(client, [failed]);
+  assert.deepEqual(client.getQueryData<Overview>(["overview"])?.runs, [resumed]);
+  syncOverviewRunItems(client, [failedAgain]);
+  assert.deepEqual(client.getQueryData<Overview>(["overview"])?.runs, []);
+  client.clear();
+});
+
+test("a newer pause supersedes running until that pause is resumed", () => {
+  const running = { id: "pausing", status: "running", items: [], attachments: [] } as Run;
+  const paused = { ...running, status: "paused", unreadSequence: 31 };
+  const resumed = { ...paused, status: "running", continued: true };
+  assert.equal(mergeRunSnapshot(paused, running), paused);
+  assert.equal(mergeRunSnapshot(running, paused), paused);
+  assert.equal(mergeRunSnapshot(resumed, paused), resumed);
+  assert.equal(mergeRunSnapshot(paused, resumed), resumed);
+});
+
 test("mergeRunSnapshot, pickFresherRun, and syncOverviewRunItems preserve fresher history and monotonic streaming text", () => {
   const staleLive = {
     id: "run-1",

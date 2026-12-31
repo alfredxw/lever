@@ -123,6 +123,9 @@ test("floating glass composer keeps narrow labels visible longer, avoids obscuri
   const textbox = composer.getByRole("textbox", { name: "发送消息" });
 
   await expect(modelName).toHaveText("6.2 Sol");
+  await expect(mode).toHaveAttribute("aria-pressed", "false");
+  await mode.click();
+  await expect(mode).toHaveAttribute("aria-pressed", "true");
 
   // 1. Lowered narrow-pane threshold: at 340px (previously icon-only under 25rem/400px),
   //    both compact model name ("6.2 Sol") and mode label ("话题") remain visible in one row.
@@ -297,23 +300,20 @@ test("floating glass composer keeps narrow labels visible longer, avoids obscuri
   await queue.getByRole("button", { name: "展开排队消息", exact: true }).click();
   await expect(queue.locator("[data-queued-id]")).toHaveCount(2);
 
-  // Stop running turn, open a second chat via the unified switcher popover to activate Aggregate view,
-  // and verify the redundant `.chat-send-target` capsule is no longer rendered.
+  // A new topic is created from the Agent's main composer. Switching back
+  // from the topic must not add a redundant send-target capsule.
   await dock.getByRole("button", { name: "暂停回复", exact: true }).click();
-  await page.locator(".chat-scope-trigger").click();
-  await page
-    .getByRole("dialog", { name: "Floating Composer Agent的对话列表" })
-    .getByRole("button", { name: "新对话", exact: true })
-    .click();
   await mode.click();
+  await expect(mode).toHaveAttribute("aria-pressed", "true");
   await textbox.fill("每日仓库技术债检查");
   await composer.getByRole("button", { name: "发送", exact: true }).click();
   await expect(
     page.locator(".topic-thread").filter({ hasText: "每日仓库技术债检查" }),
   ).toHaveAttribute("data-status", "completed");
 
-  await page.locator(".chat-scope-trigger").click();
-  await page.getByRole("option", { name: /全部会话/ }).click();
+  await page.getByRole("button", { name: "在当前对话展开话题" }).click();
+  await page.getByRole("button", { name: "收起并返回消息列表" }).click();
+  await expect(textbox).toBeVisible();
   await expect(dock.locator(".chat-send-target")).toHaveCount(0);
   await page.screenshot({
     path: "../output/e2e/composer-send-target-light.png",
@@ -363,7 +363,7 @@ test("image preview stays unobstructed above the floating composer and adapts as
   const textbox = composer.getByRole("textbox", { name: "发送消息" });
 
   // Send one message first so the chat timeline is active with a floating composer dock.
-  await mode.click();
+  await expect(mode).toHaveAttribute("aria-pressed", "false");
   await textbox.fill("先发送一条普通消息用于验证预览背景。");
   await composer.getByRole("button", { name: "发送", exact: true }).click();
   await expect(

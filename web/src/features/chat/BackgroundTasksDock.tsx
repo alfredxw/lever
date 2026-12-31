@@ -70,7 +70,10 @@ function BackgroundTaskLogPreview({
   return (
     <div className="border-t border-border/70 bg-muted/45 px-2.5 py-2 dark:bg-black/30">
       <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-dashed border-border/70 pb-1 text-[11px] text-muted-foreground">
-        <span className="min-w-0 truncate">
+        <span
+          className="min-w-0 truncate"
+          title={task.redirectTarget || undefined}
+        >
           {task.redirectTarget
             ? t("chat.backgroundTasks.redirectedOutput", {
                 target: task.redirectTarget,
@@ -80,7 +83,7 @@ function BackgroundTaskLogPreview({
         <span className="shrink-0">{statusLabel}</span>
       </div>
       {text ? (
-        <pre className="m-0 max-h-36 overflow-y-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-[1.55] text-foreground">
+        <pre className="scrollbar-thin m-0 max-h-44 overflow-y-auto whitespace-pre-wrap wrap-break-word font-mono text-[11px] leading-[1.55] text-foreground">
           {text}
         </pre>
       ) : (
@@ -189,7 +192,12 @@ export function BackgroundTasksDock({
       className="composer-dock-surface mb-1.5 overflow-hidden rounded-[14px] border border-border/80 bg-(--panel-background)"
       aria-label={t("chat.backgroundTasks.label")}
     >
-      <div className="flex min-h-[34px] items-center gap-1.5 py-1 pr-2 pl-3">
+      <div
+        className={cn(
+          "flex min-h-[34px] items-center gap-1.5 py-1 pr-2 pl-3 transition-colors",
+          expanded && "bg-(--panel-background)",
+        )}
+      >
         <button
           type="button"
           className="flex min-w-0 flex-1 items-center gap-2 rounded-md py-0.5 text-left text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:bg-control-focus focus-visible:text-foreground"
@@ -200,7 +208,7 @@ export function BackgroundTasksDock({
             className={cn(
               "size-[7px] shrink-0 rounded-full",
               quiet ? "bg-(--status-attention)" : "bg-(--status-positive)",
-              !reduceMotion && "bg-task-dot-pulse",
+              !reduceMotion && "background-task-dot-pulse",
             )}
             aria-hidden="true"
           />
@@ -259,7 +267,10 @@ export function BackgroundTasksDock({
             transition={{ duration: reduceMotion ? 0 : 0.16, ease: "easeOut" }}
             className="overflow-hidden border-t border-border/70 bg-(--panel-background)"
           >
-            <div className="flex max-h-[270px] flex-col gap-1.5 overflow-y-auto p-2">
+            <div
+              data-background-tasks-scroll=""
+              className="scrollbar-thin flex max-h-[min(24rem,45dvh)] flex-col gap-1.5 overflow-y-auto overscroll-contain p-2 *:shrink-0"
+            >
               {allTasks.map((task) => {
                 const isActive = isActiveBackgroundTaskStatus(task.status);
                 const isQuiet = task.status === "quiet";
@@ -276,7 +287,8 @@ export function BackgroundTasksDock({
                 return (
                   <div
                     key={task.id}
-                    className="overflow-hidden rounded-[10px] border border-border/75 bg-background"
+                    data-background-task-card={task.id}
+                    className="shrink-0 overflow-hidden rounded-[10px] border border-border/75 bg-background"
                   >
                     <div className="flex min-h-[38px] items-center gap-2 px-2.5 py-1.5">
                       <span
@@ -289,19 +301,24 @@ export function BackgroundTasksDock({
                               : task.status === "completed"
                                 ? "bg-(--status-positive)"
                                 : "bg-muted-foreground/50",
-                          isActive && !reduceMotion && "bg-task-dot-pulse",
+                          isActive &&
+                            !reduceMotion &&
+                            "background-task-dot-pulse",
                         )}
                         aria-hidden="true"
                       />
                       <button
                         type="button"
-                        className="flex min-w-0 flex-1 flex-col gap-0.5 text-left"
+                        className="flex min-w-0 flex-1 flex-col gap-0.5 rounded-md py-0.5 text-left transition-colors focus-visible:bg-control-focus"
                         disabled={!canInspectOutput}
                         onClick={() => canInspectOutput && toggleLog(task.id)}
                       >
                         <div className="flex min-w-0 items-center gap-1.5">
                           <TaskKindIcon kind={task.kind} />
-                          <span className="truncate text-[13px] font-medium text-foreground">
+                          <span
+                            className="truncate text-[13px] font-medium text-foreground"
+                            title={task.title}
+                          >
                             {task.title}
                           </span>
                         </div>
@@ -336,7 +353,10 @@ export function BackgroundTasksDock({
                             </span>
                           )}
                           {!isQuiet && task.command && (
-                            <span className="max-w-80 truncate font-mono text-[11px]">
+                            <span
+                              className="max-w-[min(20rem,100%)] truncate font-mono text-[11px]"
+                              title={task.command}
+                            >
                               {task.command}
                             </span>
                           )}
@@ -364,7 +384,7 @@ export function BackgroundTasksDock({
                 );
               })}
 
-              <div className="flex items-center justify-between gap-2 px-0.5 pt-0.5 text-[11px] text-muted-foreground">
+              <div className="flex shrink-0 items-center justify-between gap-2 px-0.5 pt-0.5 text-[11px] text-muted-foreground">
                 <span>
                   {allAutoCallback
                     ? t("chat.backgroundTasks.autoCallbackNote")

@@ -32,6 +32,7 @@ import type {
   Overview,
   ProviderInfo,
   Run,
+  SendInput,
   SessionView,
   TopicSummary,
   WorkingCopy,
@@ -78,9 +79,23 @@ async function createAgent(page: Page, name: string, scope = context().scope) {
   await expect(
     page.getByRole("textbox", { name: "发送消息", exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "选择模型和运行时", exact: true }),
-  ).toContainText("Test");
+  // Runtime, model and effort persist across browser contexts in this fixture.
+  const model = page.getByRole("button", {
+    name: "选择模型和运行时",
+    exact: true,
+  });
+  await expect(model).toBeVisible();
+  if (
+    (await model.getAttribute("title")) !== "Codex · GPT Test" ||
+    !(await model.textContent())?.includes("低")
+  ) {
+    await model.click();
+    const picker = page.getByRole("dialog", { name: "选择模型和运行时" });
+    await picker.getByRole("radio", { name: "Codex", exact: true }).click();
+    await picker.getByRole("button", { name: "GPT Test", exact: true }).click();
+    await picker.getByRole("radio", { name: "低", exact: true }).click();
+  }
+  await expect(model).toContainText("Test");
 }
 async function setComposerMode(
   scope: Page | Locator,
@@ -845,6 +860,8 @@ test("compares ordinary replies from multiple Agents and continues the selected 
   const reviewer = `审阅 ${suffix}`;
   const designer = `设计 ${suffix}`;
   await page.goto(url);
+  // Pairing is asynchronous. Wait for the workspace before using its API.
+  await page.getByRole("button", { name: "创建 Agent", exact: true }).first().waitFor();
   await page.evaluate(
     async ({ scope, recipients }) => {
       for (const { name, provider } of recipients) {
@@ -5468,11 +5485,19 @@ test("unsent drafts surface cleared conversations and new-chat drafts in the Age
 test("first-send rejection leaves no Chat and a lost response retries exactly once", async ({
   page,
 }) => {
-  await createAgent(page, "首次发送重试");
-  await setComposerMode(page, "chat");
-  const agentId = await page.evaluate(
-    () => localStorage.getItem("lever:agent")!,
+  const createdAgent = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      response.url().endsWith("/api/agents"),
   );
+  await createAgent(page, "首次发送重试");
+  const { id: agentId } = (await (await createdAgent).json()) as Agent;
+  // Exercise a restored draft tab even when onboarding left the workspace empty.
+  const agent = page.locator(`.agent-group[data-agent-id="${agentId}"]`);
+  await agent.hover();
+  await agent.getByRole("button", { name: "打开 首次发送重试 的对话" }).click();
+  await expect(page.locator(".new-chat-panel:visible")).toBeVisible();
+  await setComposerMode(page, "chat");
   const chats = async () =>
     (
       (await (await page.request.get("/api/overview")).json()) as Overview
@@ -5489,6 +5514,11 @@ test("first-send rejection leaves no Chat and a lost response retries exactly on
     buffer: Buffer.from("preserve this upload on rollback"),
   });
   await expect(composer.locator(".attachment-chip")).toHaveCount(1);
+  const submissions: { commandId: string; attachmentIds: string[] }[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/api/messages"))
+      submissions.push(request.postDataJSON());
+  });
   await page.route("**/api/messages", async (route) => {
     const response = await route.fetch({
       postData: {
@@ -5499,17 +5529,29 @@ test("first-send rejection leaves no Chat and a lost response retries exactly on
         ],
       },
     });
-    expect(response.ok()).toBe(false);
+    expect(response.status()).toBe(404);
     await route.fulfill({ response });
   });
   await composer.getByRole("button", { name: "发送", exact: true }).click();
   await expect(composer.getByRole("alert")).toBeVisible();
   expect(await chats()).toHaveLength(0);
   await expect(input).toHaveText("retry the first message");
+  await expect(composer.locator(".attachment-chip")).toContainText("retry.txt");
   await page.unroute("**/api/messages");
+  await page.reload();
+  await expect(input).toHaveText("retry the first message");
+  await expect(composer.locator(".attachment-chip")).toContainText("retry.txt");
+  // The event stream can reveal the new Chat before the POST reply arrives.
+  const observed = page.waitForResponse(async (response) => {
+    if (new URL(response.url()).pathname !== "/api/overview" || !response.ok())
+      return false;
+    const overview: Overview = await response.json();
+    return overview.chats.some((chat) => chat.agentId === agentId);
+  });
   await page.route("**/api/messages", async (route) => {
     const response = await route.fetch();
     expect(response.ok()).toBe(true);
+    await observed;
     await route.abort("failed");
   });
   await composer.getByRole("button", { name: "发送", exact: true }).click();
@@ -5518,7 +5560,13 @@ test("first-send rejection leaves no Chat and a lost response retries exactly on
   await page.unroute("**/api/messages");
   await page.reload();
   await expect(input).toHaveText("retry the first message");
-  await composer.getByRole("button", { name: "发送", exact: true }).click();
+  await expect(composer.locator(".attachment-chip")).toContainText("retry.txt");
+  await input.fill("new draft after losing the response");
+  await page.reload();
+  await expect(input).toHaveText("new draft after losing the response");
+  // Enter can flush the final edit and submit it in the same event.
+  await input.fill("retry the first message");
+  await input.press("Enter");
   await expect(page.locator(".run-content:visible")).toHaveAttribute(
     "data-status",
     "completed",
@@ -5529,6 +5577,14 @@ test("first-send rejection leaves no Chat and a lost response retries exactly on
     await page.request.get(`/api/chats/${created[0].id}`)
   ).json()) as ChatView;
   expect(view.runs).toHaveLength(1);
+  expect(submissions).toHaveLength(3);
+  expect(submissions[1].commandId).toBeTruthy();
+  expect(submissions[1].attachmentIds).toHaveLength(1);
+  expect(submissions[2]).toEqual(submissions[1]);
+  expect(submissions[1].attachmentIds).toEqual(submissions[0].attachmentIds);
+  expect(view.runs[0].attachments?.[0]?.id).toBe(submissions[0].attachmentIds[0]);
+  await expect(input).toHaveText("");
+  await expect(composer.locator(".attachment-chip")).toHaveCount(0);
 });
 
 test("tab menus move the clicked tab between panes and preserve its draft", async ({
@@ -5775,6 +5831,60 @@ test("Antigravity delivers a startup Steer to the original turn", async ({ page 
   }
 });
 
+test("a rejected steer keeps messages queued by another client while waiting", async ({
+  page,
+}) => {
+  await createAgent(page, "追加失败保留队列");
+  const composer = page.locator(".chat-composer-wrap:visible");
+  await setComposerMode(composer, "chat");
+  const input = composer.getByRole("textbox", { name: "发送消息", exact: true });
+  await input.fill("[hang] current turn");
+  await input.press("Enter");
+  const turn = page.locator(".chat-panel .conversation > .run-content");
+  await expect(turn).toHaveAttribute("data-status", "running");
+  const activeId = await turn.getAttribute("data-run-id");
+  const active: Run = await (await page.request.get(`/api/runs/${activeId}`)).json();
+  const enqueue = async (text: string) => {
+    const response = await page.request.post("/api/messages", {
+      data: {
+        commandId: randomUUID(),
+        chatId: active.chatId,
+        operation: "main",
+        delivery: "queue",
+        text,
+      },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  await enqueue("first queued message");
+  const queue = composer.getByRole("region", { name: "消息队列" });
+  await expect(queue).toContainText("first queued message");
+  const rejected = Promise.withResolvers<void>();
+  const refreshQueue = Promise.withResolvers<void>();
+  await page.route("**/api/overview*", async (route) => {
+    await refreshQueue.promise;
+    await route.continue();
+  });
+  await page.route("**/api/runs/*/queue", async (route) => {
+    await rejected.promise;
+    await route.fulfill({ status: 409, body: "Steer was rejected" });
+  });
+  try {
+    await queue.getByRole("button", { name: "发送到当前执行" }).click();
+    await expect(turn).toContainText("first queued message");
+    await enqueue("second queued message");
+    await expect(queue).toContainText("second queued message");
+    rejected.resolve();
+    await expect(page.getByText("Steer was rejected")).toBeVisible();
+    await expect(queue).toContainText("first queued message");
+    await expect(queue).toContainText("second queued message");
+  } finally {
+    rejected.resolve();
+    refreshQueue.resolve();
+    await page.request.post(`/api/runs/${activeId}/stop`, { data: {} });
+  }
+});
+
 test("running sends default to Steer and honor the saved action and shortcut", async ({
   page,
 }) => {
@@ -5840,7 +5950,13 @@ test("running sends default to Steer and honor the saved action and shortcut", a
   );
   await expect(queue).toContainText("queued by the other button");
   await controls.getByRole("button", { name: "暂停回复", exact: true }).click();
-  await expect(turn).toHaveAttribute("data-status", "paused");
+  // Pausing a reply releases the queue. The next message closes that
+  // paused turn and starts a new one in the same conversation.
+  await expect(turn.first()).toHaveAttribute("data-status", "interrupted");
+  await expect(turn).toHaveCount(3);
+  await expect(turn.nth(1)).toContainText("queued by the other button");
+  await expect(turn.last()).toContainText("queued by the configured send key");
+  await expect(turn.last()).toHaveAttribute("data-status", "completed");
 });
 
 test("Topic steering uses the active model and saves the selected model for the next turn", async ({
@@ -5941,6 +6057,7 @@ test("main and Topics execute independently with isolated queues, approvals and 
   await input.fill("[hang] main keeps running");
   await input.press("Enter");
   await expect(mainRuns).toHaveAttribute("data-status", "running");
+  const mainID = await mainRuns.getAttribute("data-run-id");
   await input.fill("first queued message");
   await input.press("ControlOrMeta+Enter");
   const queue = composer.getByRole("region", { name: "消息队列" });
@@ -5977,9 +6094,13 @@ test("main and Topics execute independently with isolated queues, approvals and 
   const pendingMark = page.locator(".agent-contact.selected .pending-mark");
   await expect(pendingMark).toHaveAttribute("aria-label", "待处理 1");
   await expect(pendingMark).toHaveText("1");
-  await expect(
-    page.locator(".agent-contact.selected .agent-contact-status"),
-  ).toContainText("2");
+  // The main Chat has its own running indicator. The counter covers Topics.
+  const agent = page.locator(".agent-contact.selected");
+  await expect(agent.getByRole("status", { name: "工作中" })).toBeVisible();
+  await expect(agent.locator(".agent-working-count")).toHaveAttribute(
+    "aria-label",
+    "1 个任务运行中",
+  );
 
   await topicB.getByRole("button", { name: "回复", exact: true }).click();
   const reply = page.getByRole("textbox", { name: "回复话题", exact: true });
@@ -6060,7 +6181,9 @@ test("main and Topics execute independently with isolated queues, approvals and 
   await input.fill("finish main");
   await input.press("Enter");
   await expect(queue).not.toBeVisible();
-  await expect(mainRuns).toHaveCount(2);
+  // The first reply may have scrolled out of the rendered window. Check
+  // both turns in the Chat history below and the new one on screen here.
+  await expect(mainRuns.last()).toContainText("main follow-up");
   await expect(mainRuns.last()).toHaveAttribute("data-status", "completed");
   await expect(topicA).toHaveAttribute("data-status", "waiting_user");
 
@@ -6084,6 +6207,7 @@ test("main and Topics execute independently with isolated queues, approvals and 
     "topic",
     "main",
   ]);
+  expect(view.runs.find((run) => run.id === mainID)?.status).toBe("completed");
   expect(view.runs[1].id).toBe(firstID);
   expect(view.runs[1].input).toBe("edited independent task");
   expect(new Set(view.sessions.map((session) => session.nativeId)).size).toBe(
@@ -7212,6 +7336,59 @@ test("disabling automatic Topic opening persists and keeps the current Topic", a
   await expect(newTopicToggle.locator(".composer-draft-dot")).toHaveCount(0);
   await newTopicToggle.click();
   await expect(launcher).toHaveText("");
+});
+
+test("switching Agents and reopening an inline Topic keeps both drafts separate", async ({
+  page,
+}) => {
+  const name = `切换草稿验证 ${test.info().repeatEachIndex}`;
+  await createAgent(page, name);
+  const sidebar = page.locator("#agent-sidebar");
+  const agent = sidebar.getByRole("button", { name, exact: true });
+  await agent.click();
+  await setComposerMode(page, "chat");
+  await send(page, "主对话记录");
+  await setComposerMode(page, "topic");
+  await send(page, "单独核对发布说明");
+  await setComposerMode(page, "chat");
+
+  const active = page.locator(
+    '.tab-panel[data-pane="main"][data-visible="true"]',
+  );
+  const main = active.getByRole("textbox", { name: "发送消息", exact: true });
+  const expand = active.getByRole("button", { name: "在当前对话展开话题" });
+  const reply = active.getByRole("textbox", { name: "回复话题", exact: true });
+  await main.fill("仅保留在主对话");
+  const cardTop = () =>
+    expand.evaluate((button) => button.getBoundingClientRect().top);
+  const initialTop = await cardTop();
+  await expand.click();
+  await expect(reply).toBeFocused();
+  await reply.fill("仅保留在话题");
+
+  await sidebar.getByRole("button", { name: "Lever", exact: true }).click();
+  await expect(
+    page.getByRole("textbox", { name: "发送消息", exact: true }),
+  ).toHaveText("");
+  await agent.click();
+  await expect(reply).toHaveText("仅保留在话题");
+  await reply.press("Alt+KeyT");
+  const create = active.getByRole("textbox", { name: "新话题", exact: true });
+  await expect(create).toHaveText("仅保留在主对话");
+  await sidebar.getByRole("button", { name: "Lever", exact: true }).click();
+  await expect(create).toHaveCount(0);
+  await agent.click();
+  await expect(create).toHaveText("仅保留在主对话");
+  await active
+    .getByRole("button", { name: "收起并返回消息列表" })
+    .press("Enter");
+  await expect(expand).toBeFocused();
+  expect(Math.abs((await cardTop()) - initialTop)).toBeLessThan(2);
+  await expect(main).toHaveText("仅保留在主对话");
+  await expand.click();
+  await expect(reply).toHaveText("仅保留在话题");
+  await expect(reply).toBeFocused();
+  await expect(page.locator("[data-holding]")).toHaveCount(0);
 });
 
 test("a pending Topic creation does not replace a Topic selected while waiting", async ({
@@ -8482,6 +8659,80 @@ test("lost submit response remains idempotent after a browser reload", async ({
   );
 });
 
+test("closing an existing Chat before acknowledgement keeps the text and attachments", async ({
+  page,
+}) => {
+  await createAgent(page, "发送前关闭");
+  await send(page, "建立对话");
+  const url = page.url();
+  const composer = page.locator(".chat-composer-wrap");
+  const input = composer.getByRole("textbox", { name: "发送消息", exact: true });
+  await composer.getByLabel("选择附件", { exact: true }).setInputFiles({
+    name: "draft.md",
+    mimeType: "text/markdown",
+    buffer: Buffer.from("draft"),
+  });
+  await expect(composer.locator(".attachment-chip")).toHaveCount(1);
+  await input.fill("未确认的消息");
+  const pending = Promise.withResolvers<SendInput>();
+  const release = Promise.withResolvers<void>();
+  await page.route("**/api/messages", async (route) => {
+    pending.resolve(route.request().postDataJSON());
+    await release.promise;
+    await route.abort().catch(() => {});
+  });
+  await composer.getByRole("button", { name: "发送", exact: true }).click();
+  try {
+    await pending.promise;
+    await expect(input).toHaveText("");
+    await expect(composer.locator(".attachment-chip")).toHaveCount(0);
+    await page.close();
+  } finally {
+    release.resolve();
+  }
+  const next = await page.context().newPage();
+  await next.goto(url);
+  await expect(next.getByRole("textbox", { name: "发送消息", exact: true }))
+    .toHaveText("未确认的消息");
+  await expect(next.locator(".chat-composer-wrap .attachment-chip"))
+    .toContainText("draft.md");
+  const retry = next.waitForRequest("**/api/messages");
+  await send(next);
+  expect((await retry).postDataJSON()).toEqual(await pending.promise);
+});
+
+test("a rejected send in an existing Chat leaves another window's next draft intact", async ({
+  page,
+}) => {
+  await createAgent(page, "双窗口草稿");
+  await send(page, "建立对话");
+  const other = await page.context().newPage();
+  await other.goto(page.url());
+  await expect(other.locator(".user-message")).toContainText("建立对话");
+  const field = { name: "发送消息", exact: true };
+  const input = page.getByRole("textbox", field);
+  const release = Promise.withResolvers<void>();
+  await page.route("**/api/messages", async (route) => {
+    await release.promise;
+    await route.fulfill({ status: 503, body: "Fixture send failed" });
+  });
+  await input.fill("发送中");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  try {
+    await expect(input).toHaveText("");
+    const followUp = other.getByRole("textbox", field);
+    await followUp.fill("另一窗口写的新内容");
+    await followUp.blur();
+    await expect(input).toHaveText("另一窗口写的新内容");
+  } finally {
+    release.resolve();
+  }
+  await expect(page.getByText("Fixture send failed")).toBeVisible();
+  await expect(input).toHaveText("另一窗口写的新内容");
+  await other.reload();
+  await expect(other.getByRole("textbox", field)).toHaveText("另一窗口写的新内容");
+});
+
 test("navigation snaps, remembers width and cancels an unfinished drag", async ({
   page,
 }) => {
@@ -9475,15 +9726,20 @@ test("legacy drafts and pending first sends restore their own selections", async
     name: "发送",
     exact: true,
   });
-  const newChat = page.getByRole("button", { name: "新对话", exact: true });
+  const agentId = await page.evaluate(() => localStorage.getItem("lever:agent")!);
   async function chooseModel(name: string) {
     await model.click();
     await page.getByRole("button", { name, exact: true }).press("ArrowRight");
     await page.getByRole("radio", { name: "低", exact: true }).click();
   }
+  // The first-send draft belongs to an Agent without a main Chat.
+  const preference = page.waitForResponse(
+    (response) =>
+      response.url().endsWith(`/api/agents/${agentId}/selection`) &&
+      response.request().postDataJSON().model === "gpt-review",
+  );
   await chooseModel("GPT Review");
-  await send(page, "Preferences seed session");
-  await newChat.click();
+  expect((await preference).ok()).toBe(true);
 
   const restoreLegacyDraft = (text: string) =>
     page.evaluate((text) => {
@@ -9527,11 +9783,11 @@ test("legacy drafts and pending first sends restore their own selections", async
   await input.fill("Accepted before the response was lost");
   await sendButton.click();
   await expect(composer.getByRole("alert")).toBeVisible();
-  await page
-    .getByRole("tab", { name: "Preferences seed session", exact: true })
-    .click();
-  await chooseModel("GPT Test");
-  await newChat.click();
+  // A different client changes the default while the first send is pending.
+  const changed = await page.request.put(`/api/agents/${agentId}/selection`, {
+    data: { provider: "codex", model: "gpt-test", effort: "low", fast: false },
+  });
+  await expect(changed).toBeOK();
   await page.reload();
   await expect(model).toContainText("Review");
   const replay = page.waitForResponse((response) =>
@@ -9541,10 +9797,10 @@ test("legacy drafts and pending first sends restore their own selections", async
   const result = await replay;
   expect(result.request().postDataJSON().commandId).toBe(commandId);
   expect((await result.json()).id).toBe(runId);
-  await expect(
-    page.getByRole("tab", { name: "Accepted before the response was lost" }),
-  ).toBeVisible();
-  await newChat.click();
+  await expect(page.locator(".user-message:visible")).toContainText(
+    "Accepted before the response was lost",
+  );
+  await setComposerMode(composer, "topic");
   await expect(model).toContainText("Test");
 });
 
@@ -10165,6 +10421,7 @@ test("composer toggles directly and keeps inline references through copy, retry 
   });
   const references = input.locator("[data-reference]");
   const mode = composer.getByRole("button", { name: "话题", exact: true });
+  await setComposerMode(composer, "topic");
   await expect(mode).toHaveText("话题");
   await expect(mode).toHaveAttribute("aria-pressed", "true");
   await mode.click();
@@ -11349,7 +11606,7 @@ test("terminal panes retain independent shells and output across reload", async 
   const sockets = new Map<string, WebSocket>();
   const output = new Map<string, string>();
   const markers = ["TERM_LEFT_READY", "TERM_RIGHT_READY"];
-  const ready = new Set<string>();
+  const ready = new Map<string, string>();
   page.on("websocket", (socket) => {
     const url = new URL(socket.url());
     if (!url.pathname.endsWith("/terminal")) return;
@@ -11360,7 +11617,10 @@ test("terminal panes retain independent shells and output across reload", async 
     socket.on("framereceived", ({ payload }) => {
       if (typeof payload !== "string") {
         output.set(id, output.get(id)! + payload.toString());
-      } else if (JSON.parse(payload).type === "ready") ready.add(id);
+      } else {
+        const frame = JSON.parse(payload);
+        if (frame.type === "ready") ready.set(id, frame.generation);
+      }
     });
   });
   await createAgent(page, "Terminal panes");
@@ -11436,6 +11696,8 @@ test("terminal panes retain independent shells and output across reload", async 
     }
   }
 
+  await expect.poll(() => retained.every((id) => !!ready.get(id))).toBe(true);
+  const generations = new Map(ready);
   const beforeReload = retained.map((id) => sockets.get(id));
   await openMoreTool(page);
   await page.reload();
@@ -11447,10 +11709,9 @@ test("terminal panes retain independent shells and output across reload", async 
   await terminalTabs.click();
   await expect(panes).toHaveCount(2);
   for (const [index, id] of retained.entries()) {
-    expect(new URL(sockets.get(id)!.url()).searchParams.has("start")).toBe(
-      false,
-    );
-    await expect.poll(() => ready.has(id)).toBe(true);
+    // A writable connection may create a missing shell. Verify the server
+    // actually reattached to this pane's original process, including on Windows.
+    await expect.poll(() => ready.get(id)).toBe(generations.get(id));
     await expect(panes.nth(index).locator(".terminal-status")).toHaveCount(0);
     const shellLine = shellLines.get(id);
     if (!shellLine) continue;
@@ -12771,7 +13032,11 @@ test("file conflict retains the draft until a disk reload succeeds", async ({
     await page.keyboard.press("ControlOrMeta+a");
     await page.keyboard.insertText(draft);
 
-    const alert = page.getByRole("alert").filter({ hasText: "磁盘文件已修改" });
+    // The watcher may report an external edit before the save detects a
+    // version conflict. Either path must keep the same recovery controls.
+    const alert = page.getByRole("alert").filter({
+      hasText: /磁盘文件已修改|磁盘上的文件已被外部更新|磁盘上的文件已被删除或移动/,
+    });
     await expect(alert).toBeVisible();
     expect(readFileSync(filePath, "utf8")).toBe(disk);
 
@@ -13758,4 +14023,34 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
   });
   await expect(showCleared).toHaveAttribute("aria-pressed", "true");
   await expect(dueTopic.row).toHaveAttribute("data-cleared", "true");
+});
+
+test("finishing an upload preserves an open model search", async ({ page }) => {
+  await createAgent(page, "Upload selection");
+  const composer = page.locator(".chat-composer-wrap:visible");
+  const started = Promise.withResolvers<void>();
+  const upload = Promise.withResolvers<void>();
+  await page.route("**/api/agents/*/attachments", async (route) => {
+    started.resolve();
+    await upload.promise;
+    await route.continue();
+  });
+  const picker = page.getByRole("dialog", { name: "选择模型和运行时" });
+  const search = picker.getByRole("textbox", { name: "搜索模型…" });
+  try {
+    await composer.locator('input[type="file"]').setInputFiles({
+      name: "brief.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from("Keep the model search open."),
+    });
+    await started.promise;
+    await composer.getByRole("button", { name: "选择模型和运行时" }).click();
+    await search.fill("review");
+    await expect(picker.locator(".model-choice")).toHaveCount(1);
+  } finally {
+    upload.resolve();
+  }
+  await expect(composer.getByRole("link", { name: "brief.md" })).toBeVisible();
+  await expect(search).toHaveValue("review");
+  await picker.getByRole("button", { name: "GPT Review", exact: true }).click();
 });

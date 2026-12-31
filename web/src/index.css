@@ -13,6 +13,8 @@
   line-gap-override: 0%;
 }
 
+@plugin "./group-hover.ts";
+
 @custom-variant dark (&:is(.dark *));
 
 @theme {
@@ -3326,7 +3328,7 @@ button:focus-visible,
 }
 @media (prefers-reduced-motion: no-preference) {
   .agent-background-ring::after,
-  .bg-task-dot-pulse {
+  .background-task-dot-pulse {
     animation: bg-task-quiet-pulse 2.4s ease-in-out infinite;
   }
 }
@@ -4260,6 +4262,25 @@ button.pending-mark:focus-visible {
 .tab-panel[data-visible="true"] {
   z-index: 1;
 }
+/* All loading stages of one conversation share the initial grace period. */
+.tab-panel[data-switch-pending] .loading {
+  opacity: 0;
+}
+/* Atomic cold-switch hold: keep the outgoing conversation painted opaquely on
+   top for a short grace window while the incoming cold panel fetches and lays
+   out underneath at z-index: 1. Avoid inherited properties (pointer-events /
+   visibility / inert) so Blink does not invalidate styles across thousands of
+   transcript nodes; use a single pseudo-element shield to swallow clicks. */
+.tab-panel[data-conversation][data-holding] {
+  z-index: 2;
+  background: var(--background);
+}
+.tab-panel[data-conversation][data-holding]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 999;
+}
 .tab-panel:not([data-conversation])[data-visible="false"] {
   visibility: hidden;
   opacity: 0;
@@ -4268,12 +4289,12 @@ button.pending-mark:focus-visible {
 /* Preserve a hidden conversation's scroll container while skipping transcript layout
    and avoiding inherited property changes (visibility/pointer-events/inert) so Blink
    can reuse cached styles and layout on warm revisits. */
-.tab-panel[data-conversation][data-visible="false"]:not([hidden]) {
+.tab-panel[data-conversation][data-visible="false"]:not([hidden], [data-holding]) {
   content-visibility: hidden;
   z-index: -1;
 }
 @supports not (content-visibility: hidden) {
-  .tab-panel[data-conversation][data-visible="false"] {
+  .tab-panel[data-conversation][data-visible="false"]:not([data-holding]) {
     visibility: hidden;
     opacity: 0;
     pointer-events: none;

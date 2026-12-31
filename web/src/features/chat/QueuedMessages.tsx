@@ -17,8 +17,8 @@ import { Fragment, memo, useId, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useHost } from "@/api/hostContext";
-import { markLiveRunWrite } from "@/api/sendCache";
-import type { Catalog, Overview, Run, SendInput } from "@/api/types.gen";
+import { promoteQueuedSteer } from "@/api/sendCache";
+import type { Catalog, Run, SendInput } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import { useProviders } from "@/features/runtime/queries";
 import { Attachments } from "./Attachments";
@@ -112,16 +112,7 @@ function QueuedMessagesTray({
       // Optimistically promote a queued item into activeRun's inline pending
       // steer projection so it leaves the queue immediately without lingering.
       if (action !== "send" || !activeRun) return undefined;
-      const prevOverview = host.client.getQueryData<Overview>(["overview"]);
-      if (!prevOverview) return undefined;
-      markLiveRunWrite(run.id);
-      host.client.setQueryData<Overview>(["overview"], {
-        ...prevOverview,
-        runs: prevOverview.runs.map((item) =>
-          item.id === run.id ? { ...item, steerRunId: activeRun.id } : item,
-        ),
-      });
-      return { prevOverview };
+      return promoteQueuedSteer(host.client, run, activeRun.id);
     },
     onSuccess: (result, { run, action }) => {
       if (action === "send") {
@@ -153,10 +144,8 @@ function QueuedMessagesTray({
         void host.client.invalidateQueries({ queryKey: ["overview"] });
       }
     },
-    onError: (error, _vars, context) => {
-      if (context?.prevOverview) {
-        host.client.setQueryData(["overview"], context.prevOverview);
-      }
+    onError: (error, _vars, rollback) => {
+      rollback?.();
       toast.error(error.message);
     },
   });

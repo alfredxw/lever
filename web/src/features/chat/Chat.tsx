@@ -66,6 +66,7 @@ import {
   resolveVisibleReadCursor,
 } from "@/components/ui/messageScrollerState";
 import { ErrorNotice, Loading } from "@/components/common";
+import { useConversationContentReady } from "@/components/workbench/useConversationSwitchGate";
 import { useEventCallback } from "@/hooks/useEventCallback";
 import { useProviders } from "@/features/runtime/queries";
 import {
@@ -235,7 +236,7 @@ type ChatProps = {
     agentId: string,
     tabId: string,
     sessionId?: string,
-    focusInput?: boolean,
+    focus?: "composer" | { expand: string },
   ) => void;
   onOpenTopicTool: (
     chatId: string,
@@ -258,7 +259,7 @@ type ChatProps = {
   revealRun?: string;
   revealHighlight?: ClipHighlight;
   revealComparison?: string;
-  focusRevealedEntry?: boolean;
+  focusRevealedEntry?: boolean | "expand";
   onRevealed?: (key?: number) => void;
   onLocateTask: (id: string) => void;
   onLocateChannel: (channel: string) => void;
@@ -372,7 +373,6 @@ function ChatContent(props: ChatProps) {
   const host = useHost();
   const sourceTabId = tabId ?? chatId;
   const draftActive = !standalone && (chatMode === "draft" || !chatId);
-  const [returnToTopic, setReturnToTopic] = useState<string>();
   const [writingNewTopic, setWritingNewTopic] = useState(false);
   const [topicFilter, setTopicFilter] = useState<TopicStatusFilter>("all");
   const [topicFacets, setTopicFacets] =
@@ -398,7 +398,6 @@ function ChatContent(props: ChatProps) {
   const pulseTimer = useRef<number | undefined>(undefined);
   const pendingRevealTopic = useRef<string | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(pulseTimer.current), []);
-  const onReturned = useCallback(() => setReturnToTopic(undefined), []);
   const onExpand = useCallback(
     (id: string) => {
       prefetchTopic(id, chatId, host.client);
@@ -411,7 +410,6 @@ function ChatContent(props: ChatProps) {
   const inlineTopic = !externalReveal && !draftActive ? expandedTopicId : undefined;
   useEffect(() => {
     if (externalReveal) {
-      setReturnToTopic(undefined);
       if (expandedTopicId) onSelectTopic(agent.id, sourceTabId);
       if (revealComparison || (revealRun && !revealTopic)) {
         setMode("chat", chatId);
@@ -514,6 +512,10 @@ function ChatContent(props: ChatProps) {
     ...chatQuery(chatId, anchor),
     enabled: enabled && needSingleChatData,
     subscribed: enabled && needSingleChatData,
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[0] === "chat" && prevQuery?.queryKey[1] === chatId
+        ? prev
+        : undefined,
   });
   const { data: delegations } = useQuery({
     ...chatDelegationsQuery(chatId),
@@ -1288,7 +1290,7 @@ function ChatContent(props: ChatProps) {
       ),
     [visibleEntries, sessions, runs, aggregateAll, delegations],
   );
-  const readCursor = view.hasPreviousPage ? undefined : latestPage?.cursor;
+  const readCursor = view.isPlaceholderData || view.hasPreviousPage ? undefined : latestPage?.cursor;
   const panel = useRef<HTMLDivElement>(null);
   const [sendSyncSeq, setSendSyncSeq] = useState(0);
   const draftKeyOverride = aggregateAll ? draftChatId(agent.id) : undefined;
@@ -1315,7 +1317,16 @@ function ChatContent(props: ChatProps) {
     useFloatingDockHeight<HTMLDivElement>(
       undefined,
       renderedTopicCommandId ?? sendSyncSeq,
+      "chat",
+      !activeView.data,
     );
+  useConversationContentReady(
+    panel,
+    enabled &&
+      !inlineTopic &&
+      (draftActive ||
+        Boolean(hasOverview && (activeView.data || activeView.error))),
+  );
   const pendingComposerFocus = useRef(false);
   const focusActiveComposerNow = useCallback(() => {
     const editor = panel.current?.querySelector<HTMLElement>(
@@ -1346,7 +1357,7 @@ function ChatContent(props: ChatProps) {
             const targetKey = aggregateAll
               ? agentTopicsQuery(agent.id).queryKey
               : chatQuery(chatId).queryKey;
-            const anchoredData = activeView.data;
+            const anchoredData = activeView.isPlaceholderData ? undefined : activeView.data;
             if (
               anchoredData?.pages?.length &&
               !anchoredData.pages[0]?.nextAfter &&
@@ -1387,12 +1398,11 @@ function ChatContent(props: ChatProps) {
       }
     },
   );
-  const requestedTopic = externalReveal ? revealTopic : returnToTopic;
   // In a single Chat every main turn has the same session ID. Matching it
   // would jump the companion pane to the first row of an arbitrary page.
   // Only the aggregate list has a card for the main session itself.
   const topicToReveal =
-    !aggregateAll && requestedTopic === main?.id ? undefined : requestedTopic;
+    !aggregateAll && revealTopic === main?.id ? undefined : revealTopic;
   const mainRuns = useMemo(
     () =>
       chatViewData.entries
@@ -1409,7 +1419,7 @@ function ChatContent(props: ChatProps) {
   const effectiveReadCursor = resolveVisibleReadCursor({
     pageCursor: readCursor,
     conversationUnreadSequence: unreadSequence,
-    latestRun: view.hasPreviousPage ? undefined : mainRuns.at(-1),
+    latestRun: view.isPlaceholderData || view.hasPreviousPage ? undefined : mainRuns.at(-1),
   });
   const acknowledgeMain = useCallback(() => {
     if (main && effectiveReadCursor !== undefined) {
@@ -1601,11 +1611,11 @@ function ChatContent(props: ChatProps) {
     };
   }, [overview?.runs, main?.id, activeMainRun]);
   useEffect(() => {
-    if (find.open || externalReveal || returnToTopic) {
+    if (find.open || externalReveal) {
       if (topicFilter !== "all") setTopicFilter("all");
       if (facetsActive) setTopicFacets(EMPTY_TOPIC_FACETS);
     }
-  }, [externalReveal, facetsActive, find.open, returnToTopic, topicFilter]);
+  }, [externalReveal, facetsActive, find.open, topicFilter]);
 
   useEffect(() => {
     setTopicFacets(EMPTY_TOPIC_FACETS);
@@ -1677,10 +1687,13 @@ function ChatContent(props: ChatProps) {
     ) => onOpenTopicTool(sourceTabId, sessionId, kind),
     [onOpenTopicTool, sourceTabId],
   );
-  useEffect(() => {
+  useLayoutEffect(() => {
+    // An explicit expansion requests the reply editor even on a retained
+    // panel. Simply switching Agents preserves the current draft destination.
+    if (inlineTopic && !focus) return;
     pendingComposerFocus.current = false;
     setWritingNewTopic(false);
-  }, [inlineTopic]);
+  }, [inlineTopic, focus]);
   const hasPendingTopicInsertion = Boolean(
     inlineTopic && composer?.insertions.get(inlineTopic),
   );
@@ -1725,12 +1738,12 @@ function ChatContent(props: ChatProps) {
       );
     }
   });
-  const collapseTopic = useEventCallback((focusInput?: boolean) => {
+  const collapseTopic = useEventCallback((focusInput: boolean) => {
+    if (!inlineTopic) return;
     // The corner action can also collapse a read-only or uploading composer.
     // Leave its draft alone when the composer itself cannot switch.
     if (
       aggregateAll &&
-      inlineTopic &&
       (focusInput || panel.current?.querySelector(".composer-topic-zoom:enabled"))
     ) {
       transferComposerDraft(
@@ -1739,9 +1752,16 @@ function ChatContent(props: ChatProps) {
         inlineTopic,
       );
     }
-    if (!focusInput) setReturnToTopic(inlineTopic);
-    onSelectTopic(agent.id, sourceTabId, undefined, focusInput);
+    // The list and the expanded topic can be separate retained panels.
+    // Deliver focus to the destination through the workspace reveal request.
+    onSelectTopic(
+      agent.id,
+      sourceTabId,
+      undefined,
+      focusInput ? "composer" : { expand: inlineTopic },
+    );
   });
+  const returnToCard = useCallback(() => collapseTopic(false), [collapseTopic]);
   const toggleTopicView = useEventCallback(() => {
     if (inlineTopic) collapseTopic(true);
     else if (recentTopic) onExpand(recentTopic.id);
@@ -1795,7 +1815,13 @@ function ChatContent(props: ChatProps) {
     overview?.conversations.find((item) => item.id === main?.id)
       ?.manualUnreadSequence ?? 0;
   const mainEntryKey =
-    visible && enabled && !inlineTopic && !draftActive && !aggregateAll && main
+    visible &&
+    enabled &&
+    !inlineTopic &&
+    !draftActive &&
+    !aggregateAll &&
+    !view.isPlaceholderData &&
+    main
       ? main.id
       : "";
   const lastAcknowledgedMainEntryRef = useRef("");
@@ -1824,6 +1850,7 @@ function ChatContent(props: ChatProps) {
   const revealTopicInScope =
     !revealTopic ||
     aggregateAll ||
+    sessions.get(revealTopic)?.chatId === chatId ||
     agentOverview?.conversations.find((c) => c.id === revealTopic)?.chatId ===
       chatId;
   useRevealEntry(
@@ -1840,11 +1867,12 @@ function ChatContent(props: ChatProps) {
     enabled &&
       !draftActive &&
       hasOverview &&
-      ((externalReveal && revealTopicInScope) || !!returnToTopic),
+      externalReveal &&
+      revealTopicInScope,
     activeView,
-    externalReveal ? onRevealed : onReturned,
-    externalReveal ? (visible ? focusRevealedEntry : false) : "expand",
-    externalReveal ? revealKey : undefined,
+    onRevealed,
+    visible ? focusRevealedEntry : false,
+    revealKey,
     revealRun && !revealComparison && !revealTopic ? "start" : "center",
     {
       anchor,
@@ -1962,7 +1990,7 @@ function ChatContent(props: ChatProps) {
     },
     [runs, liveRuns],
   );
-  function renderTopic(entry: TimelineEntry, background?: DelegatedRun) {
+  const renderTopic = useCallback((entry: TimelineEntry, background?: DelegatedRun) => {
     const session = sessions.get(entry.sessionId);
     const run = pickFresherRun(
       liveRuns?.get(entry.runId),
@@ -2029,8 +2057,299 @@ function ChatContent(props: ChatProps) {
         onOpenRun={onOpenRun}
       />
     );
-  }
+  }, [
+    sessions, liveRuns, runs, activeDelegations, agents, activeRequestsList,
+    agent, aggregateAll, activeRunsBySession, liveSessionIds, topicPreviews,
+    activeView.dataUpdatedAt, enabled, openTopics, pinnedTopicIds, pulsedTopicId,
+    foldClearedCards, topicSummaries, onPinTopic, onClearTopic, onRestoreTopic,
+    openTopicDiff, toggleChatFacet, selectSpecificChat, revealLocalTopic,
+    onLocateTask, botChat, onExpand, onOpenTopic, onForward, handleEditTopic,
+    onOpenRun,
+  ]);
 
+  const activeRun = (overview?.runs ?? emptyRuns).find(
+    (r) => r.sessionId === main?.id && active(r.status),
+  );
+  const latestMainRun = mainRuns.at(-1);
+  const handleRenderDelegatedTopic = useCallback(
+    (child: DelegatedRun) => {
+      const link = embedded.get(child.sessionId);
+      if (!link || !isBackgroundTopic(child, chatId)) return null;
+      if (find.open || child !== link.child) return false;
+      return renderTopic(link.entry, child);
+    },
+    [embedded, chatId, find.open, renderTopic],
+  );
+  const handleGetDelegatedTopicMeta = useCallback(
+    (child: DelegatedRun): DelegatedTopicMeta | undefined => {
+      const link = embedded.get(child.sessionId);
+      if (!link || !isBackgroundTopic(child, chatId)) return undefined;
+      const topicSession = sessions.get(link.entry.sessionId);
+      if (!topicSession) return undefined;
+      const topicRun = pickFresherRun(
+        liveRuns?.get(link.entry.runId),
+        runs.get(link.entry.runId),
+      );
+      const topicSummary = topicSummaries.get(topicSession.id);
+      const hasPendingRequest = activeRequestsList.some(
+        (req) =>
+          req.status === "pending" &&
+          (req.sessionId === topicSession.id ||
+            req.runId === child.runId ||
+            liveRuns?.get(req.runId)?.sessionId === topicSession.id),
+      );
+      return {
+        sessionId: topicSession.id,
+        title:
+          topicTitle(topicSession, topicRun) || child.title || t("chat.topic"),
+        lifecycle: topicSummary?.lifecycle,
+        cleared: Boolean(topicSummary?.cleared),
+        canClear: Boolean(topicSummary?.canClear && !agent.archived),
+        unreadSequence: topicSummary?.unreadSequence ?? 0,
+        hasPendingRequest,
+      };
+    },
+    [embedded, chatId, sessions, liveRuns, runs, topicSummaries, activeRequestsList, t, agent.archived],
+  );
+  const handleClearDelegatedTopics = useCallback(
+    (items: ClearableDelegatedTopic[]) => {
+      if (!onClearTopic) return;
+      for (const item of items) {
+        onClearTopic(item.sessionId, item.unreadSequence, item.title);
+      }
+    },
+    [onClearTopic],
+  );
+  const clearDelegatedTopicsProp =
+    onClearTopic && !agent.archived ? handleClearDelegatedTopics : undefined;
+  // Render callbacks need this render's data. Event callbacks only update after
+  // commit and can leave memoized rows showing the previous topic snapshot.
+  const renderCard = hasTopics ? renderTopic : undefined;
+  const renderChild = embedded.size ? handleRenderDelegatedTopic : undefined;
+  const childMeta = embedded.size ? handleGetDelegatedTopicMeta : undefined;
+  const topicEnabledSig = hasTopics || comparisons.size > 0 ? enabled : false;
+  const estimateChatItemSize = useCallback(
+    (item: (typeof timelineItems)[number]) => {
+      if (item.rowKind === "context-reset") return 44;
+      const entry = item.entry;
+      if (entry.comparisonId) return 420;
+      const isCard =
+        entry.kind === "topic" || (aggregateAll && entry.kind === "main");
+      if (isCard) {
+        const session = sessions.get(entry.sessionId);
+        const summary = topicSummaries.get(entry.sessionId);
+        const hasMetaLine = Boolean(
+          summary?.chatSource ||
+            summary?.diff ||
+            summary?.linkedNotes.length ||
+            session?.workingCopyName ||
+            session?.opening?.autoCreated ||
+            (session?.selection?.model &&
+              agent.profile.model &&
+              session.selection.model !== agent.profile.model) ||
+            (session?.taskId && onLocateTask) ||
+            session?.evidences?.length,
+        );
+        const hasRelations = Boolean(
+          summary &&
+            (summary.handoff ||
+              summary.blocks.length > 0 ||
+              summary.outgoingDelegations.length > 0 ||
+              summary.relatedRefs.length > 0),
+        );
+        return estimateTopicCardHeight(
+          topicPreviews.get(entry.sessionId)?.length ?? 0,
+          foldClearedCards && !!summary?.cleared,
+          pickFresherRun(liveRuns?.get(entry.runId), runs.get(entry.runId)),
+          hasRelations,
+          hasMetaLine,
+        );
+      }
+      return estimateRunHeight(
+        pickFresherRun(liveRuns?.get(entry.runId), runs.get(entry.runId)),
+      );
+    },
+    [
+      agent.profile.model,
+      aggregateAll,
+      foldClearedCards,
+      liveRuns,
+      onLocateTask,
+      runs,
+      sessions,
+      topicPreviews,
+      topicSummaries,
+    ],
+  );
+  const handleUndoContextReset = useEventCallback((id: string) =>
+    undoContextReset.mutate(id),
+  );
+  const handleOpenSourceTopic = useEventCallback(
+    (entry: Pick<TimelineEntry, "runId" | "sourceTopicId">) =>
+      sourceTopic.mutate(entry),
+  );
+  const renderChatTimelineRow = useCallback(
+    (item: (typeof timelineItems)[number]) => {
+      if (item.rowKind === "context-reset") {
+        const latestResetId = main?.contextResets?.at(-1)?.id;
+        const canUndoLatestReset =
+          !activeRun && queuedRuns.length === 0 && !agent.archived;
+        return (
+          <MessageScrollerItem key={`context-reset:${item.reset.id}`}>
+            <ContextResetDivider
+              reset={item.reset}
+              canUndo={
+                canUndoLatestReset &&
+                item.isTrailing &&
+                item.reset.id === latestResetId &&
+                item.reset.trigger !== "idle"
+              }
+              undoing={undoContextReset.isPending}
+              onUndo={handleUndoContextReset}
+            />
+          </MessageScrollerItem>
+        );
+      }
+      const entry = item.entry;
+      const comparison =
+        entry.comparisonId && comparisons.get(entry.comparisonId);
+      if (comparison) {
+        return (
+          <ComparisonMessage
+            key={comparison.id}
+            comparison={comparison}
+            enabled={topicEnabledSig}
+            agents={agents}
+            requests={activeRequestsList}
+            archived={agent.archived}
+            onOpenTopic={onOpenComparisonTopic}
+            onOpenFile={onOpenFile}
+            onQuote={quoteMessage}
+            onForward={onForward}
+          />
+        );
+      }
+      const run = pickFresherRun(
+        liveRuns?.get(entry.runId),
+        runs.get(entry.runId),
+      );
+      const session = sessions.get(entry.sessionId);
+      if (!run || !session) return null;
+      const isCard =
+        entry.kind === "topic" || (aggregateAll && entry.kind === "main");
+      if (isCard) return renderCard?.(entry) ?? null;
+      const children = delegations?.outgoing[run.id];
+      return (
+        <RunContent
+          key={runSendKey(run)}
+          run={
+            run.id === activeRun?.id
+              ? withPendingSteers(run, pendingSteerRuns)
+              : run
+          }
+          agent={agent}
+          session={session}
+          onOpenFile={onOpenFile}
+          agents={agents}
+          delegatedRuns={children}
+          renderDelegatedTopic={
+            children ? renderChild : undefined
+          }
+          getDelegatedTopicMeta={
+            children ? childMeta : undefined
+          }
+          onClearDelegatedTopics={
+            children?.length ? clearDelegatedTopicsProp : undefined
+          }
+          openTopicIds={children?.length ? openTopics : undefined}
+          onOpenRun={onOpenRun}
+          onOpenAgent={onOpenAgent}
+          requests={requestsByRun.get(run.id) ?? emptyRequests}
+          allRequests={activeRequestsList}
+          resolvedQuestions={resolvedQuestionsByRun.get(run.id)}
+          resolvedApprovals={resolvedApprovalsByRun?.get(run.id)}
+          dockedRequestIds={dockedMainQuestionIds}
+          sessionBusy={!!activeRun}
+          showChangeActions={
+            !botChat && entry.runId === latestMainChangeRunId
+          }
+          canRecover={entry.runId === latestMainRun?.id}
+          onQuote={botChat ? undefined : quoteMessage}
+          onForward={onForward}
+          onEdit={botChat || !edit ? undefined : editMessage}
+          onFork={
+            !botChat &&
+            !agent.archived &&
+            run.status === "completed" &&
+            !run.superseded
+              ? handleForkRun
+              : undefined
+          }
+          forkingRunId={
+            forkFromRun.isPending ? forkFromRun.variables?.runId : undefined
+          }
+          sourceTopicId={entry.sourceTopicId}
+          onOpenSourceTopic={
+            !botChat && entry.sourceTopicId ? handleOpenSourceTopic : undefined
+          }
+          openingSourceTopic={sourceTopic.isPending}
+        />
+      );
+    },
+    [
+      activeRequestsList,
+      activeRun,
+      agent,
+      agents,
+      aggregateAll,
+      botChat,
+      clearDelegatedTopicsProp,
+      comparisons,
+      delegations?.outgoing,
+      dockedMainQuestionIds,
+      edit,
+      editMessage,
+      forkFromRun.isPending,
+      forkFromRun.variables?.runId,
+      handleForkRun,
+      childMeta,
+      handleOpenSourceTopic,
+      renderChild,
+      handleUndoContextReset,
+      latestMainChangeRunId,
+      latestMainRun?.id,
+      liveRuns,
+      main?.contextResets,
+      onForward,
+      onOpenAgent,
+      onOpenComparisonTopic,
+      onOpenFile,
+      onOpenRun,
+      openTopics,
+      pendingSteerRuns,
+      queuedRuns.length,
+      quoteMessage,
+      renderCard,
+      requestsByRun,
+      resolvedApprovalsByRun,
+      resolvedQuestionsByRun,
+      runs,
+      sessions,
+      sourceTopic.isPending,
+      topicEnabledSig,
+      undoContextReset.isPending,
+    ],
+  );
+  const [stripMounted, setStripMounted] = useState(enabled);
+  if (enabled && !stripMounted) setStripMounted(true);
+  const prevInlineTopicRef = useRef(inlineTopic);
+  const topicZoomAnimateRef = useRef(false);
+  if (prevInlineTopicRef.current !== inlineTopic) {
+    prevInlineTopicRef.current = inlineTopic;
+    topicZoomAnimateRef.current = enabled;
+  } else if (!enabled) {
+    topicZoomAnimateRef.current = false;
+  }
   if (!hasOverview) {
     return activeView.error ? (
       <ErrorNotice error={activeView.error} retry={() => void activeView.refetch()} />
@@ -2091,10 +2410,6 @@ function ChatContent(props: ChatProps) {
   const { taskId } = effectiveChatMeta;
   const source = delegations?.source;
   const sender = agents.find((item) => item.id === source?.agentId);
-  const activeRun = (overview?.runs ?? emptyRuns).find(
-    (r) => r.sessionId === main?.id && active(r.status),
-  );
-  const latestMainRun = mainRuns.at(-1);
   const pausedMainRun = (overview?.runs ?? emptyRuns).find(
     (run) => run.sessionId === main?.id && run.status === "paused",
   );
@@ -2156,65 +2471,6 @@ function ChatContent(props: ChatProps) {
         onOpenHandoffTopic: handleOpenHandoffTopic,
       }
     : undefined;
-  const handleRenderDelegatedTopic = useEventCallback(
-    (child: DelegatedRun) => {
-      const link = embedded.get(child.sessionId);
-      if (!link || !isBackgroundTopic(child, chatId)) return null;
-      if (find.open || child !== link.child) return false;
-      return renderTopic(link.entry, child);
-    },
-  );
-  const handleGetDelegatedTopicMeta = useEventCallback(
-    (child: DelegatedRun): DelegatedTopicMeta | undefined => {
-      const link = embedded.get(child.sessionId);
-      if (!link || !isBackgroundTopic(child, chatId)) return undefined;
-      const topicSession = sessions.get(link.entry.sessionId);
-      if (!topicSession) return undefined;
-      const topicRun = pickFresherRun(
-        liveRuns?.get(link.entry.runId),
-        runs.get(link.entry.runId),
-      );
-      const topicSummary = topicSummaries.get(topicSession.id);
-      const hasPendingRequest = activeRequestsList.some(
-        (req) =>
-          req.status === "pending" &&
-          (req.sessionId === topicSession.id ||
-            req.runId === child.runId ||
-            liveRuns?.get(req.runId)?.sessionId === topicSession.id),
-      );
-      return {
-        sessionId: topicSession.id,
-        title:
-          topicTitle(topicSession, topicRun) || child.title || t("chat.topic"),
-        lifecycle: topicSummary?.lifecycle,
-        cleared: Boolean(topicSummary?.cleared),
-        canClear: Boolean(topicSummary?.canClear && !agent.archived),
-        unreadSequence: topicSummary?.unreadSequence ?? 0,
-        hasPendingRequest,
-      };
-    },
-  );
-  const handleClearDelegatedTopics = useCallback(
-    (items: ClearableDelegatedTopic[]) => {
-      if (!onClearTopic) return;
-      for (const item of items) {
-        onClearTopic(item.sessionId, item.unreadSequence, item.title);
-      }
-    },
-    [onClearTopic],
-  );
-  const clearDelegatedTopicsProp =
-    onClearTopic && !agent.archived ? handleClearDelegatedTopics : undefined;
-  const [stripMounted, setStripMounted] = useState(enabled);
-  if (enabled && !stripMounted) setStripMounted(true);
-  const prevInlineTopicRef = useRef(inlineTopic);
-  const topicZoomAnimateRef = useRef(false);
-  if (prevInlineTopicRef.current !== inlineTopic) {
-    prevInlineTopicRef.current = inlineTopic;
-    topicZoomAnimateRef.current = enabled;
-  } else if (!enabled) {
-    topicZoomAnimateRef.current = false;
-  }
   return (
     <SubagentInspectorShell
       scopeKey={`${chatId}:${inlineTopic ?? "main"}`}
@@ -2260,25 +2516,12 @@ function ChatContent(props: ChatProps) {
         ) {
           return;
         }
-        if (aggregateAll) {
-          const zoom = panel.current?.querySelector<HTMLButtonElement>(
-            ".composer-topic-zoom",
-          );
-          if (zoom && !zoom.disabled) {
-            event.preventDefault();
-            zoom.click();
-          }
-          return;
-        }
-        if (
-          panel.current?.querySelector<HTMLButtonElement>(
-            ".composer-new-topic-toggle",
-          )?.disabled
-        ) {
-          return;
-        }
+        const toggle = panel.current?.querySelector<HTMLButtonElement>(
+          aggregateAll ? ".composer-topic-zoom" : ".composer-new-topic-toggle",
+        );
+        if (!toggle || toggle.disabled) return;
         event.preventDefault();
-        handleToggleNewTopic();
+        toggle.click();
       }}
     >
       {!aggregateAll && effectiveChatMeta.localOnly && (
@@ -2316,7 +2559,7 @@ function ChatContent(props: ChatProps) {
                 : undefined
             }
             onSelect={onExpand}
-            onCollapseTopic={collapseTopic}
+            onCollapseTopic={returnToCard}
             onLocateTask={onLocateTask}
             onOpenTool={openInlineTopicTool}
           />
@@ -2499,53 +2742,7 @@ function ChatContent(props: ChatProps) {
                     })()}
                     itemKey={chatTimelineRowKey}
                     messageId={chatTimelineMessageId}
-                    estimateItemSize={(item) => {
-                      if (item.rowKind === "context-reset") return 44;
-                      const entry = item.entry;
-                      if (entry.comparisonId) return 420;
-                      const isCard =
-                        entry.kind === "topic" ||
-                        (aggregateAll && entry.kind === "main");
-                      if (isCard) {
-                        const session = sessions.get(entry.sessionId);
-                        const summary = topicSummaries.get(entry.sessionId);
-                        const hasMetaLine = Boolean(
-                          summary?.chatSource ||
-                            summary?.diff ||
-                            summary?.linkedNotes.length ||
-                            session?.workingCopyName ||
-                            session?.opening?.autoCreated ||
-                            (session?.selection?.model &&
-                              agent.profile.model &&
-                              session.selection.model !== agent.profile.model) ||
-                            (session?.taskId && onLocateTask) ||
-                            session?.evidences?.length,
-                        );
-                        const hasRelations = Boolean(
-                          summary &&
-                            (summary.handoff ||
-                              summary.blocks.length > 0 ||
-                              summary.outgoingDelegations.length > 0 ||
-                              summary.relatedRefs.length > 0),
-                        );
-                        return estimateTopicCardHeight(
-                          topicPreviews.get(entry.sessionId)?.length ?? 0,
-                          foldClearedCards && !!summary?.cleared,
-                          pickFresherRun(
-                            liveRuns?.get(entry.runId),
-                            runs.get(entry.runId),
-                          ),
-                          hasRelations,
-                          hasMetaLine,
-                        );
-                      }
-                      return estimateRunHeight(
-                        pickFresherRun(
-                          liveRuns?.get(entry.runId),
-                          runs.get(entry.runId),
-                        ),
-                      );
-                    }}
+                    estimateItemSize={estimateChatItemSize}
                     className="chat-history"
               busy={
                 activeView.isFetchingNextPage ||
@@ -2659,122 +2856,7 @@ function ChatContent(props: ChatProps) {
                 )
               }
             >
-              {(item) => {
-                if (item.rowKind === "context-reset") {
-                  const latestResetId = main?.contextResets?.at(-1)?.id;
-                  const canUndoLatestReset =
-                    !activeRun && queuedRuns.length === 0 && !agent.archived;
-                  return (
-                    <MessageScrollerItem key={`context-reset:${item.reset.id}`}>
-                      <ContextResetDivider
-                        reset={item.reset}
-                        canUndo={
-                          canUndoLatestReset &&
-                          item.isTrailing &&
-                          item.reset.id === latestResetId &&
-                          item.reset.trigger !== "idle"
-                        }
-                        undoing={undoContextReset.isPending}
-                        onUndo={(id) => undoContextReset.mutate(id)}
-                      />
-                    </MessageScrollerItem>
-                  );
-                }
-                const entry = item.entry;
-                const comparison =
-                  entry.comparisonId && comparisons.get(entry.comparisonId);
-                if (comparison) {
-                  return (
-                    <ComparisonMessage
-                      key={comparison.id}
-                      comparison={comparison}
-                      enabled={enabled}
-                      agents={agents}
-                      requests={activeRequestsList}
-                      archived={agent.archived}
-                      onOpenTopic={onOpenComparisonTopic}
-                      onOpenFile={onOpenFile}
-                      onQuote={quoteMessage}
-                      onForward={onForward}
-                    />
-                  );
-                }
-                const run = pickFresherRun(
-                  liveRuns?.get(entry.runId),
-                  runs.get(entry.runId),
-                );
-                const session = sessions.get(entry.sessionId);
-                if (!run || !session) return null;
-                const isCard =
-                  entry.kind === "topic" ||
-                  (aggregateAll && entry.kind === "main");
-                if (isCard) return renderTopic(entry);
-                const children = delegations?.outgoing[run.id];
-                return (
-                  <RunContent
-                    key={runSendKey(run)}
-                    run={
-                      run.id === activeRun?.id
-                        ? withPendingSteers(run, pendingSteerRuns)
-                        : run
-                    }
-                    agent={agent}
-                    session={session}
-                    onOpenFile={onOpenFile}
-                    agents={agents}
-                    delegatedRuns={children}
-                    renderDelegatedTopic={
-                      children && embedded.size
-                        ? handleRenderDelegatedTopic
-                        : undefined
-                    }
-                    getDelegatedTopicMeta={
-                      children && embedded.size
-                        ? handleGetDelegatedTopicMeta
-                        : undefined
-                    }
-                    onClearDelegatedTopics={
-                      children?.length ? clearDelegatedTopicsProp : undefined
-                    }
-                    openTopicIds={children?.length ? openTopics : undefined}
-                    onOpenRun={onOpenRun}
-                    onOpenAgent={onOpenAgent}
-                    requests={requestsByRun.get(run.id) ?? emptyRequests}
-                    allRequests={activeRequestsList}
-                    resolvedQuestions={resolvedQuestionsByRun.get(run.id)}
-                    resolvedApprovals={resolvedApprovalsByRun?.get(run.id)}
-                    dockedRequestIds={dockedMainQuestionIds}
-                    sessionBusy={!!activeRun}
-                    showChangeActions={
-                      !botChat && entry.runId === latestMainChangeRunId
-                    }
-                    canRecover={entry.runId === latestMainRun?.id}
-                    onQuote={botChat ? undefined : quoteMessage}
-                    onForward={onForward}
-                    onEdit={botChat || !edit ? undefined : editMessage}
-                    onFork={
-                      !botChat &&
-                      !agent.archived &&
-                      run.status === "completed" &&
-                      !run.superseded
-                        ? handleForkRun
-                        : undefined
-                    }
-                    forkingRunId={
-                      forkFromRun.isPending
-                        ? forkFromRun.variables?.runId
-                        : undefined
-                    }
-                    sourceTopicId={entry.sourceTopicId}
-                    onOpenSourceTopic={
-                      !botChat && entry.sourceTopicId
-                        ? sourceTopic.mutate
-                        : undefined
-                    }
-                    openingSourceTopic={sourceTopic.isPending}
-                  />
-                );
-              }}
+              {renderChatTimelineRow}
                   </MessageTimeline>
                 </ConversationFindContext.Provider>
               )}

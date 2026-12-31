@@ -71,6 +71,10 @@ import {
   isConversationTab,
   useRecentConversations,
 } from "@/components/workbench/useRecentConversations";
+import {
+  SwitchGateReadyContext,
+  useConversationSwitchGate,
+} from "@/components/workbench/useConversationSwitchGate";
 import { SecondarySidebar } from "@/components/workbench/SecondarySidebar";
 const ExternalResourceDialog = lazy(() =>
   import("@/features/chat/ExternalResourceDialog").then((m) => ({
@@ -224,13 +228,13 @@ import {
 import { TopicConversation } from "@/features/chat/Topic";
 import { useAllSessionWatchesByHost } from "@/features/chat/SessionWatchBar";
 import {
-  prefetchAgentTopics,
   prefetchChat,
   prefetchConversation,
   prefetchTopic,
   seedSessionInfoFromCache,
   sessionQuery,
 } from "@/features/chat/queries";
+import { useIdleConversationPrewarm } from "@/features/chat/useIdleConversationPrewarm";
 import type { ConversationLinkAttrs } from "@/features/tasks/ConversationLinkView";
 import type { TaskDestination } from "@/features/tasks/TasksPage";
 import type { ForwardMessageResult } from "@/features/chat/ForwardMessageDialog";
@@ -672,8 +676,8 @@ const HubChatPanel = memo(function HubChatPanel({
     [onReadHost, hostId],
   );
   const handleSelectTopic = useCallback<ChatProps["onSelectTopic"]>(
-    (_agentId, chatTabId, sessionId, focusInput) =>
-      onSelectTopicHost(ownerAgentId, chatTabId, sessionId, focusInput),
+    (_agentId, chatTabId, sessionId, focus) =>
+      onSelectTopicHost(ownerAgentId, chatTabId, sessionId, focus),
     [onSelectTopicHost, ownerAgentId],
   );
   const handleOpenTopicTool = useCallback(
@@ -1088,7 +1092,7 @@ const HostComposerProvider = memo(function HostComposerProvider({
 });
 
 type WorkspaceTabTarget = { agentId: string; tab: WorkspaceTab };
-type RevealTarget = { tabId: string; focusEntry?: boolean } & (
+type RevealTarget = { tabId: string; focusEntry?: boolean | "expand" } & (
   | { topicId: string; runId?: never; comparisonId?: never; highlight?: never }
   | {
       runId: string;
@@ -2633,10 +2637,18 @@ export default function App({
   useEffect(() => {
     if (!selected || !selectedAddr || !selectedOverview || !canonicalChat) return;
     if (restoredCanonicalHubs.current.has(selected)) return;
-    restoredCanonicalHubs.current.add(selected);
     const tab = workspaces[selected]?.tabs.find(
       (item) => item.kind === "chats",
     );
+    // The new Chat can appear in the event stream before the first POST returns.
+    // Wait for confirmation here or in another window before leaving the draft.
+    if (
+      tab?.chatMode === "draft" &&
+      allDraftKeys.has(
+        selectedHost.draftPrefix + draftChatId(selectedAddr.agentId),
+      )
+    ) return;
+    restoredCanonicalHubs.current.add(selected);
     if (
       tab &&
       !tab.expandedTopicId &&
@@ -2647,6 +2659,8 @@ export default function App({
   }, [
     selected,
     selectedAddr,
+    selectedHost.draftPrefix,
+    allDraftKeys,
     selectedOverview,
     canonicalChat,
     workspaces,
@@ -3736,6 +3750,42 @@ export default function App({
     registry,
     overviewsByHost,
   ]);
+  const visibleConversationKey = (tab?: WorkspaceTab) =>
+    page === "agents" && !standaloneInbox && agent && isConversationTab(tab)
+      ? `${selected}:${conversationRetentionKey(tab)}`
+      : undefined;
+  const switchGate = useConversationSwitchGate(
+    selected,
+    maximized ? undefined : visibleConversationKey(mainTab),
+    split ? visibleConversationKey(sideTab) : undefined,
+  );
+  const { whenRevealed } = switchGate;
+  const markPanelRead = useMemo(() => {
+    const forPane = (pane: Pane): typeof markRead =>
+      (...args) => whenRevealed(pane, () => markRead(...args));
+    return { main: forPane("main"), side: forPane("side") };
+  }, [markRead, whenRevealed]);
+  const localPrewarmOverview = overviewsByHost.get(LOCAL_HOST_ID);
+  const localPrewarmAgentIds = useMemo(
+    () => agentOrder.agentsForHost(LOCAL_HOST_ID).map((item) => item.id),
+    [agentOrder],
+  );
+  const localPrewarmSelectedAgentId =
+    selectedHostId === LOCAL_HOST_ID && !sharedWorkspace
+      ? selectedAddr?.agentId
+      : undefined;
+  useIdleConversationPrewarm({
+    enabled:
+      !isHub &&
+      page === "agents" &&
+      !standaloneInbox &&
+      Boolean(registry.localHost && localPrewarmOverview),
+    client: registry.localHost?.client,
+    overview: localPrewarmOverview,
+    selectedAgentId: localPrewarmSelectedAgentId,
+    orderedAgentIds: localPrewarmAgentIds,
+    clearedCursors: recentState.forHost(LOCAL_HOST_ID).cleared,
+  });
   const mainTopicId = maximized ? undefined : mainTab?.topic?.sessionId;
   const sideTopicId = split ? sideTab?.topic?.sessionId : undefined;
   const visibleTopicIds = useMemo(
@@ -3747,16 +3797,35 @@ export default function App({
     const { hostId, agentId } = parseAgentAddress(agentKey);
     const host = registry.getHost(hostId);
     if (!host || !host.capabilities.online) return;
+    const hostOverview = overviewsByHost.get(hostId);
+    const canonicalChat = hostOverview
+      ? preferredMainChat(hostOverview, agentId)
+      : undefined;
     const target = workspaces[agentKey];
     if (target) {
       const { mainTab, sideTab, maximized, split } = workspaceView(
         target,
         compactWorkbench,
       );
-      if (mainTab && !maximized) prefetchConversation(mainTab, host.client);
-      if (sideTab && split) prefetchConversation(sideTab, host.client);
-    } else {
-      prefetchAgentTopics(agentId, host.client);
+      const prefetchTab = (tab: WorkspaceTab) => {
+        if (
+          tab.kind === "chats" &&
+          !tab.expandedTopicId &&
+          canonicalChat &&
+          !restoredCanonicalHubs.current.has(agentKey) &&
+          (tab.chatMode !== "chat" || tab.chatId !== canonicalChat.id)
+        ) {
+          prefetchChat(canonicalChat.id, host.client);
+          return;
+        }
+        prefetchConversation(tab, host.client);
+      };
+      if (mainTab && !maximized) prefetchTab(mainTab);
+      if (sideTab && split) prefetchTab(sideTab);
+    } else if (hostOverview) {
+      const fallbackChat =
+        canonicalChat ?? preferredAgentChat(hostOverview.chats, agentId);
+      if (fallbackChat) prefetchChat(fallbackChat.id, host.client);
     }
   }
   function choose(agentKey: string) {
@@ -4521,15 +4590,20 @@ export default function App({
     requestFocusComposer(undefined);
     requestReveal({ tabId: parentTabId, comparisonId: origin.id });
   }
-  function selectChatTopic(
-    agentKey: string,
-    tabId: string,
-    topicId?: string,
-    focusInput = !!topicId,
-  ) {
+  const selectChatTopic: ChatProps["onSelectTopic"] = (
+    agentKey,
+    tabId,
+    topicId,
+    focus = topicId ? "composer" : undefined,
+  ) => {
     setChatTopic(agentKey, tabId, topicId);
-    requestFocusComposer(focusInput ? tabId : undefined);
-  }
+    requestFocusComposer(focus === "composer" ? tabId : undefined);
+    if (typeof focus === "object") {
+      requestReveal({ tabId, topicId: focus.expand, focusEntry: "expand" });
+    } else if (topicId && revealEntry?.tabId === tabId) {
+      requestReveal(undefined);
+    }
+  };
   function openConversation(
     hostId: HostId,
     chatId: string,
@@ -7529,6 +7603,7 @@ export default function App({
                           </HostComposerProvider>
                         </HostProvider>
                       ) : null}
+                      <SwitchGateReadyContext value={switchGate.notifyElementReady}>
                       {panels.map(
                         ({
                           key: panelKey,
@@ -7551,9 +7626,10 @@ export default function App({
                           );
                           const hidden = !conversation && !isSelected(t.id);
                           const pane = paneOf(t);
+                          const fullPanelKey = `${owner}:${panelKey}`;
                           return (
                             <RetainedPanelSlot
-                              key={`${owner}:${panelKey}`}
+                              key={fullPanelKey}
                               active={active}
                               conversation={conversation}
                               panelKey={panelKey}
@@ -7596,22 +7672,37 @@ export default function App({
                             !shellOverviewData?.permissionSettings?.needsSetup;
                           const panel = (
                             <div
+                              ref={
+                                conversation
+                                  ? switchGate.registerPanel
+                                  : undefined
+                              }
                               className="tab-panel"
                               data-clip-host={panelHostId}
+                              data-panel-key={
+                                conversation ? fullPanelKey : undefined
+                              }
                               data-visible={active}
                               data-conversation={conversation || undefined}
                               data-pane={pane}
                               onPointerDownCapture={() => {
+                                if (!active) return;
                                 rememberConversation(t.id);
                                 focusPane(pane);
                               }}
-                              onFocusCapture={() => {
+                              onFocusCapture={(event) => {
+                                if (!active) {
+                                  if (event.currentTarget.hasAttribute("data-holding")) {
+                                    event.target.blur();
+                                  }
+                                  return;
+                                }
                                 rememberConversation(t.id);
                                 focusPane(pane);
                               }}
                               role="tabpanel"
                               id={
-                                inTabStrip || t.kind !== "chats"
+                                inTabStrip || t.kind === "topic"
                                   ? `panel-${encodeURIComponent(t.id)}`
                                   : undefined
                               }
@@ -7872,7 +7963,7 @@ export default function App({
                                                   )
                                                 : undefined) ?? panelAgent;
                                             const mainConversation =
-                                              active && resolvedChatId
+                                              resolvedChatId
                                                 ? panelOverview?.conversations.find(
                                                     (item) =>
                                                       item.chatId ===
@@ -7881,7 +7972,7 @@ export default function App({
                                                   )
                                                 : undefined;
                                             const expandedTopicConversation =
-                                              active && t.expandedTopicId
+                                              t.expandedTopicId
                                                 ? panelOverview?.conversations.find(
                                                     (item) =>
                                                       item.id ===
@@ -7926,7 +8017,7 @@ export default function App({
                                                     ? openAutomation
                                                     : undefined
                                                 }
-                                                onReadHost={markRead}
+                                                onReadHost={markPanelRead[pane]}
                                                 onSelectTopicHost={
                                                   stableSelectChatTopic
                                                 }
@@ -7997,7 +8088,7 @@ export default function App({
                                                   0
                                                 }
                                                 expandedTopicReadCursor={
-                                                  active && t.expandedTopicId
+                                                  t.expandedTopicId
                                                     ? (panelReadCursors[
                                                         t.expandedTopicId
                                                       ] ?? 0)
@@ -8046,13 +8137,12 @@ export default function App({
                                           })()
                                         ) : t.kind === "topic" && t.topic ? (
                                           (() => {
-                                            const topicConversation = active
-                                              ? panelOverview?.conversations.find(
-                                                  (item) =>
-                                                    item.id ===
-                                                    t.topic!.sessionId,
-                                                )
-                                              : undefined;
+                                            const topicConversation =
+                                              panelOverview?.conversations.find(
+                                                (item) =>
+                                                  item.id ===
+                                                  t.topic!.sessionId,
+                                              );
                                             return (
                                               <HostTopicPanel
                                                 hostId={panelHostId}
@@ -8097,17 +8187,15 @@ export default function App({
                                                 }
                                                 onFindHandled={onFindHandled}
                                                 lastReadCursor={
-                                                  active
-                                                    ? (panelReadCursors[
-                                                        t.topic.sessionId
-                                                      ] ?? 0)
-                                                    : 0
+                                                  panelReadCursors[
+                                                    t.topic.sessionId
+                                                  ] ?? 0
                                                 }
                                                 unreadSequence={
                                                   topicConversation?.unreadSequence ??
                                                   0
                                                 }
-                                                onReadHost={markRead}
+                                                onReadHost={markPanelRead[pane]}
                                                 onForwardHost={startForward}
                                                 onLocateHost={locateTopicSession}
                                                 onLocateChannel={showChannel}
@@ -8324,6 +8412,7 @@ export default function App({
                           );
                         },
                       )}
+                      </SwitchGateReadyContext>
                       {/* Keep terminal surfaces mounted across Agent switches (including
                           across devices) and reconnect hidden shells on reload before
                           the backend detach timeout. */}

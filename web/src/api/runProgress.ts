@@ -48,9 +48,38 @@ function isTerminalItemStatus(status: string): boolean {
   );
 }
 
+function isNewerContinuation(next: Run, previous: Run) {
+  if (
+    !next.continuationCommandId ||
+    (previous.status !== "failed" && previous.status !== "interrupted")
+  ) {
+    return false;
+  }
+  if (!previous.continuationCommandId) return true;
+  // Each failure advances the unread sequence, which the next attempt
+  // inherits. The command ID identifies an attempt, but isn't sortable.
+  const sequence = next.unreadSequence ?? 0;
+  const prior = previous.unreadSequence ?? 0;
+  return (
+    sequence > prior ||
+    (sequence === prior && sequence > 0 && isActiveRunStatus(next.status))
+  );
+}
+
+function withLoadedItems(run: Run, fallback: Run): Run {
+  if (run.items?.length || !fallback.items?.length) return run;
+  return {
+    ...run,
+    items: fallback.items,
+    attachments: run.attachments?.length
+      ? run.attachments
+      : (fallback.attachments ?? []),
+  };
+}
+
 /**
  * Merges two snapshots of the same run monotonically:
- * - Terminal run status wins over active/pending status.
+ * - Terminal status wins within one attempt. A continuation reuses the run ID.
  * - Between active snapshots, the snapshot with more items (or higher lifecycle
  *   rank) wins as the base, while preserving any item that already reached a
  *   terminal status or longer prefix-matching streamed text on the other snapshot.
@@ -66,29 +95,27 @@ export function mergeRunSnapshot(primary: Run, secondary: Run | undefined): Run 
   const primaryItems = Array.isArray(primary.items) ? primary.items : [];
   const secondaryItems = Array.isArray(secondary.items) ? secondary.items : [];
 
-  if (primaryRank === 4 && secondaryRank < 4) {
-    if (primaryItems.length === 0 && secondaryItems.length > 0) {
-      return {
-        ...primary,
-        items: secondaryItems,
-        attachments: primary.attachments?.length
-          ? primary.attachments
-          : (secondary.attachments ?? []),
-      };
-    }
-    return primary;
+  if (primary.continuationCommandId !== secondary.continuationCommandId) {
+    if (isNewerContinuation(primary, secondary))
+      return withLoadedItems(primary, secondary);
+    if (isNewerContinuation(secondary, primary))
+      return withLoadedItems(secondary, primary);
   }
-  if (secondaryRank === 4 && primaryRank < 4) {
-    if (secondaryItems.length === 0 && primaryItems.length > 0) {
-      return {
-        ...secondary,
-        items: primaryItems,
-        attachments: secondary.attachments?.length
-          ? secondary.attachments
-          : (primary.attachments ?? []),
-      };
+  if (primaryRank === 4 && secondaryRank < 4)
+    return withLoadedItems(primary, secondary);
+  if (secondaryRank === 4 && primaryRank < 4)
+    return withLoadedItems(secondary, primary);
+  // A pause advances the unread sequence. On resume the active turn
+  // inherits that same sequence, so only a strictly newer pause wins.
+  if (primary.status === "paused" || secondary.status === "paused") {
+    const pause = primary.status === "paused" ? primary : secondary;
+    const other = pause === primary ? secondary : primary;
+    if (
+      isActiveRunStatus(other.status) &&
+      (pause.unreadSequence ?? 0) > (other.unreadSequence ?? 0)
+    ) {
+      return withLoadedItems(pause, other);
     }
-    return secondary;
   }
   if (primaryRank === 4 && secondaryRank === 4) {
     if (secondaryItems.length > primaryItems.length) return secondary;
@@ -130,7 +157,7 @@ export function mergeRunSnapshot(primary: Run, secondary: Run | undefined): Run 
   let nextItems = baseItems;
   if (baseItems.length === 0 && otherItems.length > 0) {
     nextItems = otherItems;
-  } else if (otherItems.length > 0) {
+  } else if (otherItems.length > 0 && otherItems !== baseItems) {
     const otherById = new Map<string, Item>(otherItems.map((it) => [it.id, it]));
     let patched = false;
     const merged = baseItems.map((it) => {
@@ -176,60 +203,52 @@ export function pickFresherRun(
   return mergeRunSnapshot(liveRun, pageRun);
 }
 
-/**
- * Reconciles freshly fetched history runs back into `["overview"].runs` so a
- * stale overview snapshot never shadows fresher items, streamed text, or
- * terminal completions loaded by `/chats/{id}`, `/agents/{id}/topics`, or
- * `/sessions/{id}/runs`.
- */
+// A partial update must not mark the whole overview fresh or cancel a
+// pending refresh. Skip no-op writes, including updates after host removal.
+export function patchCachedOverview(
+  queryClient: QueryClient,
+  update: (old: Overview) => Overview | undefined,
+): boolean {
+  const key = ["overview"];
+  const state = queryClient.getQueryState?.<Overview>(key);
+  const old = state?.data ?? queryClient.getQueryData?.<Overview>(key);
+  if (!old) return false;
+  const next = update(old);
+  if (!next || next === old) return false;
+  queryClient.setQueryData<Overview>(key, next, { updatedAt: state?.dataUpdatedAt });
+  if (state?.isInvalidated) {
+    queryClient.getQueryCache().find({ queryKey: key })?.setState({ isInvalidated: true });
+  }
+  return true;
+}
+
+/** Reconcile loaded history with active runs, dropping completed turns. */
 export function syncOverviewRunItems(
   queryClient: QueryClient,
   runs: readonly Run[],
 ): void {
   if (!runs.length) return;
-  const byId = new Map(runs.map((r) => [r.id, r]));
-  const query =
-    typeof queryClient.getQueryCache === "function"
-      ? queryClient.getQueryCache().find({ queryKey: ["overview"] })
-      : undefined;
-  const old = (query?.state.data ??
-    (typeof queryClient.getQueryData === "function"
-      ? queryClient.getQueryData<Overview>(["overview"])
-      : undefined)) as Overview | undefined;
-  if (!old?.runs?.length) return;
-
-  let changed = false;
-  const nextRuns: Run[] = [];
-  for (const run of old.runs) {
-    const fresh = byId.get(run.id);
-    if (!fresh) {
-      nextRuns.push(run);
-      continue;
-    }
-    const merged = mergeRunSnapshot(fresh, run);
-    if (runStatusRank(merged.status) === 4) {
-      changed = true;
-      continue;
-    }
-    if (merged !== run) {
-      changed = true;
+  patchCachedOverview(queryClient, (old) => {
+    if (!old.runs?.length) return;
+    const byId = new Map(runs.map((r) => [r.id, r]));
+    let changed = false;
+    const nextRuns: Run[] = [];
+    for (const run of old.runs) {
+      const fresh = byId.get(run.id);
+      if (!fresh) {
+        nextRuns.push(run);
+        continue;
+      }
+      const merged = mergeRunSnapshot(fresh, run);
+      if (runStatusRank(merged.status) === 4) {
+        changed = true;
+        continue;
+      }
+      if (merged !== run) changed = true;
       nextRuns.push(merged);
-    } else {
-      nextRuns.push(run);
     }
-  }
-  if (!changed) return;
-
-  const wasInvalidated = query?.state.isInvalidated ?? false;
-  const updatedAt = query?.state.dataUpdatedAt ?? 0;
-  queryClient.setQueryData<Overview>(
-    ["overview"],
-    (current) => (current ? { ...current, runs: nextRuns } : current),
-    updatedAt > 0 ? { updatedAt } : undefined,
-  );
-  if (wasInvalidated && query) {
-    query.setState({ isInvalidated: true });
-  }
+    return changed ? { ...old, runs: nextRuns } : undefined;
+  });
 }
 
 export function applyRunProgress(run: Run, event: Event): Run {

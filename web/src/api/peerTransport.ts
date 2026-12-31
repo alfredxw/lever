@@ -29,7 +29,12 @@ import type {
   SessionView,
   TopicSource,
 } from "./types.gen.ts";
-import { mergeRunSnapshot, syncOverviewRunItems } from "./runProgress.ts";
+import {
+  mergeRunSnapshot,
+  patchCachedOverview,
+  resetProgressRevisions,
+  syncOverviewRunItems,
+} from "./runProgress.ts";
 import {
   ACTIVE_STATUSES,
   isOptimisticRunId,
@@ -211,7 +216,9 @@ function ensureCommandId(body: unknown): unknown {
 }
 
 function normalizeRun(run: Run, fallback?: Run): Run {
-  const items = Array.isArray(run.items) ? run.items : [];
+  // Peer overviews omit the transcript. Reuse it before comparing snapshots
+  // so its length cannot make stale controls win over fresh run metadata.
+  const items = Array.isArray(run.items) ? run.items : (fallback?.items ?? []);
   const attachments = Array.isArray(run.attachments) ? run.attachments : [];
   const normalized =
     items === run.items && attachments === run.attachments
@@ -236,15 +243,37 @@ function normalizeAgent(agent: Agent): Agent {
   return { ...agent, profile: { ...agent.profile, roots } };
 }
 
-function mergeOverviewRequests(
+function syncPeerPage(
   queryClient: QueryClient,
-  requests: Request[] | undefined,
+  cache: PeerCache,
+  page: SessionRuns & { session?: Session; sessions?: Session[] },
   scope?: { chatId?: string; sessionId?: string },
 ) {
-  const list = requests ?? [];
+  // The page still belongs to its history query. It may only update shared
+  // state if it hasn't been overtaken by a newer event or a host restore.
+  if (peerCaches.get(queryClient) !== cache) return;
+  const old = queryClient.getQueryData<Overview>(["overview"]);
+  if (
+    old &&
+    ((page.syncCursor?.epoch &&
+      old.syncCursor?.epoch &&
+      page.syncCursor.epoch !== old.syncCursor.epoch) ||
+      page.cursor < old.cursor)
+  ) {
+    return;
+  }
+  rememberRunsAndSessions(cache, page.runs, page.sessions, page.session);
+  syncOverviewRunItems(queryClient, page.runs);
+  mergeOverviewRequests(queryClient, page.requests, scope);
+}
+
+function mergeOverviewRequests(
+  queryClient: QueryClient,
+  list: Request[] = [],
+  scope?: { chatId?: string; sessionId?: string },
+) {
   if (!list.length && !scope?.chatId && !scope?.sessionId) return;
-  queryClient.setQueryData<Overview>(["overview"], (old) => {
-    if (!old) return old;
+  patchCachedOverview(queryClient, (old) => {
     const byId = new Map(old.requests.map((item) => [item.id, item]));
     const pendingInScope = new Set<string>();
     let changed = false;
@@ -517,6 +546,7 @@ function findCachedRootRun(
 }
 
 export interface PreparePeerOverviewOptions {
+  requestedFrom?: Pick<Overview, "cursor" | "syncCursor">;
   includesRuns?: boolean;
   includesRequests?: boolean;
   includesProjects?: boolean;
@@ -529,20 +559,52 @@ export function preparePeerOverview(
   client: QueryClient,
   options?: PreparePeerOverviewOptions,
 ): Overview {
-  const cache = cacheFor(client, node.nodeId);
   const prevOverview = client.getQueryData<Overview>(["overview"]);
   const canWorkspace =
     node.accessLevel === "workspace" || node.accessLevel === "admin";
-  const epochChanged = Boolean(
-    prevOverview?.syncCursor?.epoch &&
-      raw.syncCursor?.epoch &&
-      prevOverview.syncCursor.epoch !== raw.syncCursor.epoch,
+  const epoch = prevOverview?.syncCursor?.epoch;
+  const requested = options?.requestedFrom?.syncCursor;
+  if (
+    requested?.epoch && epoch && requested.epoch !== epoch &&
+    raw.syncCursor?.epoch === requested.epoch
+  ) {
+    return prevOverview;
+  }
+  // A full refresh also sets reset if incremental history was pruned.
+  // Accept a rewind only when the host confirms a lower cursor and local
+  // progress has not changed while the request was in flight.
+  const timelineChanged = Boolean(
+    (raw.reset &&
+      requested?.epoch &&
+      raw.cursor < requested.sequence &&
+      raw.syncCursor?.epoch === requested.epoch &&
+      raw.syncCursor.sequence === raw.cursor &&
+      options?.requestedFrom?.cursor === prevOverview?.cursor) ||
+    (epoch && raw.syncCursor?.epoch && epoch !== raw.syncCursor.epoch),
   );
+  if (prevOverview && raw.cursor < prevOverview.cursor && !timelineChanged) {
+    return prevOverview;
+  }
+  if (timelineChanged) {
+    clearPeerCache(client);
+    resetProgressRevisions(node.nodeId);
+    // Chat pages stay fresh for several minutes, even if an older backup
+    // reused their IDs. Discard stale pages and refetch only active views.
+    const history = new Set([
+      "chat", "session", "agent-topics", "comparison", "delegations",
+      "run", "run-steps", "attention-decision-context",
+    ]);
+    void client.resetQueries({
+      predicate: ({ queryKey: [key] }) =>
+        typeof key === "string" && history.has(key),
+    });
+  }
+  const cache = cacheFor(client, node.nodeId);
   const prevRunsById = new Map(
-    (epochChanged ? [] : (prevOverview?.runs ?? [])).map((r) => [r.id, r]),
+    (timelineChanged ? [] : (prevOverview?.runs ?? [])).map((r) => [r.id, r]),
   );
   const isIncremental = Boolean(
-    raw.incremental && !raw.reset && !epochChanged && prevOverview,
+    raw.incremental && !raw.reset && !timelineChanged && prevOverview,
   );
 
   let agents: Agent[];
@@ -622,7 +684,7 @@ export function preparePeerOverview(
       projects = [];
     } else if (raw.projects !== undefined) {
       projects = raw.projects;
-    } else if (epochChanged || raw.reset || options?.includesProjects) {
+    } else if (timelineChanged || raw.reset || options?.includesProjects) {
       projects = [];
     } else {
       projects = prevOverview?.projects ?? [];
@@ -632,7 +694,7 @@ export function preparePeerOverview(
   const rawRuns =
     raw.runs !== undefined
       ? raw.runs
-      : options?.includesRuns || epochChanged
+      : options?.includesRuns || timelineChanged
         ? []
         : undefined;
   const runs =
@@ -640,8 +702,7 @@ export function preparePeerOverview(
       ? rawRuns.map((r) =>
           normalizeRun(
             r,
-            prevRunsById.get(r.id) ??
-              (epochChanged ? undefined : cache.cachedRuns.get(r.id)),
+            prevRunsById.get(r.id) ?? cache.cachedRuns.get(r.id),
           ),
         )
       : (prevOverview?.runs ?? []);
@@ -653,7 +714,7 @@ export function preparePeerOverview(
   const rawRequests =
     raw.requests !== undefined
       ? raw.requests
-      : options?.includesRequests || epochChanged
+      : options?.includesRequests || timelineChanged
         ? []
         : undefined;
   const requests =
@@ -664,10 +725,10 @@ export function preparePeerOverview(
       : (prevOverview?.requests ?? []);
 
   const overview: Overview = {
-    cursor: epochChanged
+    cursor: timelineChanged
       ? (raw.cursor ?? 0)
       : Math.max(raw.cursor ?? 0, prevOverview?.cursor ?? 0),
-    syncCursor: raw.syncCursor ?? (epochChanged ? undefined : prevOverview?.syncCursor),
+    syncCursor: raw.syncCursor ?? (timelineChanged ? undefined : prevOverview?.syncCursor),
     agents,
     projects,
     chats,
@@ -742,7 +803,14 @@ export async function peerApi<T>(
       signal,
     );
     if (signal?.aborted) throw signal.reason;
+    // A response from before a restore can have a higher cursor and even
+    // the same epoch. Its cache was retired when the reset was applied.
+    if (peerCaches.get(queryClient) !== cache) {
+      const current = queryClient.getQueryData<Overview>(["overview"]);
+      if (current) return current as T;
+    }
     return preparePeerOverview(raw, peer.node, queryClient, {
+      requestedFrom: prevOverview,
       includesRuns: true,
       includesRequests: true,
       includesProjects: canWorkspace,
@@ -759,6 +827,7 @@ export async function peerApi<T>(
       "GET",
       signal,
     );
+    signal?.throwIfAborted();
     const page: ChatView = {
       ...rawPage,
       sessions: (rawPage.sessions ?? []).map(normalizeSession),
@@ -767,9 +836,7 @@ export async function peerApi<T>(
       requests: (rawPage.requests ?? []).map(normalizeRequest),
       comparisons: rawPage.comparisons ?? [],
     };
-    rememberRunsAndSessions(cache, page.runs, page.sessions);
-    syncOverviewRunItems(queryClient, page.runs);
-    mergeOverviewRequests(queryClient, page.requests, { chatId });
+    syncPeerPage(queryClient, cache, page, { chatId });
     return page as T;
   }
 
@@ -782,6 +849,7 @@ export async function peerApi<T>(
       "GET",
       signal,
     );
+    signal?.throwIfAborted();
     const topicPreviews = rawPage.topicPreviews
       ? Object.fromEntries(
           Object.entries(rawPage.topicPreviews).map(([sid, list]) => [
@@ -809,9 +877,7 @@ export async function peerApi<T>(
       requests: (rawPage.requests ?? []).map(normalizeRequest),
       comparisons: rawPage.comparisons ?? [],
     };
-    rememberRunsAndSessions(cache, page.runs, page.sessions);
-    syncOverviewRunItems(queryClient, page.runs);
-    mergeOverviewRequests(queryClient, page.requests);
+    syncPeerPage(queryClient, cache, page);
     return page as T;
   }
 
@@ -828,6 +894,7 @@ export async function peerApi<T>(
       "GET",
       signal,
     ).then((rawPage) => {
+      signal?.throwIfAborted();
       const page: PeerSessionRunsResponse = {
         ...rawPage,
         runs: (rawPage.runs ?? []).map((r) => normalizeRun(r)),
@@ -835,20 +902,19 @@ export async function peerApi<T>(
         session: rawPage.session ? normalizeSession(rawPage.session) : undefined,
         queuedRuns: rawPage.queuedRuns?.map((r) => normalizeRun(r)),
       };
-      rememberRunsAndSessions(cache, page.runs, undefined, page.session);
-      syncOverviewRunItems(queryClient, page.runs);
-      mergeOverviewRequests(queryClient, page.requests, { sessionId });
+      syncPeerPage(queryClient, cache, page, { sessionId });
       return page;
     });
     if (canCoalesceSessionInfo) {
       cache.inflightSessionRuns.set(sessionId, fetchPromise);
-      void fetchPromise.finally(() => {
-        if (cache.inflightSessionRuns.get(sessionId) === fetchPromise) {
-          cache.inflightSessionRuns.delete(sessionId);
-        }
-      });
     }
-    return (await fetchPromise) as T;
+    try {
+      return (await fetchPromise) as T;
+    } finally {
+      if (cache.inflightSessionRuns.get(sessionId) === fetchPromise) {
+        cache.inflightSessionRuns.delete(sessionId);
+      }
+    }
   }
 
   // 4. Session view (synthesized from /sessions/{id}/runs + root run; coalesces
@@ -860,6 +926,7 @@ export async function peerApi<T>(
     const inflight = cache.inflightSessionRuns.get(sessionId);
     if (inflight) {
       page = await inflight.catch(() => undefined);
+      signal?.throwIfAborted();
     }
     if (!page && !cachedSessions.has(sessionId)) {
       const rawPage = await rawRequest<PeerSessionRunsResponse>(
@@ -871,15 +938,14 @@ export async function peerApi<T>(
         "GET",
         signal,
       );
+      signal?.throwIfAborted();
       page = {
         ...rawPage,
         runs: (rawPage.runs ?? []).map((r) => normalizeRun(r)),
         requests: (rawPage.requests ?? []).map(normalizeRequest),
         session: rawPage.session ? normalizeSession(rawPage.session) : undefined,
       };
-      rememberRunsAndSessions(cache, page.runs, undefined, page.session);
-      syncOverviewRunItems(queryClient, page.runs);
-      mergeOverviewRequests(queryClient, page.requests, { sessionId });
+      syncPeerPage(queryClient, cache, page, { sessionId });
     }
 
     const overview = queryClient.getQueryData<Overview>(["overview"]);
@@ -1025,8 +1091,10 @@ export async function peerApi<T>(
       "GET",
       signal,
     );
+    signal?.throwIfAborted();
     const reqs = (res.requests ?? []).map(normalizeRequest);
-    mergeOverviewRequests(queryClient, reqs);
+    if (peerCaches.get(queryClient) === cache)
+      mergeOverviewRequests(queryClient, reqs);
     const results = (res.results ?? []).map((item) => ({
       ...item,
       session: normalizeSession(item.session),

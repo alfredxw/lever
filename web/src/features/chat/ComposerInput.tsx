@@ -1231,7 +1231,9 @@ export const ComposerInput = memo(function ComposerInput({
     [editor],
   );
   useEffect(() => {
-    editor?.setEditable(!disabled, false);
+    if (editor && editor.isEditable !== !disabled) {
+      editor.setEditable(!disabled, false);
+    }
   }, [editor, disabled]);
   const lastEmittedValue = useRef<JSONContent | undefined>(value);
   useLayoutEffect(() => {

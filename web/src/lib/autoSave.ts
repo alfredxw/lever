@@ -39,16 +39,24 @@ function handleVisibilityChange() {
   if (document.visibilityState === "hidden") flushAllActive();
 }
 
-function handleBeforeUnload(event: BeforeUnloadEvent) {
-  flushAllActive();
-  for (const saver of activeSavers) {
-    if (saver.hasUnsavedWork()) {
-      event.preventDefault();
-      event.returnValue = "";
-      return;
-    }
-  }
+// The desktop updater asks the same guards before launching an installer.
+// A probe only checks state. Saving and teardown belong to actual unloads.
+export function guardUnsavedWork(shouldWarn: (unloading: boolean) => boolean) {
+  const check = (event: Event) => {
+    const unloading = event.type === "beforeunload";
+    if (!shouldWarn(unloading)) return;
+    event.preventDefault();
+    if (unloading) (event as BeforeUnloadEvent).returnValue = "";
+  };
+  window.addEventListener("beforeunload", check);
+  window.addEventListener("lever:check-unsaved", check);
+  return () => {
+    window.removeEventListener("beforeunload", check);
+    window.removeEventListener("lever:check-unsaved", check);
+  };
 }
+
+let removeUnloadGuard: (() => void) | undefined;
 
 function updateGlobalGuard(saver: GuardedSaver, active: boolean) {
   if (typeof window === "undefined") return;
@@ -59,11 +67,18 @@ function updateGlobalGuard(saver: GuardedSaver, active: boolean) {
   if (wasEmpty && !isEmpty) {
     window.addEventListener("blur", flushAllActive);
     document.addEventListener("visibilitychange", handleVisibilityChange);
-    window.addEventListener("beforeunload", handleBeforeUnload);
+    removeUnloadGuard = guardUnsavedWork((unloading) => {
+      if (unloading) flushAllActive();
+      for (const saver of activeSavers) {
+        if (saver.hasUnsavedWork()) return true;
+      }
+      return false;
+    });
   } else if (!wasEmpty && isEmpty) {
     window.removeEventListener("blur", flushAllActive);
     document.removeEventListener("visibilitychange", handleVisibilityChange);
-    window.removeEventListener("beforeunload", handleBeforeUnload);
+    removeUnloadGuard?.();
+    removeUnloadGuard = undefined;
   }
 }
 

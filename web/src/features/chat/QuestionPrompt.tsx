@@ -185,7 +185,9 @@ export function QuestionPrompt({
   const activeQuestion = progress.activeQuestion;
 
   const picker = useRef<HTMLInputElement>(null);
-  const uploads = useRef(new WeakMap<File, string>());
+  const uploads = useRef(
+    new WeakMap<File, { id?: string; pendingUploadId?: string }>(),
+  );
   const answerMutation = useMutation({
     onMutate: () => keepOpen?.(),
     mutationFn: async (value: Answer) => {
@@ -200,19 +202,20 @@ export function QuestionPrompt({
             throw new Error(t("attachments.countLimit"));
           const ids: string[] = [];
           for (const file of files) {
-            let id = uploads.current.get(file);
-            if (!id) {
-              id = (
+            const upload = uploads.current.get(file) ?? {};
+            if (!upload.id) {
+              uploads.current.set(file, upload);
+              upload.id = (
                 await uploadAttachmentFile({
                   file,
+                  retryState: upload,
                   client: host.client,
                   singleShotPath: base + "/attachments",
                   chunkedPath: base + "/attachment-uploads",
                 })
               ).id;
-              uploads.current.set(file, id);
             }
-            ids.push(id);
+            ids.push(upload.id);
           }
           pairs.push([q.id, ids]);
         }

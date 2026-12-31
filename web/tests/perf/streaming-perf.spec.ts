@@ -424,6 +424,7 @@ test("streaming responsiveness benchmark", async ({ page, browserName }) => {
     await button.click();
     const handle = await page.waitForFunction(
       ({ runId }) => {
+        if (document.querySelector(".tab-panel[data-holding]")) return false;
         const panels = Array.from(
           document.querySelectorAll<HTMLElement>(
             '.tab-panel[data-conversation][data-visible="true"]',

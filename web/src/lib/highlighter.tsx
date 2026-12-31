@@ -181,6 +181,41 @@ export async function loadHighlighter(
   return buildCodeHighlighter(shiki, lang);
 }
 
+const commonLanguages: readonly LoadedLang[] = [
+  "typescript",
+  "javascript",
+  "tsx",
+  "json",
+  "bash",
+  "go",
+  "python",
+  "css",
+  "html",
+  "markdown",
+  "yaml",
+  "diff",
+  "sql",
+];
+
+let commonPreloadIndex = 0;
+
+/**
+ * Loads the next unloaded common syntax grammar (at most one per call) so an
+ * idle scheduler can warm Shiki grammars across frames without blocking startup
+ * or causing code blocks to flash uncolored on first conversation switch.
+ * Returns true if more common languages remain to be warmed.
+ */
+export async function preloadNextCommonHighlighter(): Promise<boolean> {
+  while (commonPreloadIndex < commonLanguages.length) {
+    const lang = commonLanguages[commonPreloadIndex++];
+    if (!loadedLanguages.has(lang)) {
+      await highlighterFor(lang);
+      return commonPreloadIndex < commonLanguages.length;
+    }
+  }
+  return false;
+}
+
 // Offsets refer to the editable source, including newlines between token rows.
 export async function codeTokenStyles(code: string, language: string) {
   const lang = getLanguage(language);

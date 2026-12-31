@@ -2352,11 +2352,7 @@ const AgentClearedRow = memo(function AgentClearedRow({
           .join("\n")}
         onClick={() => onConversation(hostId, conversation)}
         {...(host.capabilities.online &&
-          conversationIntent(
-            conversation.chatId,
-            conversation.id,
-            host.client,
-          ))}
+          conversationIntent(conversation, host.client))}
         {...rowMenuHandlers((anchor) =>
           openMenu(anchor, {
             kind: "conversation",
@@ -2584,11 +2580,7 @@ const AgentActivityRow = memo(function AgentActivityRow({
         aria-current={selected ? "true" : undefined}
         aria-label={label}
         {...(host.capabilities.online &&
-          conversationIntent(
-            conversation.chatId,
-            conversation.id,
-            host.client,
-          ))}
+          conversationIntent(conversation, host.client))}
         title={[
           label,
           sourceLabel,
@@ -2984,10 +2976,11 @@ const AgentRow = memo(function AgentRow({
         onPointerEnter={(event) => {
           if (isDragging || event.pointerType === "touch") return;
           const row = event.currentTarget;
-          // Skimming across many remote agents should only warm the settled row.
+          // Skimming across many remote agents should only warm the settled row;
+          // local agents can warm sooner so clicks hit cache before mouseup.
           window.setTimeout(() => {
             if (row.matches(":hover")) onPreview?.();
-          }, 100);
+          }, node ? 100 : 30);
         }}
       >
         <AgentProfileAvatar name={name} onProfile={onProfile}>

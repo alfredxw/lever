@@ -10,6 +10,7 @@ import {
 import {
   clientApi,
   fetchLocalOverview,
+  getClientPeer,
   localQueryClient,
   syncOverviewRunItems,
 } from "@/api/client";
@@ -19,10 +20,10 @@ import type {
   ChatDelegations,
   ChatView,
   ComparisonResult,
+  Conversation,
   InheritedRuns,
   Overview,
   Run,
-  Session,
   SessionRuns,
   SessionView,
 } from "@/api/types.gen";
@@ -31,11 +32,57 @@ import {
   reconcileChatViewTailPage,
   reconcileSessionRunsTailPage,
 } from "@/api/sendCache";
+import { preferredMainChat } from "@/components/workbench/chatHistoryModel";
 import type { WorkspaceTab } from "@/components/workbench/useWorkspaces";
 import { TOPIC_PREVIEW_RUN_LIMIT } from "./topicPreview";
 
 export const initialHistoryPageSize = 12;
 export const historyPageSize = MaxHistoryPageSize;
+// Conversation histories are invalidated in real time by SSE/WebSocket events
+// (and globally on reconnect reset), so keep cached pages warm across switches.
+export const historyStaleTimeMs = 5 * 60_000;
+
+const legacySessionClients = new WeakSet<QueryClient>();
+const inflightLocalSessionViews = new WeakMap<
+  QueryClient,
+  Map<string, Promise<SessionView | undefined>>
+>();
+
+function getInflightLocalSessionMap(client: QueryClient) {
+  let map = inflightLocalSessionViews.get(client);
+  if (!map) {
+    map = new Map();
+    inflightLocalSessionViews.set(client, map);
+  }
+  return map;
+}
+
+function awaitWithSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason ?? new DOMException("Aborted", "AbortError"),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () =>
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 type HistoryCursor =
   | { before: number }
   | { after: number }
@@ -449,7 +496,7 @@ export function useSessionLiveRuns(
 export function chatDelegationsQuery(chatId: string) {
   return queryOptions({
     queryKey: ["delegations", chatId],
-    staleTime: 60_000,
+    staleTime: historyStaleTimeMs,
     queryFn: ({ client, signal }) =>
       clientApi<ChatDelegations>(
         client,
@@ -478,7 +525,7 @@ export function comparisonQuery(id: string) {
 export function chatQuery(chatId: string, anchor?: string) {
   return infiniteQueryOptions({
     queryKey: anchor ? ["chat", chatId, "around", anchor] : ["chat", chatId],
-    staleTime: 60_000,
+    staleTime: historyStaleTimeMs,
     initialPageParam: firstCursor(anchor),
     queryFn: async ({ client, pageParam, signal }) => {
       const requestedAt = Date.now();
@@ -514,7 +561,7 @@ export function agentTopicsQuery(agentId: string, anchor?: string) {
     queryKey: anchor
       ? ["agent-topics", agentId, "around", anchor]
       : ["agent-topics", agentId],
-    staleTime: 60_000,
+    staleTime: historyStaleTimeMs,
     initialPageParam: firstCursor(anchor),
     queryFn: async ({ client, pageParam, signal }) => {
       const requestedAt = Date.now();
@@ -550,22 +597,30 @@ export function agentTopicsQuery(agentId: string, anchor?: string) {
 export function sessionQuery(sessionId: string) {
   return queryOptions({
     queryKey: ["session", sessionId, "info"],
-    staleTime: 60_000,
-    queryFn: ({ client, signal }) =>
-      clientApi<SessionView>(
+    staleTime: historyStaleTimeMs,
+    queryFn: async ({ client, signal }) => {
+      if (!getClientPeer(client) && !legacySessionClients.has(client)) {
+        const inflight = inflightLocalSessionViews.get(client)?.get(sessionId);
+        if (inflight) {
+          const coalesced = await awaitWithSignal(inflight, signal);
+          if (coalesced) return coalesced;
+        }
+      }
+      return clientApi<SessionView>(
         client,
         `/sessions/${sessionId}?toolOutput=lazy&steps=lazy`,
         undefined,
         "GET",
         signal,
-      ),
+      );
+    },
   });
 }
 
 export function inheritedRunsQuery(sessionId: string) {
   return queryOptions({
     queryKey: ["session", sessionId, "inherited-runs"] as const,
-    staleTime: 60_000,
+    staleTime: historyStaleTimeMs,
     queryFn: ({ client, signal }) =>
       clientApi<InheritedRuns>(
         client,
@@ -612,18 +667,49 @@ export function sessionRunsQuery(
   const baseKey = ["session", sessionId, "runs", firstPageSize];
   return infiniteQueryOptions({
     queryKey: anchor ? [...baseKey, "around", anchor] : baseKey,
-    staleTime: 60_000,
+    staleTime: historyStaleTimeMs,
     initialPageParam: firstCursor(anchor),
     queryFn: async ({ client, pageParam, signal }) => {
       const requestedAt = Date.now();
-      const raw = await clientApi<SessionRuns>(
+      const isTail = "before" in pageParam && !pageParam.before;
+      const infoKey = sessionQuery(sessionId).queryKey;
+      // Only cold topic opens need the root. A background history refresh
+      // must never overwrite metadata updated by a newer session event.
+      const wantSession =
+        isTail &&
+        firstPageSize === initialHistoryPageSize &&
+        !getClientPeer(client) &&
+        !client.getQueryData(infoKey) &&
+        !legacySessionClients.has(client);
+      const params = historyParams(pageParam, firstPageSize);
+      const request = clientApi<SessionRuns>(
         client,
-        `/sessions/${sessionId}/runs?${historyParams(pageParam, firstPageSize)}`,
+        `/sessions/${sessionId}/runs?${params}${wantSession ? "&includeSession=1" : ""}`,
         undefined,
         "GET",
         signal,
       );
-      const isTail = "before" in pageParam && !pageParam.before;
+      const inflight = wantSession
+        ? getInflightLocalSessionMap(client)
+        : undefined;
+      const view =
+        inflight &&
+        request.then(
+          (page) => (signal.aborted ? undefined : page.sessionView),
+          () => undefined,
+        );
+      if (view) inflight?.set(sessionId, view);
+      let raw: SessionRuns;
+      try {
+        raw = await request;
+        signal.throwIfAborted();
+      } finally {
+        if (inflight && inflight.get(sessionId) === view)
+          inflight.delete(sessionId);
+      }
+      if (wantSession && !raw.sessionView && raw.runs?.length) {
+        legacySessionClients.add(client);
+      }
       const existing = isTail
         ? client.getQueryData<InfiniteData<SessionRuns>>(
             anchor ? [...baseKey, "around", anchor] : baseKey,
@@ -647,7 +733,7 @@ export const topicHistoryQuery = (id: string, anchor?: string) =>
 export function topicPreviewQuery(sessionId: string) {
   return queryOptions({
     queryKey: ["session", sessionId, "preview"],
-    staleTime: 60_000,
+    staleTime: historyStaleTimeMs,
     queryFn: ({ client, signal }) =>
       clientApi<SessionRuns>(
         client,
@@ -726,24 +812,29 @@ function seedSessionInfoFromPages(
   client: QueryClient,
   infoKey: readonly unknown[],
   sessionId: string,
-  pages: readonly {
-    sessions: readonly Session[];
-    runs: readonly Run[];
-    entries: readonly { sessionId?: string; runId?: string }[];
-  }[],
+  pages: readonly (ChatView | AgentTopicsView)[],
   updatedAt: number,
 ): boolean {
   for (const page of pages) {
     const session = page.sessions.find((s) => s.id === sessionId);
     if (!session || session.sourceRunId) continue;
+    // Topic cards always represent roots. Main Chat rows are individual turns,
+    // so only the oldest page can establish which one started the session.
+    if (session.kind === "main" && "chat" in page && page.hasMore) continue;
     const rootEntry = page.entries.find((e) => e.sessionId === sessionId);
-    const root = rootEntry?.runId
-      ? page.runs.find((r) => r.id === rootEntry.runId)
-      : page.runs.find((r) => r.sessionId === sessionId);
+    if (!rootEntry) continue;
+    const root = page.runs.find((r) => r.id === rootEntry.runId);
     if (!root) continue;
+    let info = session;
+    if (session.kind === "main" && !session.title?.trim()) {
+      const chat = "chat" in page
+        ? page.chat
+        : page.chats.find((item) => item.id === session.chatId);
+      if (chat?.title) info = { ...session, title: chat.title };
+    }
     client.setQueryData<SessionView>(
       infoKey,
-      { session, root },
+      { session: info, root },
       updatedAt > 0 ? { updatedAt } : undefined,
     );
     return true;
@@ -838,17 +929,23 @@ export function prefetchTopic(
   // Seed session info from already-loaded chat/agent-topics pages before
   // deciding whether /sessions/{id} needs a network round-trip.
   seedSessionInfoFromAnyCache(client, sessionId, chatId);
-  // Prefetch history BEFORE sessionInfo so peerTransport coalesces into 1 /runs RTT.
+  // Prefetch history BEFORE sessionInfo so local includeSession=1 and remote
+  // peerTransport both coalesce into 1 /runs RTT.
   const query = topicHistoryQuery(sessionId);
   if (shouldPrefetch(query.queryKey, client))
     void client.prefetchInfiniteQuery(query);
+  // The info query owns its cache write, cancellation and legacy fallback.
   const info = sessionQuery(sessionId);
-  if (shouldPrefetch(info.queryKey, client)) void client.prefetchQuery(info);
-  const cachedInfo = client.getQueryData<SessionView>(info.queryKey);
-  if (cachedInfo?.session.handoffFrom) {
+  const warmInherited = () => {
+    if (!client.getQueryData(info.queryKey)?.session.handoffFrom) return;
     const inherited = inheritedRunsQuery(sessionId);
     if (shouldPrefetch(inherited.queryKey, client))
       void client.prefetchQuery(inherited);
+  };
+  if (shouldPrefetch(info.queryKey, client)) {
+    void client.prefetchQuery(info).then(warmInherited);
+  } else {
+    warmInherited();
   }
   if (chatId) {
     const delegations = chatDelegationsQuery(chatId);
@@ -858,16 +955,31 @@ export function prefetchTopic(
 }
 
 export function conversationIntent(
-  chatId: string,
-  topicId?: string,
+  conversation: Pick<Conversation, "id" | "chatId" | "kind" | "agentId">,
   client: QueryClient = localQueryClient,
 ) {
+  const { id, chatId, kind, agentId } = conversation;
   const prefetch = () =>
-    topicId ? prefetchTopic(topicId, chatId, client) : prefetchChat(chatId, client);
+    id ? prefetchTopic(id, chatId, client) : prefetchChat(chatId, client);
+  const hoverDelayMs = getClientPeer(client) ? 100 : 30;
   return {
     onFocus: prefetch,
     onPointerDown(event: PointerEvent<HTMLElement>) {
-      if (event.button === 0) prefetch();
+      if (event.button !== 0) return;
+      prefetch();
+      // A local main-session preview also opens its companion Chat. Start
+      // both reads on press, without adding traffic on hover or remote hosts.
+      if (
+        kind !== "main" ||
+        client !== localQueryClient ||
+        getClientPeer(client) ||
+        !shouldPrefetch(chatQuery(chatId).queryKey, client)
+      )
+        return;
+      const overview = client.getQueryData<Overview>(["overview"]);
+      if (!overview) return;
+      const main = preferredMainChat(overview, agentId);
+      if (!main || main.id === chatId) prefetchChat(chatId, client);
     },
     onPointerEnter(event: PointerEvent<HTMLElement>) {
       if (event.pointerType === "touch") return;
@@ -875,7 +987,7 @@ export function conversationIntent(
       // Skimming many rows should only warm the one the pointer settles on.
       window.setTimeout(() => {
         if (row.matches(":hover")) prefetch();
-      }, 100);
+      }, hoverDelayMs);
     },
   };
 }

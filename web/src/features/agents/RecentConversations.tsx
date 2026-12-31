@@ -785,11 +785,7 @@ const RecentConversationRow = memo(function RecentConversationRow({
         {...rowMenuHandlers((anchor) => onMenu(anchor, target))}
         {...(host.capabilities.online &&
           target.kind === "conversation" &&
-          conversationIntent(
-            target.conversation.chatId,
-            target.conversation.id,
-            host.client,
-          ))}
+          conversationIntent(target.conversation, host.client))}
         onClick={() => onOpen(target)}
       >
         {detailed ? (

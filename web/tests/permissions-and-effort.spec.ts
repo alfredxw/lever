@@ -15,18 +15,20 @@ function context() {
   ) as {
     url: string;
     bin: string;
+    leverBinary: string;
     scope: string;
   };
 }
 
-async function startFreshServer(bin: string) {
+async function startFreshServer() {
+  const { bin, leverBinary } = context();
   const temp = mkdtempSync(join(tmpdir(), "lever-first-launch-"));
   const dataDir = join(temp, "data");
   const homeDir = join(temp, "home");
   mkdirSync(homeDir, { recursive: true });
   const ext = process.platform === "win32" ? ".exe" : "";
   const child = spawn(
-    join(bin, `lever${ext}`),
+    leverBinary,
     ["--data-dir", dataDir, "--listen", "127.0.0.1:0"],
     {
       env: {
@@ -90,8 +92,7 @@ test("first launch offers Auto vs YOLO, applies across runtimes, and can be adju
   page,
 }) => {
   test.setTimeout(90_000);
-  const { bin } = context();
-  const fresh = await startFreshServer(bin);
+  const fresh = await startFreshServer();
   try {
     const earlyProviderRequests: string[] = [];
     const trackProviderRequest = (req: { url(): string }) => {

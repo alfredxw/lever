@@ -12,6 +12,8 @@ export function isConversationTab(tab?: WorkspaceTab): tab is ConversationTab {
 }
 
 export function conversationRetentionKey(tab: WorkspaceTab): string {
+  if (tab.kind !== "chats" && tab.kind !== "chat") return tab.id;
+  let key = tab.id;
   if (tab.kind === "chats") {
     const scope =
       tab.chatMode === "all"
@@ -19,11 +21,9 @@ export function conversationRetentionKey(tab: WorkspaceTab): string {
         : tab.chatMode === "draft"
           ? "draft"
           : (tab.chatId || "all");
-    return tab.expandedTopicId
-      ? `${tab.id}:${scope}:topic:${tab.expandedTopicId}`
-      : `${tab.id}:${scope}`;
+    key = `${key}:${scope}`;
   }
-  return tab.id;
+  return tab.expandedTopicId ? `${key}:topic:${tab.expandedTopicId}` : key;
 }
 
 function isRetainableConversationTab(tab?: WorkspaceTab): tab is ConversationTab {

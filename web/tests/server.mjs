@@ -212,6 +212,7 @@ child.stdout.on("data", (buffer) => {
         JSON.stringify({
           url: match[1],
           bin,
+          leverBinary,
           scope,
           skill,
           skillRepo,

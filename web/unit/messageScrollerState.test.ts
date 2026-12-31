@@ -313,3 +313,18 @@ test("reconcileVirtualizerLayout ignores 0-height hidden rows without corrupting
   assert.deepEqual(resized, []);
   assert.equal(instance.itemSizeCache.get("r1"), 400);
 });
+
+test("reconcileVirtualizerLayout reports every stale row to the virtualizer for scroll anchoring", () => {
+  const { container, instance, nodes, resized } = createFakeVirtualizer([
+    { key: "r1", cachedSize: 300, domHeight: 300 },
+    { key: "r2", cachedSize: 200, domHeight: 420 },
+    { key: "r3", cachedSize: 200, domHeight: 510 },
+  ]);
+
+  assert.equal(reconcileVirtualizerLayout(container, instance), true);
+  assert.deepEqual(resized, [{ index: 1, size: 420 }, { index: 2, size: 510 }]);
+  assert.equal(instance.itemSizeCache.get("r2"), 420);
+  assert.equal(instance.itemSizeCache.get("r3"), 510);
+  assert.equal(nodes[2].style.top, "800px");
+  assert.equal(reconcileVirtualizerLayout(container, instance), false);
+});

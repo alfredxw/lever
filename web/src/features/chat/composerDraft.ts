@@ -276,7 +276,7 @@ export function hasInput(draft: Draft) {
   return !!(text.trim() || hasReference);
 }
 
-function sameDraftInput(a: Draft, b: Draft) {
+export function sameDraftInput(a: Draft, b: Draft) {
   if (a === b) return true;
   if (
     a.files !== b.files &&
@@ -794,6 +794,24 @@ export function saveComposerDraft(key: string, draft: Draft) {
   draftEvents.dispatchEvent(new Event(key));
 }
 
+// A second window may edit the draft or the new Chat while the POST is in
+// flight. Move the follow-up only if the destination is still free.
+export function finishFirstSendDraft(
+  fromKey: string,
+  toKey: string,
+  sent: Draft,
+  cleared: Draft,
+) {
+  const raw = getStoredRaw(storageKey(fromKey));
+  const current = raw ? readDraft(fromKey, raw, null) : null;
+  const followUp = current && !sameDraftInput(sent, current) && hasInput(current);
+  const occupied = hasStoredComposerInput(toKey);
+  if (!occupied) saveComposerDraft(toKey, followUp ? current : cleared);
+  if (!followUp || !occupied) {
+    saveComposerDraft(fromKey, { ...cleared, sessionSelection: undefined });
+  }
+}
+
 export function clearComposerDraft(key: string) {
   const raw = getStoredRaw(storageKey(key));
   const current = raw ? readDraft(key, raw, null) : null;
@@ -966,16 +984,20 @@ export function useComposerDraft(key: string, defaultToMain = false) {
     [key, raw, defaultTopic],
   );
 
+  function currentDraft() {
+    // Enter can flush the editor before React has rendered the final keystroke.
+    const latest = getSnapshot();
+    return latest === raw ? draft : readDraft(key, latest, undefined, defaultTopic);
+  }
+
   function updateDraft(change: Draft | ((current: Draft) => Draft)) {
     // An upload or send can finish after the original composer has unmounted.
-    const latest = getSnapshot();
-    const current =
-      latest === raw ? draft : readDraft(key, latest, undefined, defaultTopic);
+    const current = currentDraft();
     const next = typeof change === "function" ? change(current) : change;
     if (next !== current) saveComposerDraft(key, next);
   }
 
-  return [draft, updateDraft] as const;
+  return [draft, updateDraft, currentDraft] as const;
 }
 
 function subscribeDraftKeys(notify: () => void) {

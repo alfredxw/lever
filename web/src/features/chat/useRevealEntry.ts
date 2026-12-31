@@ -56,18 +56,34 @@ export function useRevealEntry(
         });
       };
       const element = panel.current;
-      if (element && messageId && focusEntry === false && !highlight) {
+      if (
+        element &&
+        messageId &&
+        (focusEntry === false || focusEntry === "expand") &&
+        !highlight
+      ) {
         const selector = `[data-message-id="${CSS.escape(messageId)}"]`;
         const existing = element.querySelector<HTMLElement>(selector);
         const viewport = scroller.current?.getViewport();
         if (existing && viewport) {
-          const entryRect = existing.getBoundingClientRect();
+          const expand =
+            focusEntry === "expand"
+              ? existing.querySelector<HTMLElement>(".topic-expand")
+              : null;
+          const entryRect = (expand ?? existing).getBoundingClientRect();
           const viewportRect = viewport.getBoundingClientRect();
+          const dockTop = expand
+            ? element
+                .querySelector(".chat-composer-wrap")
+                ?.getBoundingClientRect().top
+            : undefined;
           if (
+            (focusEntry !== "expand" || expand) &&
             entryRect.height > 0 &&
             entryRect.top >= viewportRect.top - 4 &&
-            entryRect.bottom <= viewportRect.bottom + 4
+            entryRect.bottom <= (dockTop ?? viewportRect.bottom) + 4
           ) {
+            expand?.focus({ preventScroll: true });
             complete();
             return;
           }

@@ -61,6 +61,7 @@ const scrollKeys = new Set([
 
 let lastMeasuredViewportRect: { width: number; height: number } | undefined;
 let lastFloatingDockHeight = 0;
+const lastFloatingDockHeightByKind = new Map<string, number>();
 let lastManualScrollAt = 0;
 
 export function getLastManualScrollAt() {
@@ -241,53 +242,62 @@ export function MessageScrollerItem({
 export function useFloatingDockHeight<T extends HTMLElement = HTMLElement>(
   measureKey?: unknown,
   syncSeq?: number | string,
+  dockKind = "default",
+  freezeWhileLoading = false,
 ) {
   const historyStore = React.useContext(HistoryContext);
   const nodeRef = React.useRef<T | null>(null);
   const [node, setNodeState] = React.useState<T | null>(null);
-  const [height, setHeight] = React.useState(() => lastFloatingDockHeight);
+  const [height, setHeight] = React.useState(
+    () => lastFloatingDockHeightByKind.get(dockKind) ?? lastFloatingDockHeight,
+  );
   const lastSyncSeqRef = React.useRef(syncSeq);
   const setNode = React.useCallback((el: T | null) => {
     nodeRef.current = el;
     setNodeState((prev) => (prev === el ? prev : el));
   }, []);
-  const applyHeight = React.useCallback((raw: number) => {
-    // Ignore 0-height reports from content-visibility: hidden panels so
-    // retained tabs keep their bottomInset intact while inactive.
-    if (raw <= 0) return;
-    const next = Math.ceil(raw);
-    lastFloatingDockHeight = next;
-    setHeight((prev) => (prev === next ? prev : next));
-  }, []);
+  const applyHeight = React.useCallback(
+    (raw: number) => {
+      // Ignore 0-height reports from content-visibility: hidden panels so
+      // retained tabs keep their bottomInset intact while inactive.
+      if (raw <= 0) return;
+      const next = Math.ceil(raw);
+      const knownForKind = lastFloatingDockHeightByKind.get(dockKind) ?? 0;
+      // While the conversation is still loading and ProseMirror hasn't mounted
+      // its editor body yet, do not shrink below this dock kind's known steady
+      // height (avoids a 43px shrink->grow jump on Frame 1 of cold Chats).
+      if (freezeWhileLoading && knownForKind > 0 && next < knownForKind) {
+        return;
+      }
+      lastFloatingDockHeight = next;
+      lastFloatingDockHeightByKind.set(dockKind, next);
+      setHeight((prev) => (prev === next ? prev : next));
+    },
+    [dockKind, freezeWhileLoading],
+  );
   React.useLayoutEffect(() => {
-    const current = nodeRef.current;
-    if (!current) {
+    // Wait for the ref update so the editor is mounted. A restored draft can
+    // be taller than the last dock of this kind, even with a warm query cache.
+    if (node !== nodeRef.current) return;
+    if (!node) {
       setHeight((prev) => (prev === 0 ? prev : 0));
       return;
     }
-    if (typeof ResizeObserver === "undefined") {
-      applyHeight(current.getBoundingClientRect().height);
-      return;
+    if (!freezeWhileLoading && !node.closest('[data-visible="false"], [inert]')) {
+      applyHeight(node.getBoundingClientRect().height);
     }
-    // Seed from the first real layout once; subsequent mounts reuse the cached
-    // dock height and let ResizeObserver reconcile differences without forcing
-    // a synchronous double-layout pass on cold conversation switches.
-    if (lastFloatingDockHeight === 0) {
-      applyHeight(current.getBoundingClientRect().height);
-    } else {
-      setHeight((prev) => (prev > 0 ? prev : lastFloatingDockHeight));
-    }
+    if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
       const blockSize = entry.borderBoxSize?.[0]?.blockSize;
       applyHeight(blockSize ?? entry.contentRect.height);
     });
-    observer.observe(current, { box: "border-box" });
+    observer.observe(node, { box: "border-box" });
     return () => observer.disconnect();
-  }, [node, measureKey, applyHeight]);
-  // Passively re-measure the dock after a retained panel becomes visible again
-  // in case ResizeObserver skipped a callback across content-visibility: hidden.
+  }, [node, measureKey, freezeWhileLoading, applyHeight]);
+  // A retained draft can be much taller than the last active composer. Keep
+  // its own measured height until its ResizeObserver or this check updates it.
   React.useEffect(() => {
     if (!historyStore) return;
     let wasActive = Boolean(historyStore.getSnapshot().active);
@@ -446,6 +456,7 @@ export function MessageTimeline<Item>({
   } | null>(null);
   const preparedRevealRef = React.useRef<string | null>(null);
   const realignFrame = React.useRef<number | null>(null);
+  const endCheckFrame = React.useRef<number | null>(null);
   const reconcileFrameRef = React.useRef<number | null>(null);
   const reconcileKeepAtEndRef = React.useRef(false);
   const reconcileOnlyAtEndRef = React.useRef(false);
@@ -588,6 +599,10 @@ export function MessageTimeline<Item>({
       const element = viewport.current;
       lastWrittenScrollTop.current = element?.scrollTop ?? null;
       if (activeRef.current && element && element.clientHeight) {
+        lastScrollMetricsRef.current = {
+          top: element.scrollTop,
+          height: element.scrollHeight,
+        };
         const end =
           element.scrollHeight - element.clientHeight - element.scrollTop <= 2;
         atEndRef.current = end;
@@ -609,14 +624,25 @@ export function MessageTimeline<Item>({
       realignFrame.current = null;
     }
   }, []);
+  const cancelEndCheck = React.useCallback(() => {
+    if (endCheckFrame.current !== null) {
+      cancelAnimationFrame(endCheckFrame.current);
+      endCheckFrame.current = null;
+    }
+  }, []);
   const markManualInteraction = React.useCallback(() => {
     noteManualScroll();
+    // A wheel event can precede both the first paint and its scroll event.
+    // An outstanding end correction must not undo that gesture.
+    cancelEndCheck();
+    listRef.current?.cancelScroll();
+    if (listRef.current?.options.overscan === 0) setOverscan(1);
     programmaticPositionRef.current = false;
     rememberProgrammaticRef.current = false;
     stickingToEndRef.current = false;
     lastWrittenScrollTop.current = null;
     clearPendingReveal();
-  }, [clearPendingReveal]);
+  }, [cancelEndCheck, clearPendingReveal]);
   const scheduleRealign = React.useCallback(() => {
     if (realignFrame.current !== null) return;
     realignFrame.current = requestAnimationFrame(() => {
@@ -744,7 +770,20 @@ export function MessageTimeline<Item>({
     }
     return estimatedHeight;
   }, []);
-  const [overscan, setOverscan] = React.useState(1);
+  // When the last turn alone fills more than a screen, parsing another
+  // Markdown reply above it can double the work before the first paint.
+  // Keep the normal buffer for saved positions, jumps and smaller replies.
+  const [overscan, setOverscan] = React.useState(() =>
+    !initial &&
+    !historyAnchor &&
+    !onLoadNewer &&
+    items.length > 3 &&
+    lastMeasuredViewportRect &&
+    estimateSize(items.length - 1) >=
+      lastMeasuredViewportRect.height + estimatedHeight
+      ? 0
+      : 1,
+  );
   React.useEffect(() => {
     if (!active || overscan >= 2 || items.length <= 3) return;
     const win = window as Window & {
@@ -1013,18 +1052,28 @@ export function MessageTimeline<Item>({
 
   React.useLayoutEffect(() => {
     if (!active) {
-      // Preserve unfinished reading position before leaving this panel so
-      // reopening returns to the exact paragraph the user stopped at.
+      // Preserve unfinished reading position before leaving this panel using
+      // cached JS scroll metrics (never DOM clientHeight/scrollHeight reads,
+      // which would force a synchronous layout of the newly visible incoming
+      // panel right after React toggles content-visibility).
       if (
         wasActiveRef.current &&
         !atEndRef.current &&
         !stickingToEndRef.current &&
         (!programmaticPositionRef.current || rememberProgrammaticRef.current)
       ) {
-        const el = viewport.current;
-        if (el && el.clientHeight > 0) {
-          const end = el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
-          recordScrollPositionRef.current(el.scrollTop, end, true);
+        const clientHeight =
+          list.scrollRect?.height ?? lastViewportRectRef.current?.height ?? 0;
+        const top =
+          lastObservedScrollTopRef.current ??
+          lastWrittenScrollTop.current ??
+          list.scrollOffset ??
+          lastScrollMetricsRef.current?.top;
+        const totalHeight =
+          lastScrollMetricsRef.current?.height ?? list.getTotalSize();
+        if (top !== null && top !== undefined && clientHeight > 0) {
+          const end = totalHeight - clientHeight - top <= 2;
+          recordScrollPositionRef.current(top, end, true);
         }
       }
       wasActiveRef.current = false;
@@ -1112,35 +1161,111 @@ export function MessageTimeline<Item>({
         positions?.delete(historyId);
         saved = undefined;
       }
-      // Passive post-layout safety net: on initial mount (where useVirtualizer
-      // already scrolled to initialOffset and anchorTo="end" pins through
-      // ResizeObserver) or when unhiding an unchanged panel, verify bottom
-      // alignment on the next frame without forcing a second layout in commit.
+      if (
+        initialMountAtEnd &&
+        !saved &&
+        !pendingReveal.current &&
+        !preparedRevealRef.current
+      ) {
+        // Measure the initially mounted rows and real viewport height in
+        // ONE batched layout pass before Frame 1 paints, then write scrollTop
+        // directly from the reconciled JS totalSize instead of calling
+        // scrollToEndNow (which forces a second synchronous layout via
+        // _elementMaxScrollOffset).
+        const el = viewport.current;
+        const container = el?.firstElementChild;
+        if (
+          el &&
+          container instanceof HTMLElement &&
+          !el.closest('[data-visible="false"], [inert]')
+        ) {
+          const width = Math.round(el.clientWidth);
+          const height = Math.ceil(el.clientHeight);
+          if (height > 0) {
+            const rect = { width, height };
+            const rectChanged =
+              !list.scrollRect ||
+              list.scrollRect.width !== rect.width ||
+              list.scrollRect.height !== rect.height;
+            lastViewportRectRef.current = rect;
+            lastMeasuredViewportRect = rect;
+            if (rectChanged) {
+              list.scrollRect = rect;
+            }
+            reconcileVirtualizerLayout(container, list);
+            // The estimate can include folded content. Fill the viewport now
+            // if the real tail is shorter, before uncovering the new panel.
+            if (
+              list.options.overscan === 0 &&
+              (list.measurementsCache[itemsRef.current.length - 1]?.size ?? 0) <
+                height + estimatedHeight
+            ) {
+              setOverscan(1);
+            }
+            const totalSize = list.getTotalSize();
+            const targetTop = Math.max(0, totalSize - height);
+            el.scrollTop = targetTop;
+            list.scrollOffset = targetTop;
+            lastWrittenScrollTop.current = targetTop;
+            lastScrollMetricsRef.current = { top: targetTop, height: totalSize };
+            atEndRef.current = true;
+            stickingToEndRef.current = false;
+          }
+        }
+      } else if (
+        reactivating &&
+        leftOnProgrammaticJump &&
+        !saved &&
+        !windowRef.current.hasNewer
+      ) {
+        programmaticPositionRef.current = false;
+        rememberProgrammaticRef.current = false;
+        lastWrittenScrollTop.current = null;
+        scrollToEndNow("instant");
+      }
+      // A draft can resize just before deactivation cancels the pending scroll.
+      // Repair a missed end adjustment before paint, without measuring warm
+      // panels that already match their cached viewport.
+      if (
+        reactivating &&
+        !initialMountAtEnd &&
+        !saved &&
+        atEndRef.current &&
+        !leftOnProgrammaticJump &&
+        !pendingReveal.current &&
+        !preparedRevealRef.current &&
+        !windowRef.current.hasNewer &&
+        list.scrollRect?.height &&
+        list.getTotalSize() - list.scrollRect.height - (list.scrollOffset ?? 0) > 2
+      ) {
+        scrollToEndNow("instant");
+      }
+      // Passive post-layout safety net in case async media/fonts or a hidden
+      // resize altered row heights.
       if (
         (initialMountAtEnd || reactivating) &&
         !saved &&
         (atEndRef.current || leftOnProgrammaticJump) &&
         !windowRef.current.hasNewer
       ) {
-        const frameId = requestAnimationFrame(() => {
+        endCheckFrame.current = requestAnimationFrame(() => {
+          endCheckFrame.current = null;
           const el = viewport.current;
           if (!activeRef.current || !el || el.clientHeight <= 0) {
             return;
           }
-          reconcileMountedRows(true);
           if (
-            (!atEndRef.current && !leftOnProgrammaticJump) ||
+            !atEndRef.current ||
             pendingReveal.current ||
             preparedRevealRef.current
           ) {
             return;
           }
-          if (leftOnProgrammaticJump) {
-            programmaticPositionRef.current = false;
-            rememberProgrammaticRef.current = false;
-            lastWrittenScrollTop.current = null;
-          }
-          if (el.scrollHeight - el.clientHeight - el.scrollTop > 2) {
+          const changed = reconcileMountedRows(true);
+          if (
+            changed ||
+            el.scrollHeight - el.clientHeight - el.scrollTop > 2
+          ) {
             scrollToEndNowRef.current("instant");
           } else {
             stickingToEndRef.current = false;
@@ -1150,7 +1275,7 @@ export function MessageTimeline<Item>({
             };
           }
         });
-        return () => cancelAnimationFrame(frameId);
+        return cancelEndCheck;
       }
       if (reactivating) {
         scheduleReconcileMountedRows(
@@ -1196,6 +1321,7 @@ export function MessageTimeline<Item>({
       setResumedSaved(true);
       scheduleReconcileMountedRows(false);
     } else {
+      reconcileMountedRows(true);
       scrollToEndNow("instant");
       scheduleReconcileMountedRows(true);
     }
@@ -1206,6 +1332,7 @@ export function MessageTimeline<Item>({
     list,
     itemIndex,
     clearPendingReveal,
+    cancelEndCheck,
     cancelReconcileMountedRows,
     reconcileMountedRows,
     scheduleReconcileMountedRows,
@@ -1368,6 +1495,11 @@ export function MessageTimeline<Item>({
     const node = viewport.current;
     const delta = bottomInset - prev;
     const cachedHeight = list.scrollRect?.height ?? 0;
+    const knownScrollTop = Math.max(
+      list.scrollOffset ?? 0,
+      lastWrittenScrollTop.current ?? 0,
+      lastObservedScrollTopRef.current ?? 0,
+    );
     const wasAtEnd =
       atEndRef.current &&
       (stickingToEndRef.current ||
@@ -1376,7 +1508,7 @@ export function MessageTimeline<Item>({
           ? list.getTotalSize() -
               Math.max(0, delta) -
               cachedHeight -
-              (list.scrollOffset ?? 0) <=
+              knownScrollTop <=
             6
           : node.clientHeight <= 0 ||
             node.scrollHeight -
@@ -1391,7 +1523,7 @@ export function MessageTimeline<Item>({
       if (clientHeight > 0) {
         const scrollHeight =
           cachedHeight > 0 ? list.getTotalSize() : node.scrollHeight;
-        const end = scrollHeight - clientHeight - node.scrollTop <= 2;
+        const end = scrollHeight - clientHeight - knownScrollTop <= 2;
         atEndRef.current = end;
         setAtEnd(end);
       }

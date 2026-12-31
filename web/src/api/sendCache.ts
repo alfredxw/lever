@@ -13,7 +13,7 @@ import type {
   SessionView,
   TimelineEntry,
 } from "./types.gen";
-import { mergeRunSnapshot } from "./runProgress.ts";
+import { mergeRunSnapshot, patchCachedOverview } from "./runProgress.ts";
 
 export const OPTIMISTIC_RUN_PREFIX = "optimistic:";
 
@@ -720,6 +720,34 @@ export function seedOptimisticSteerInCaches(
       };
     },
   );
+}
+
+// Only the steer target is speculative. A failed request must leave newer
+// messages, approvals and server-confirmed queue transitions intact.
+export function promoteQueuedSteer(
+  queryClient: QueryClient,
+  run: Run,
+  targetId: string,
+) {
+  function replaceTarget(expected: string | undefined, next: string | undefined) {
+    return patchCachedOverview(queryClient, (old) => {
+      const index = old.runs.findIndex((item) => item.id === run.id);
+      const current = old.runs[index];
+      if (
+        current?.status !== "queued" ||
+        current.steerRunId !== expected ||
+        current.delivery !== run.delivery
+      ) {
+        return;
+      }
+      const runs = old.runs.slice();
+      runs[index] = { ...current, steerRunId: next };
+      markLiveRunWrite(run.id);
+      return { ...old, runs };
+    });
+  }
+  if (!replaceTarget(run.steerRunId, targetId)) return;
+  return () => replaceTarget(targetId, run.steerRunId);
 }
 
 export const ACTIVE_STATUSES = new Set([

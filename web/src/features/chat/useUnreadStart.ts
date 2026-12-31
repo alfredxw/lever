@@ -72,6 +72,12 @@ export function useUnreadStart({
     }
     const pending = pendingRef.current;
     if (!pending || !ready || !data || latestCursor === undefined) return;
+    if (
+      pending.scrolledId &&
+      !runs.some((run) => run.id === pending.scrolledId)
+    ) {
+      pending.scrolledId = undefined;
+    }
 
     const { run: target, matched } = pickFirstUnreadRun(
       runs,
@@ -109,6 +115,7 @@ export function useUnreadStart({
     if (needsEarlierPage) {
       if (!isFetching) {
         pending.pagesFetched += 1;
+        pending.scrolledId = undefined;
         void fetchNextPage({ cancelRefetch: false });
       }
       return;

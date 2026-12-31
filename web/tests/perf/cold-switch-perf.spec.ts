@@ -186,6 +186,7 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
   const { url, scope } = fixtureContext();
   const throttle = Number(process.env.PERF_CPU_THROTTLE ?? 1);
   const apiDelayMs = Number(process.env.PERF_API_DELAY_MS ?? 12);
+  const legacySession = process.env.PERF_LEGACY_SESSION === "1";
 
   await page.addInitScript(instrumentColdPerf);
 
@@ -278,7 +279,7 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
     crossAgentChats.push({ agentId: agents[a].id, chatId: id, sessionId: `${id}-main` });
   }
 
-  const overview: Overview = {
+  const overview = {
     cursor: 100,
     agents,
     chats,
@@ -290,7 +291,7 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
     deviceId: "fixture",
     deviceName: "fixture",
     platform: process.platform,
-  };
+  } satisfies Partial<Overview>;
 
   const buildRuns = (chatId: string, sessionId: string, agentId: string, first: number, before: number): Run[] =>
     Array.from({ length: before - first }, (_, idx) => {
@@ -372,6 +373,23 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
     await delay();
     return route.fulfill({ json: { outgoing: {}, sources: {} } });
   });
+  function sessionView(conv: (typeof conversations)[number]): SessionView {
+    const agent = agents.find((a) => a.id === conv.agentId) ?? agents[0];
+    const session: Session = {
+      id: conv.id,
+      agentId: agent.id,
+      chatId: conv.chatId,
+      kind: conv.kind,
+      title: conv.title,
+      nativeId: "",
+      roots: agent.profile.roots,
+      primaryRootId: agent.profile.primaryRootId,
+      selection,
+      createdAt: timestamp,
+    };
+    const root = buildRuns(conv.chatId, conv.id, agent.id, 1, 2)[0];
+    return { session, root };
+  }
   await page.route(/\/api\/sessions\/[^/]+\/runs/, async (route) => {
     const u = new URL(route.request().url());
     const parts = u.pathname.split("/");
@@ -384,6 +402,11 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
     const first = Math.max(1, before - limit);
     const runs = buildRuns(conv.chatId, sid, conv.agentId, first, before);
     const payload: SessionRuns = {
+      // Mirror the local API, including the true root outside this page.
+      sessionView:
+        !legacySession && u.searchParams.get("includeSession") === "1"
+          ? sessionView(conv)
+          : undefined,
       runs,
       requests: [],
       cursor: 100,
@@ -397,22 +420,7 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
     const conv = conversations.find((c) => c.id === sid);
     if (!conv) return route.fallback();
     await delay();
-    const agent = agents.find((a) => a.id === conv.agentId) ?? agents[0];
-    const session: Session = {
-      id: sid,
-      agentId: agent.id,
-      chatId: conv.chatId,
-      kind: conv.kind,
-      title: conv.title,
-      nativeId: "",
-      roots: agent.profile.roots,
-      primaryRootId: agent.profile.primaryRootId,
-      selection,
-      createdAt: timestamp,
-    };
-    const root = buildRuns(conv.chatId, sid, agent.id, 1, 2)[0];
-    const payload: SessionView = { session, root };
-    return route.fulfill({ json: payload });
+    return route.fulfill({ json: sessionView(conv) });
   });
   await page.route("**/api/agents/*/topics*", async (route) => {
     await delay();
@@ -469,7 +477,8 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
   const row = (sessionId: string) =>
     sidebar.locator(`button[data-session-id="${sessionId}"]`);
 
-  // Measure click -> target latest run painted in viewport + next paint frame
+  // A main session opens in both Chat and the side pane. Count it only when
+  // the latest reply is visible in both. A standalone topic only changes one.
   const switchSession = async (
     sessionId: string,
     latestRunId: string,
@@ -507,12 +516,15 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
       await page.mouse.click(cx, cy);
     }
     const handle = await page.waitForFunction(
-      ({ runId }) => {
+      ({ runId, expectedPanes }) => {
+        // A mounted destination can still be covered by the previous panel.
+        if (document.querySelector(".tab-panel[data-holding]")) return false;
         const panels = Array.from(
           document.querySelectorAll<HTMLElement>(
             '.tab-panel[data-conversation][data-visible="true"]',
           ),
         );
+        let ready = 0;
         for (const panel of panels) {
           const run = panel.querySelector(`[data-run-id="${runId}"]`);
           const scroller = panel.querySelector(".chat-scroll");
@@ -521,11 +533,12 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
           const a = run.getBoundingClientRect();
           const b = scroller.getBoundingClientRect();
           if (a.height === 0 || a.bottom <= b.top || a.top >= b.bottom) continue;
-          return performance.now() - window.__coldPerf.actionAt;
+          if (++ready === expectedPanes)
+            return performance.now() - window.__coldPerf.actionAt;
         }
         return false;
       },
-      { runId: latestRunId },
+      { runId: latestRunId, expectedPanes: sessionId.endsWith("-main") ? 2 : 1 },
       { polling: "raf", timeout: 30_000 },
     );
     const ms = (await handle.jsonValue()) as number;
@@ -677,6 +690,7 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
   const report = {
     throttle,
     apiDelayMs,
+    legacySession,
     coldSameAgent: {
       latency: stats(coldSameAgent),
       samples: coldSameAgent.map((v) => Math.round(v)),

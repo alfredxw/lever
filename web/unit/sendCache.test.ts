@@ -13,6 +13,7 @@ import {
   markLiveSessionWrite,
   mergeTopicRuns,
   optimisticRunId,
+  promoteQueuedSteer,
   reconcileAgentTopicsTailPage,
   reconcileChatViewTailPage,
   reconcileOverviewSnapshot,
@@ -104,6 +105,45 @@ function makeChatHistory(): InfiniteData<ChatView> {
     pageParams: [{ before: 0 }],
   };
 }
+
+test("steer rollback only reverts the speculative target and respects server confirmation", () => {
+  const client = createQueryClient();
+  const queued = makeRun({ status: "queued", delivery: "queue" });
+  const key = ["overview"];
+  client.setQueryData(key, { runs: [queued], requests: [], cursor: 10 });
+  const rollback = promoteQueuedSteer(client, queued, "active");
+  assert.ok(rollback);
+  assert.equal(client.getQueryData<Overview>(key)?.runs[0].steerRunId, "active");
+  const newer = {
+    runs: [{ ...queued, steerRunId: "active", input: "edited" }, makeRun({ id: "other" })],
+    requests: [{ id: "approval" }],
+    cursor: 15,
+  };
+  client.setQueryData(key, newer, { updatedAt: 200 });
+  void client.invalidateQueries({ queryKey: key, refetchType: "none" });
+  rollback();
+  assert.deepEqual(client.getQueryData(key), {
+    ...newer,
+    runs: [{ ...newer.runs[0], steerRunId: undefined }, newer.runs[1]],
+  });
+  assert.equal(client.getQueryState(key)?.isInvalidated, true);
+  assert.equal(client.getQueryState(key)?.dataUpdatedAt, 200);
+
+  for (const next of [
+    [],
+    [{ ...queued, status: "steering", steerRunId: "active" }],
+    [{ ...queued, delivery: "steer", steerRunId: "active" }],
+    [{ ...queued, steerRunId: "other" }],
+  ]) {
+    client.setQueryData(key, { ...newer, runs: [queued] });
+    const undo = promoteQueuedSteer(client, queued, "active");
+    assert.ok(undo);
+    const confirmed = client.setQueryData(key, { ...newer, runs: next });
+    undo();
+    assert.equal(client.getQueryData(key), confirmed);
+  }
+  client.clear();
+});
 
 test("appendRunToChatHistory inserts a newly created topic at the live tail and dedupes repeats", () => {
   const history = makeChatHistory();

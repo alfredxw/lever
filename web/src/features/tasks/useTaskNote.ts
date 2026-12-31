@@ -3,6 +3,7 @@ import type { Node as ProseMirrorNode, Schema } from "@tiptap/pm/model";
 import { Transform } from "@tiptap/pm/transform";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { guardUnsavedWork } from "@/lib/autoSave";
 import { registerNoteDraftLifecycle } from "@/api/noteDraftLifecycle";
 import { APIError, clientApi, localQueryClient } from "@/api/client";
 import type {
@@ -1214,21 +1215,19 @@ export function useUnsavedTaskWarning() {
     const hide = () => {
       if (document.visibilityState === "hidden") flush();
     };
-    const warn = (event: BeforeUnloadEvent) => {
-      if (dirtyClients.size === 0) return;
-      flush();
-      event.preventDefault();
-      event.returnValue = "";
-    };
+    const removeGuard = guardUnsavedWork((unloading) => {
+      if (dirtyClients.size === 0) return false;
+      if (unloading) flush();
+      return true;
+    });
     window.addEventListener("blur", flush);
     window.addEventListener("online", flush);
     document.addEventListener("visibilitychange", hide);
-    window.addEventListener("beforeunload", warn);
     return () => {
       window.removeEventListener("blur", flush);
       window.removeEventListener("online", flush);
       document.removeEventListener("visibilitychange", hide);
-      window.removeEventListener("beforeunload", warn);
+      removeGuard();
     };
   }, []);
 }

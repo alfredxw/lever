@@ -8,6 +8,7 @@ import {
   returnTopicReply,
   clearSubmission,
   conversationDraftKey,
+  finishFirstSendDraft,
   formatDraftPreview,
   getComposerDraftActivitySnapshot,
   hasStoredComposerInput,
@@ -63,6 +64,28 @@ function emptyDraft(overrides: Partial<Draft> = {}): Draft {
 beforeEach(() => {
   storage.clear();
   syncAllComposerDrafts();
+});
+
+test("first-send confirmation carries a newer draft to the new Chat", () => {
+  const sent = emptyDraft({ content: textPrompt("first") });
+  saveComposerDraft("draft:a", emptyDraft({ content: textPrompt("next") }));
+  finishFirstSendDraft("draft:a", "chat", sent, emptyDraft());
+  assert.equal(readComposerDraftSummary("draft:a"), null);
+  assert.equal(readComposerDraftSummary("chat")?.text, "next");
+});
+
+test("first-send confirmation does not overwrite another Chat draft", () => {
+  const sent = emptyDraft({ content: textPrompt("first") });
+  saveComposerDraft("draft:a", sent);
+  saveComposerDraft("chat", emptyDraft({ content: textPrompt("other") }));
+  finishFirstSendDraft("draft:a", "chat", sent, emptyDraft());
+  assert.equal(readComposerDraftSummary("draft:a"), null);
+  assert.equal(readComposerDraftSummary("chat")?.text, "other");
+
+  saveComposerDraft("draft:a", emptyDraft({ content: textPrompt("next") }));
+  finishFirstSendDraft("draft:a", "chat", sent, emptyDraft());
+  assert.equal(readComposerDraftSummary("draft:a")?.text, "next");
+  assert.equal(readComposerDraftSummary("chat")?.text, "other");
 });
 
 test("legacy drafts move only to an unambiguous device without replacing newer input", () => {

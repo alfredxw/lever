@@ -581,6 +581,104 @@ test("preparePeerOverview wires remote projects, preserves runs/requests on dire
   qc.clear();
 });
 
+test("delayed peer overviews cannot clear a newer turn or approval, but a restored host can reset its cursor", async () => {
+  const client = new QueryClient();
+  const peer = { nodeId: sampleNode.nodeId, node: sampleNode, spaceId: "" };
+  const live = {
+    cursor: 42,
+    syncCursor: { epoch: "current", sequence: 42 },
+    runs: [{ id: "r1", status: "running", items: [{ id: "i", text: "partial" }] }],
+    requests: [{ id: "p1", status: "pending" }],
+  };
+  const read = (epoch: string, cursor: number, reset = false) =>
+    peerApi<typeof live>(peer, "/overview", undefined, "GET", undefined, async () =>
+      ({ cursor, syncCursor: { epoch, sequence: cursor }, reset, runs: [], requests: [] }) as never,
+      client,
+    );
+  client.setQueryData(["overview"], {
+    ...live,
+    cursor: 40,
+    syncCursor: { epoch: "current", sequence: 40 },
+  });
+  const fullRefresh = read("current", 41, true);
+  const delayedReset = read("current", 2, true);
+  const currentLive = client.setQueryData(["overview"], live);
+  assert.equal(await fullRefresh, currentLive);
+  assert.equal(await delayedReset, currentLive);
+  assert.equal(await read("current", 41), currentLive);
+  const restored = await read("restored", 1);
+  for (const fresh of [restored, await read("current", 2, true)]) {
+    assert.equal(fresh.cursor, fresh.syncCursor.sequence);
+    assert.deepEqual(fresh.runs, []);
+    assert.deepEqual(fresh.requests, []);
+  }
+  const inflight = read("current", 43);
+  const current = client.setQueryData(["overview"], restored);
+  assert.equal(await inflight, current);
+  client.setQueryData(["overview"], live);
+  let finish!: () => void;
+  const wait = new Promise<void>((resolve) => { finish = resolve; });
+  const beforeRestore = peerApi(peer, "/overview", undefined, "GET", undefined, async () => {
+    await wait;
+    return { cursor: 43, syncCursor: { epoch: "current", sequence: 43 } } as never;
+  }, client);
+  const rewind = client.setQueryData(["overview"], await read("current", 2, true));
+  finish();
+  assert.equal(await beforeRestore, rewind);
+  client.clear();
+});
+
+test("a confirmed restore refreshes cached history and cancels reads from the previous database", async () => {
+  const client = new QueryClient();
+  const peer = { nodeId: sampleNode.nodeId, node: sampleNode, spaceId: "" };
+  const snapshot = (cursor: number, reset = false) => ({
+    cursor, syncCursor: { epoch: "e", sequence: cursor }, reset, runs: [], requests: [],
+  });
+  client.setQueryData(["overview"], snapshot(1000));
+  const chat = ["chat", "c1"];
+  const topic = ["session", "s1", "runs", 30];
+  client.setQueryData(chat, "old");
+  client.setQueryData(["providers"], "keep");
+  const refresh = async (cursor: number) => {
+    const next = await peerApi(peer, "/overview", undefined, "GET", undefined,
+      async () => snapshot(cursor, true) as never, client);
+    client.setQueryData(["overview"], next);
+  };
+  await refresh(1001); // Incremental log pruned, same history.
+  assert.equal(client.getQueryData(chat), "old");
+  let finish!: () => void;
+  const delay = new Promise<void>((resolve) => { finish = resolve; });
+  const pending = client.prefetchQuery({
+    queryKey: topic,
+    queryFn: async () => { await delay; return "old"; },
+  });
+  await refresh(400);
+  finish();
+  await pending;
+  assert.equal(client.getQueryData(topic), undefined);
+  assert.equal(await client.fetchQuery({
+    queryKey: chat, staleTime: 300_000, queryFn: async () => "restored",
+  }), "restored");
+  assert.equal(client.getQueryData(["providers"]), "keep");
+  client.clear();
+});
+
+test("a lightweight peer overview updates run controls without discarding loaded text", () => {
+  const client = new QueryClient();
+  const items = [{ id: "i", text: "partial", kind: "text", status: "running" }];
+  const run = { id: "r1", status: "running", canPause: true, canSteer: true, items, attachments: [] };
+  client.setQueryData(["overview"], { cursor: 42, runs: [run], requests: [] });
+  const fresh = preparePeerOverview({
+    cursor: 43,
+    runs: [{ id: "r1", status: "waiting_user", items: null }],
+  } as never, sampleNode, client);
+  assert.equal(fresh.runs[0].status, "waiting_user");
+  assert.equal(fresh.runs[0].canSteer, undefined);
+  assert.equal(fresh.runs[0].canPause, undefined);
+  assert.equal(fresh.runs[0].items, items);
+  client.clear();
+});
+
 test("invalidatePeerSessionCache and invalidatePeerComposerCache evict cached remote session and composer metadata", async () => {
   const qc = new QueryClient();
   const peer = {
@@ -938,6 +1036,94 @@ test("preparePeerOverview and peerApi clear finished runs, answered requests, an
   const afterSessionRefresh = qc.getQueryData<{ requests: Array<{ id: string }> }>(["overview"]);
   assert.deepEqual(afterSessionRefresh?.requests, []);
   qc.clear();
+});
+
+test("delayed peer history cannot erase new approvals or resurrect answered questions", async () => {
+  const client = new QueryClient();
+  const peer = { nodeId: sampleNode.nodeId, node: sampleNode, spaceId: "" };
+  const pending = {
+    id: "approval", runId: "r1", sessionId: "s1", chatId: "c1",
+    status: "pending", questions: [],
+  };
+  const overview = {
+    runs: [],
+    requests: [pending],
+    cursor: 25,
+    syncCursor: { epoch: "new", sequence: 20 },
+  };
+  for (const path of ["/chats/c1", "/sessions/s1/runs", "/agents/a1/topics"]) {
+    for (const [epoch, sequence] of [["new", 22], ["old", 70]] as const) {
+      client.setQueryData(["overview"], overview, { updatedAt: 10 });
+      await client.invalidateQueries({ queryKey: ["overview"], refetchType: "none" });
+      const page = {
+        runs: [],
+        requests: [{ ...pending, id: "already-answered" }],
+        cursor: sequence,
+        syncCursor: { epoch, sequence },
+      };
+      await peerApi(peer, path, undefined, "GET", undefined, async () => page as never, client);
+      assert.deepEqual(client.getQueryData(["overview"]), overview);
+      assert.equal(client.getQueryState(["overview"])?.isInvalidated, true);
+      assert.equal(client.getQueryState(["overview"])?.dataUpdatedAt, 10);
+    }
+  }
+  await peerApi(peer, "/sessions/s1/runs", undefined, "GET", undefined, async () =>
+    ({ runs: [], requests: [], cursor: 26 }) as never, client);
+  assert.deepEqual(client.getQueryData(["overview"]), { ...overview, requests: [] });
+  assert.equal(client.getQueryState(["overview"])?.isInvalidated, true);
+  assert.equal(client.getQueryState(["overview"])?.dataUpdatedAt, 10);
+  client.clear();
+});
+
+test("old peer pages cannot finish a restored run or dismiss a newer approval", async () => {
+  const client = new QueryClient();
+  const peer = { nodeId: sampleNode.nodeId, node: sampleNode, spaceId: "" };
+  const run = { id: "r1", chatId: "c1", sessionId: "s1", status: "waiting_user", items: [] };
+  const live = {
+    cursor: 25,
+    syncCursor: { epoch: "new", sequence: 25 },
+    runs: [run],
+    requests: [{ id: "p1", sessionId: "s1", chatId: "c1", status: "pending" }],
+  };
+  for (const path of ["/chats/c1", "/sessions/s1/runs", "/agents/a1/topics"]) {
+    for (const [epoch, sequence] of [["old", 70], ["new", 22]] as const) {
+      client.setQueryData(["overview"], live);
+      await peerApi(peer, path, undefined, "GET", undefined, async () => ({
+        cursor: sequence,
+        syncCursor: { epoch, sequence },
+        runs: [{ ...run, status: epoch === "old" ? "completed" : "running" }],
+        requests: [],
+      }) as never, client);
+      assert.deepEqual(client.getQueryData(["overview"]), live);
+    }
+  }
+  client.clear();
+});
+
+test("failed and aborted peer reads release their inflight entry without updating the overview", async () => {
+  const client = new QueryClient();
+  const peer = { nodeId: sampleNode.nodeId, node: sampleNode, spaceId: "" };
+  const key = ["overview"];
+  const overview = { cursor: 2, conversations: [], runs: [], requests: [{ id: "req", sessionId: "s1" }] };
+  client.setQueryData(key, overview);
+  const path = "/sessions/s1/runs?before=0";
+  await assert.rejects(peerApi(peer, path, undefined, "GET", undefined,
+    async () => { throw new Error("read failed"); }, client), /read failed/);
+  // A transport may still deliver the response after cancellation.
+  const controller = new AbortController();
+  const request = peerApi(peer, path, undefined, "GET", controller.signal, async () => ({
+    cursor: 3, runs: [], requests: [], session: { id: "s1", title: "old" },
+  }) as never, client);
+  controller.abort();
+  await assert.rejects(request, { name: "AbortError" });
+  assert.deepEqual(client.getQueryData(key), overview);
+  const next = await peerApi<{ session: { title: string } }>(
+    peer, "/sessions/s1", undefined, "GET", undefined, async () =>
+      ({ cursor: 4, runs: [], session: { id: "s1", title: "fresh" } }) as never,
+    client,
+  );
+  assert.equal(next.session.title, "fresh");
+  client.clear();
 });
 
 test("peerApi POST /messages Receipt synthesis preserves tail sequence, commandId, steerRunId, attachments, and fresher WS runs", async () => {
