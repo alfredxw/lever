@@ -2244,29 +2244,19 @@ struct InlineHTMLPreviewCard: View {
         navigatedLink ?? link
     }
 
-    private var activeViewportMode: HTMLPreviewViewportMode? {
-        html.map { viewport.resolvedMode(for: $0) }
-    }
-
-    private var cardPreviewHeight: CGFloat {
-        activeViewportMode?.isDesktop == true ? 260 : 340
-    }
-
-    private var loadTaskID: String {
-        "\(media.device ?? "")|\(media.runId ?? "")|\(activeLink.target.path)|\(reloadToken)"
-    }
-
     var body: some View {
+        let resolvedMode = html.map { viewport.resolvedMode(for: $0) }
+        let previewHeight: CGFloat = resolvedMode?.isDesktop == true ? 260 : 340
         VStack(alignment: .leading, spacing: 0) {
-            headerBar
+            headerBar(resolvedMode: resolvedMode)
 
             Rectangle()
                 .fill(LeverTheme.hairline)
                 .frame(height: 0.5)
 
-            previewBody
+            previewBody(resolvedMode: resolvedMode)
                 .frame(maxWidth: .infinity)
-                .frame(height: cardPreviewHeight)
+                .frame(height: previewHeight)
         }
         .background(isUserBubble ? LeverTheme.surfaceElevated : LeverTheme.surface)
         .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
@@ -2294,7 +2284,11 @@ struct InlineHTMLPreviewCard: View {
         .inAppWebSheet(url: $presentedWebURL)
     }
 
-    private var headerBar: some View {
+    private var loadTaskID: String {
+        "\(media.device ?? "")|\(media.runId ?? "")|\(activeLink.target.path)|\(reloadToken)"
+    }
+
+    private func headerBar(resolvedMode: HTMLPreviewViewportMode?) -> some View {
         HStack(spacing: 2) {
             Text(activeLink.title)
                 .font(.system(size: 13, weight: .medium))
@@ -2303,7 +2297,7 @@ struct InlineHTMLPreviewCard: View {
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if let html, let mode = activeViewportMode {
+            if let html, let mode = resolvedMode {
                 Button {
                     Haptics.light()
                     withAnimation(.easeOut(duration: 0.18)) {
@@ -2382,9 +2376,8 @@ struct InlineHTMLPreviewCard: View {
     }
 
     @ViewBuilder
-    private var previewBody: some View {
-        if let html {
-            let mode = viewport.resolvedMode(for: html)
+    private func previewBody(resolvedMode: HTMLPreviewViewportMode?) -> some View {
+        if let html, let mode = resolvedMode {
             SandboxedInteractiveHTMLWebView(
                 html: html,
                 isDark: colorScheme == .dark,

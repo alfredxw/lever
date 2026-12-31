@@ -110,7 +110,8 @@ final class MermaidRenderEngine: NSObject, WKNavigationDelegate {
             if let pngBase64 = dict["pngBase64"] as? String, !pngBase64.isEmpty {
                 let decodedPair: (UIImage, Int)? = await Task.detached(priority: .userInitiated) {
                     guard let data = Data(base64Encoded: pngBase64),
-                          let img = UIImage(data: data) else { return nil }
+                          let rawImg = UIImage(data: data) else { return nil }
+                    let img = rawImg.preparingForDisplay() ?? rawImg
                     let pixels = Int(max(1, img.size.width * img.scale) * max(1, img.size.height * img.scale))
                     return (img, max(data.count, pixels * 4))
                 }.value
@@ -339,8 +340,12 @@ final class MermaidRenderEngine: NSObject, WKNavigationDelegate {
     }
 
     private func cacheKey(code: String, isDark: Bool) -> NSString {
-        let digest = SHA256.hash(data: Data(code.utf8)).map { String(format: "%02x", $0) }.joined()
-        return "\(isDark ? "d" : "l"):\(digest)" as NSString
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for b in code.utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1_099_511_628_211
+        }
+        return "\(isDark ? "d" : "l"):\(code.utf8.count):\(hash)" as NSString
     }
 
     private static let hostHTML = """

@@ -19,6 +19,7 @@ struct DraftAttachmentItem: Identifiable, Equatable {
     var error: String?
     var isVideo: Bool = false
     var progress: Double? = nil
+    var pendingUploadId: String? = nil
     var retryFileURL: URL? = nil
     var localPreviewData: Data? = nil
     var localPreviewURL: URL? = nil

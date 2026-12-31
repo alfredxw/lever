@@ -77,13 +77,6 @@ struct AutomationsView: View {
         let runs = scopedRuns
         let nonSilent = runs.filter { !works.isSilentOutcome($0.run, plan: works.plan($0.device, $0.run.automationId)) }
         let hiddenSilent = max(0, runs.count - nonSilent.count)
-        let pendingAutoCount = MasterAttentionProjector.project(
-            store: works.store,
-            works: works,
-            includedDeviceIds: deviceFilter.map { Set([$0]) },
-            dismissedIds: works.store.masterOptimisticDismissedIds,
-            snoozedAutomationUntil: works.store.masterSnoozedAutomations
-        ).automationCount
         let attnPlans = plans.filter { works.planHasAttentionAlert($0.device, $0.plan) }
         let activeCount = plans.filter(\.plan.enabled).count
         let tabItems: [SegmentedOptionItem<AutomationWorkbenchTab>] = [
@@ -106,8 +99,7 @@ struct AutomationsView: View {
                 plansOverviewView(
                     plans: plans,
                     attentionPlans: attnPlans,
-                    activePlanCount: activeCount,
-                    pendingAutoCount: pendingAutoCount
+                    activePlanCount: activeCount
                 )
                 .containerRelativeFrame(.horizontal)
                 .id(AutomationWorkbenchTab.plans)
@@ -116,8 +108,7 @@ struct AutomationsView: View {
                     plans: plans,
                     runs: runs,
                     nonSilent: nonSilent,
-                    hiddenSilentCount: hiddenSilent,
-                    pendingAutoCount: pendingAutoCount
+                    hiddenSilentCount: hiddenSilent
                 )
                 .containerRelativeFrame(.horizontal)
                 .id(AutomationWorkbenchTab.inbox)
@@ -228,46 +219,19 @@ struct AutomationsView: View {
         plans: [(device: String, plan: Automation)],
         runs: [(device: String, run: AutomationRun)],
         nonSilent: [(device: String, run: AutomationRun)],
-        hiddenSilentCount: Int,
-        pendingAutoCount: Int
+        hiddenSilentCount: Int
     ) -> some View {
         let shownRuns = showSilentInInbox ? runs : nonSilent
         let dayGroups = groupRunsByDay(shownRuns)
 
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                if pendingAutoCount > 0 {
-                    Button {
-                        Haptics.light()
-                        onOpenPending?(.automation)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(LeverTheme.approvalAmberDot)
-                                .frame(width: 7, height: 7)
-                            Text(L("有 \(pendingAutoCount) 条自动化产物待确认", "\(pendingAutoCount) automation outputs awaiting review"))
-                                .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Text(L("去处理", "Review"))
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkSecondary)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkTertiary)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.6)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.horizontal, 16)
-                }
+                AutomationsPendingBannerBridge(
+                    works: works,
+                    deviceFilter: deviceFilter,
+                    onOpenPending: onOpenPending
+                )
+                .padding(.horizontal, 16)
                 if hiddenSilentCount > 0 {
                     HStack {
                         HStack(spacing: 6) {
@@ -296,7 +260,7 @@ struct AutomationsView: View {
                         .padding(.horizontal, 20)
                 } else {
                     ForEach(dayGroups, id: \.dayLabel) { group in
-                        LazyVStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 8) {
                             WorkbenchSectionHeader(
                                 title: group.dayLabel,
                                 subtitle: group.entries.count == 1 ? L("1 次运行", "1 run") : L("\(group.entries.count) 次运行", "\(group.entries.count) runs")
@@ -374,8 +338,7 @@ struct AutomationsView: View {
     private func plansOverviewView(
         plans: [(device: String, plan: Automation)],
         attentionPlans: [(device: String, plan: Automation)],
-        activePlanCount: Int,
-        pendingAutoCount: Int
+        activePlanCount: Int
     ) -> some View {
         let standingPlans = plans.filter { !$0.plan.isSessionWatch }
         let sessionWatchPlans = plans
@@ -399,8 +362,7 @@ struct AutomationsView: View {
                         active: activePlanCount,
                         total: plans.count,
                         silent: totalSilentCount,
-                        configAlerts: attentionPlans.count,
-                        pendingRuns: pendingAutoCount
+                        configAlerts: attentionPlans.count
                     )
                     .padding(.horizontal, 16)
                 }
@@ -476,7 +438,7 @@ struct AutomationsView: View {
         .refreshable { await works.refresh(forceReconnect: true) }
     }
 
-    private func kpiStrip(active: Int, total: Int, silent: Int, configAlerts: Int, pendingRuns: Int) -> some View {
+    private func kpiStrip(active: Int, total: Int, silent: Int, configAlerts: Int) -> some View {
         HStack(spacing: 8) {
             kpiCell(label: L("启用计划", "Active"), value: "\(active)", sub: L("共 \(total) 条", "\(total) total"), tone: .neutral)
             kpiCell(label: L("静默守护", "Silent"), value: "\(silent)", sub: L("零打扰巡检", "Background checks"), tone: .neutral)
@@ -488,20 +450,11 @@ struct AutomationsView: View {
                     tone: .attention
                 )
             } else {
-                Button {
-                    if pendingRuns > 0 {
-                        Haptics.light()
-                        onOpenPending?(.automation)
-                    }
-                } label: {
-                    kpiCell(
-                        label: L("待确认", "Pending"),
-                        value: "\(pendingRuns)",
-                        sub: pendingRuns == 0 ? L("全部健康", "All healthy") : L("点此统一处理", "Tap to triage"),
-                        tone: pendingRuns > 0 ? .attention : .running
-                    )
-                }
-                .buttonStyle(.plain)
+                AutomationsPendingKPIBridge(
+                    works: works,
+                    deviceFilter: deviceFilter,
+                    onOpenPending: onOpenPending
+                )
             }
         }
     }
@@ -536,7 +489,7 @@ struct AutomationsView: View {
     @ViewBuilder
     private func planGroupSection(title: String, items: [(device: String, plan: Automation)]) -> some View {
         if !items.isEmpty {
-            LazyVStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
                 WorkbenchSectionHeader(title: title, count: items.count)
                     .padding(.horizontal, 16)
 
@@ -560,7 +513,7 @@ struct AutomationsView: View {
     private func sessionWatchGroupSection(items: [(device: String, plan: Automation)]) -> some View {
         if !items.isEmpty {
             let activeWatchCount = items.filter(\.plan.enabled).count
-            LazyVStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
                 Button {
                     Haptics.light()
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
@@ -2090,7 +2043,7 @@ struct PlanDetailView: View {
         } else {
             let grouped = groupPlanRunsByDay(filteredRuns)
             ForEach(grouped, id: \.dayLabel) { group in
-                LazyVStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 8) {
                     WorkbenchSectionHeader(
                         title: group.dayLabel,
                         subtitle: group.runs.count == 1 ? L("1 次运行", "1 run") : L("\(group.runs.count) 次运行", "\(group.runs.count) runs")
@@ -3354,5 +3307,104 @@ private struct AutomationMemoryPanel: View {
         if bytes < 1024 { return "\(bytes) B" }
         let kb = Double(bytes) / 1024.0
         return bytes % 1024 == 0 ? String(format: "%.0f KB", kb) : String(format: "%.1f KB", kb)
+    }
+}
+
+/// Isolates `MasterAttentionProjector` (`store.dataVersion` / `attentionStateVersion`) inside the
+/// Automations Outputs pending banner so unrelated chat events never invalidate `AutomationsView.body`.
+private struct AutomationsPendingBannerBridge: View {
+    var works: WorksStore
+    let deviceFilter: String?
+    let onOpenPending: ((MasterAttentionFilter) -> Void)?
+
+    var body: some View {
+        let pendingAutoCount = MasterAttentionProjector.project(
+            store: works.store,
+            works: works,
+            includedDeviceIds: deviceFilter.map { Set([$0]) },
+            dismissedIds: works.store.masterOptimisticDismissedIds,
+            snoozedAutomationUntil: works.store.masterSnoozedAutomations
+        ).automationCount
+        if pendingAutoCount > 0 {
+            Button {
+                Haptics.light()
+                onOpenPending?(.automation)
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(LeverTheme.approvalAmberDot)
+                        .frame(width: 7, height: 7)
+                    Text(L("有 \(pendingAutoCount) 条自动化产物待确认", "\(pendingAutoCount) automation outputs awaiting review"))
+                        .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(L("去处理", "Review"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.6)
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+/// Isolates `MasterAttentionProjector` inside the Automations Plans KPI pending card.
+private struct AutomationsPendingKPIBridge: View {
+    var works: WorksStore
+    let deviceFilter: String?
+    let onOpenPending: ((MasterAttentionFilter) -> Void)?
+
+    var body: some View {
+        let pendingRuns = MasterAttentionProjector.project(
+            store: works.store,
+            works: works,
+            includedDeviceIds: deviceFilter.map { Set([$0]) },
+            dismissedIds: works.store.masterOptimisticDismissedIds,
+            snoozedAutomationUntil: works.store.masterSnoozedAutomations
+        ).automationCount
+        let tone: StatusPillTone = pendingRuns > 0 ? .attention : .running
+        Button {
+            if pendingRuns > 0 {
+                Haptics.light()
+                onOpenPending?(.automation)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(L("待确认", "Pending"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                Text("\(pendingRuns)")
+                    .font(.system(size: 20, weight: .bold).monospacedDigit())
+                    .foregroundStyle(
+                        tone == .attention ? LeverTheme.approvalAmber
+                            : tone == .running ? LeverTheme.runningEmerald
+                            : LeverTheme.inkPrimary
+                    )
+                Text(pendingRuns == 0 ? L("全部健康", "All healthy") : L("点此统一处理", "Tap to triage"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(LeverTheme.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+            )
+        }
+        .buttonStyle(.plain)
     }
 }

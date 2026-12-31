@@ -582,7 +582,8 @@ final class WorksStore {
     @ObservationIgnored private var sortedRunsCache: (rev: Int, hostCount: Int, runs: [(device: String, run: AutomationRun)])?
     @ObservationIgnored private var pendingRequestCache: (dataVersion: Int, attentionVersion: Int, reqRev: Int, map: [String: ArchiveRecord])?
     @ObservationIgnored private var draftCountCache: (device: String, markdown: String, count: Int)?
-    @ObservationIgnored private var noteTextCache: [String: (sig: String, plainText: String)] = [:]
+    @ObservationIgnored private var noteTextCache: [String: (sig: String, plainText: String, firstLine: String?, secondLine: String?)] = [:]
+    @ObservationIgnored private var draftLocalPersistTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var lastReminderFingerprint: String? = nil
 
     var works: [String: WorksSnapshot] = [:] {
@@ -2881,6 +2882,10 @@ final class WorksStore {
             clientSessionId: clientSessionId ?? "",
             updatedAt: nowMs
         )
+        let prevDraft = drafts[key]
+        let metaChanged = prevDraft == nil
+            || prevDraft?.title != title
+            || prevDraft?.project != resolvedProject
         draft.title = title
         draft.project = resolvedProject
         draft.markdown = markdown
@@ -2891,8 +2896,20 @@ final class WorksStore {
         draft.updatedAt = nowMs
         draft.queuedInDropbox = false
         drafts[key] = draft
-        db.saveKV(drafts, forKey: "note-drafts")
-        reprojectWorks(for: device)
+        if immediate || metaChanged {
+            draftLocalPersistTasks.removeValue(forKey: key)?.cancel()
+            db.saveKV(drafts, forKey: "note-drafts")
+            reprojectWorks(for: device)
+        } else {
+            draftLocalPersistTasks[key]?.cancel()
+            draftLocalPersistTasks[key] = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, let self else { return }
+                self.draftLocalPersistTasks.removeValue(forKey: key)
+                self.db.saveKV(self.drafts, forKey: "note-drafts")
+                self.reprojectWorks(for: device)
+            }
+        }
         guard !draft.conflict else { return }
         if immediate {
             saveDraft(device, base.id)
@@ -2939,6 +2956,11 @@ final class WorksStore {
 
     func flushNoteDraftImmediately(_ device: String, _ id: String) {
         let key = Self.key(device, id)
+        if let localTask = draftLocalPersistTasks.removeValue(forKey: key) {
+            localTask.cancel()
+            db.saveKV(drafts, forKey: "note-drafts")
+            reprojectWorks(for: device)
+        }
         if let pendingTask = draftTasks.removeValue(forKey: key) {
             pendingTask.cancel()
             if drafts[key]?.conflict != true {
@@ -3177,27 +3199,59 @@ final class WorksStore {
         reprojectWorks(for: device)
     }
 
-    func cachedNotePlainText(_ device: String, _ id: String) -> String {
+    private static func extractFirstTwoPreviewLines(from plainText: String) -> (String?, String?) {
+        guard !plainText.isEmpty else { return (nil, nil) }
+        var first: String?
+        var second: String?
+        for rawLine in plainText.split(whereSeparator: \.isNewline) {
+            let clean = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !clean.isEmpty else { continue }
+            if first == nil {
+                first = clean
+            } else {
+                second = clean
+                break
+            }
+        }
+        return (first, second)
+    }
+
+    private func noteTextEntry(_ device: String, _ id: String) -> (plainText: String, firstLine: String?, secondLine: String?)? {
         let key = Self.key(device, id)
         if let draft = drafts[key] {
             let sig = "d:\(draft.updatedAt):\(draft.editGeneration):\(draft.markdown.count)"
             if let hit = noteTextCache[key], hit.sig == sig {
-                return hit.plainText
+                return (hit.plainText, hit.firstLine, hit.secondLine)
             }
             let text = markdownPlainText(draft.markdown)
-            noteTextCache[key] = (sig, text)
-            return text
+            let (first, second) = Self.extractFirstTwoPreviewLines(from: text)
+            noteTextCache[key] = (sig, text, first, second)
+            return (text, first, second)
         }
         if let note = notes[key] {
             let sig = "n:\(note.version):\(note.markdown.count)"
             if let hit = noteTextCache[key], hit.sig == sig {
-                return hit.plainText
+                return (hit.plainText, hit.firstLine, hit.secondLine)
             }
             let text = note.plainText
-            noteTextCache[key] = (sig, text)
-            return text
+            let (first, second) = Self.extractFirstTwoPreviewLines(from: text)
+            noteTextCache[key] = (sig, text, first, second)
+            return (text, first, second)
         }
-        return indexedNoteMeta[key]?.plainText ?? ""
+        if let meta = indexedNoteMeta[key], !meta.plainText.isEmpty {
+            let sig = "m:\(meta.updatedAt):\(meta.plainText.count)"
+            if let hit = noteTextCache[key], hit.sig == sig {
+                return (hit.plainText, hit.firstLine, hit.secondLine)
+            }
+            let (first, second) = Self.extractFirstTwoPreviewLines(from: meta.plainText)
+            noteTextCache[key] = (sig, meta.plainText, first, second)
+            return (meta.plainText, first, second)
+        }
+        return nil
+    }
+
+    func cachedNotePlainText(_ device: String, _ id: String) -> String {
+        noteTextEntry(device, id)?.plainText ?? ""
     }
 
     func noteUpdatedAt(_ device: String, _ summary: TaskNoteSummary) -> Int64 {
@@ -3217,15 +3271,17 @@ final class WorksStore {
     }
 
     func noteFirstPreviewLine(_ device: String, _ id: String, excludingTitle shownTitle: String) -> String? {
-        let raw = cachedNotePlainText(device, id)
-        guard !raw.isEmpty else { return nil }
-        for line in raw.split(whereSeparator: \.isNewline) {
-            let clean = line.trimmingCharacters(in: .whitespaces)
-            if !clean.isEmpty && clean != shownTitle {
-                return clean.count <= 96 ? clean : String(clean.prefix(96)) + "…"
-            }
+        guard let entry = noteTextEntry(device, id) else { return nil }
+        let candidate: String?
+        if let first = entry.firstLine, first != shownTitle {
+            candidate = first
+        } else if let second = entry.secondLine, second != shownTitle {
+            candidate = second
+        } else {
+            candidate = nil
         }
-        return nil
+        guard let clean = candidate else { return nil }
+        return clean.count <= 96 ? clean : String(clean.prefix(96)) + "…"
     }
 
     func matchesNoteSearch(_ device: String, _ summary: TaskNoteSummary, term: String) -> Bool {

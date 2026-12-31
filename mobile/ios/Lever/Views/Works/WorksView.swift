@@ -200,14 +200,6 @@ struct WorksView: View {
     var body: some View {
         let now = nowTick
         let allTasks = scopedTasks
-        let pendingWorksCount = MasterAttentionProjector.project(
-            store: works.store,
-            works: works,
-            includedDeviceIds: deviceFilter.map { Set([$0]) },
-            dismissedIds: works.store.masterOptimisticDismissedIds,
-            snoozedAutomationUntil: works.store.masterSnoozedAutomations,
-            now: now
-        ).worksCount
         let snoozedItems = works.sortedSnoozedTasks(allTasks, now: now)
         let boardTasksList = filteredBoardTasks(from: allTasks, now: now)
         let consumingCount = allTasks.filter { $0.status == .running }.count
@@ -236,7 +228,6 @@ struct WorksView: View {
                     boardTasks: boardTasksList,
                     snoozedTasks: snoozedItems,
                     projectGroups: projectGroups,
-                    pendingWorksCount: pendingWorksCount,
                     now: now
                 )
                     .containerRelativeFrame(.horizontal)
@@ -429,7 +420,7 @@ struct WorksView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled else { break }
-                if scopedTasks.contains(where: { ($0.taskSnoozedUntil ?? 0) > 0 }) {
+                if works.store.isSceneActive && scopedTasks.contains(where: { $0.isTaskSnoozed(now: nowTick) }) {
                     nowTick = Date()
                 }
             }
@@ -637,22 +628,22 @@ struct WorksView: View {
     private func boardScrollView(
         boardTasks: [BoardTask],
         snoozedTasks: [BoardTask],
-        pendingWorksCount: Int,
         now: Date
     ) -> some View {
         let groups = groupedSections(boardTasks, by: effectiveGroup)
         let hasEditableBoardTasks = boardTasks.contains { works.canEditWorks($0.deviceId) }
+        let metrics = queueMetrics
 
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 boardControlsBar(
-                    pendingWorksCount: pendingWorksCount,
                     snoozedCount: snoozedTasks.count,
-                    hasEditableTasks: hasEditableBoardTasks
+                    hasEditableTasks: hasEditableBoardTasks,
+                    now: now
                 )
 
-                if !queueMetrics.isEmpty {
-                    agentQueueDockStrip
+                if !metrics.isEmpty {
+                    agentQueueDockStrip(metrics: metrics)
                 }
 
                 if showSnoozed && !snoozedTasks.isEmpty {
@@ -682,7 +673,7 @@ struct WorksView: View {
                         }
                         .padding(.horizontal, 4)
 
-                        LazyVStack(spacing: 0) {
+                        VStack(spacing: 0) {
                             ForEach(Array(snoozedTasks.enumerated()), id: \.element.id) { idx, task in
                                 BoardTaskRowView(
                                     works: works,
@@ -714,7 +705,7 @@ struct WorksView: View {
                 }
 
                 if groups.isEmpty {
-                    boardEmptyView(pendingTriageCount: pendingWorksCount)
+                    boardEmptyView(now: now)
                         .padding(.top, 40)
                         .padding(.horizontal, 20)
                 } else {
@@ -776,7 +767,7 @@ struct WorksView: View {
                             }
 
                             if !isCollapsed {
-                                LazyVStack(spacing: 0) {
+                                VStack(spacing: 0) {
                                     ForEach(Array(sec.items.enumerated()), id: \.element.id) { idx, task in
                                         let canSelect = works.canEditWorks(task.deviceId)
                                         BoardTaskRowView(
@@ -914,7 +905,6 @@ struct WorksView: View {
         boardTasks: [BoardTask],
         snoozedTasks: [BoardTask],
         projectGroups: [ProjectDisplayGroup],
-        pendingWorksCount: Int,
         now: Date
     ) -> some View {
         if overviewMode == .all {
@@ -922,12 +912,11 @@ struct WorksView: View {
                 boardScrollView(
                     boardTasks: boardTasks,
                     snoozedTasks: snoozedTasks,
-                    pendingWorksCount: pendingWorksCount,
                     now: now
                 )
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                overviewModeStrip(allTasks: allTasks, snoozedTasks: snoozedTasks, pendingWorksCount: pendingWorksCount, now: now)
+                overviewModeStrip(allTasks: allTasks, snoozedTasks: snoozedTasks, now: now)
                     .padding(.top, tabStripHeight + 2)
                     .padding(.bottom, 6)
                     .background(LeverTheme.canvas.opacity(0.94))
@@ -1021,9 +1010,10 @@ struct WorksView: View {
                     return works.noteUpdatedAt(lhs.device, lhs.note) > works.noteUpdatedAt(rhs.device, rhs.note)
                 }
 
+            let metrics = queueMetrics
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 15) {
-                    overviewModeStrip(allTasks: allTasks, snoozedTasks: snoozedTasks, pendingWorksCount: pendingWorksCount, now: now)
+                    overviewModeStrip(allTasks: allTasks, snoozedTasks: snoozedTasks, now: now)
 
                     if overviewMode == .review {
                         WorksGlobalReviewSection(
@@ -1035,7 +1025,7 @@ struct WorksView: View {
                         .padding(.horizontal, 16)
                     } else {
                         // 1. Live Agent Status Capsules + In-Progress Items (no empty hint box when 0)
-                        if !queueMetrics.isEmpty || !activeList.isEmpty {
+                        if !metrics.isEmpty || !activeList.isEmpty {
                             VStack(alignment: .leading, spacing: 9) {
                                 if !activeList.isEmpty {
                                     HStack {
@@ -1059,12 +1049,12 @@ struct WorksView: View {
                                     .padding(.horizontal, 16)
                                 }
 
-                                if !queueMetrics.isEmpty {
-                                    agentQueueDockStrip
+                                if !metrics.isEmpty {
+                                    agentQueueDockStrip(metrics: metrics)
                                 }
 
                                 if !activeList.isEmpty {
-                                    LazyVStack(spacing: 0) {
+                                    VStack(spacing: 0) {
                                         let shown = Array(activeList.prefix(3))
                                         ForEach(Array(shown.enumerated()), id: \.element.id) { idx, task in
                                             CompactProjectTaskRow(
@@ -1137,7 +1127,7 @@ struct WorksView: View {
                                 }
                                 .padding(.horizontal, 16)
                             } else {
-                                LazyVStack(spacing: 0) {
+                                VStack(spacing: 0) {
                                     let shown = Array(recentTodos.prefix(3))
                                     ForEach(Array(shown.enumerated()), id: \.element.id) { idx, task in
                                         CompactProjectTaskRow(
@@ -1245,7 +1235,7 @@ struct WorksView: View {
                                 .padding(.horizontal, 16)
                             } else {
                                 let shownNotes = Array(recentNotes.prefix(3))
-                                LazyVStack(spacing: 0) {
+                                VStack(spacing: 0) {
                                     ForEach(Array(shownNotes.enumerated()), id: \.element.note.id) { idx, entry in
                                         recentNoteRow(entry)
                                         if idx < shownNotes.count - 1 {
@@ -1320,7 +1310,6 @@ struct WorksView: View {
     private func overviewModeStrip(
         allTasks: [BoardTask],
         snoozedTasks: [BoardTask],
-        pendingWorksCount: Int,
         now: Date
     ) -> some View {
         let reviewTotal = allTasks.filter { $0.status == .done || $0.status == .closed || $0.isDecisionClosed }.count + snoozedTasks.count
@@ -1335,29 +1324,13 @@ struct WorksView: View {
                 filterCapsule(title: L("全部需求", "All Tasks"), count: allTasks.count > 0 ? allTasks.count : nil, selected: overviewMode == .all) {
                     overviewMode = .all
                 }
-                if pendingWorksCount > 0 {
-                    Button {
-                        Haptics.light()
-                        openTriageInbox()
-                    } label: {
-                        HStack(spacing: 4.5) {
-                            Circle()
-                                .fill(LeverTheme.approvalAmberDot)
-                                .frame(width: 6, height: 6)
-                            Text(L("待拍板 \(pendingWorksCount)", "Triage \(pendingWorksCount)"))
-                                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                        }
-                        .foregroundStyle(LeverTheme.inkPrimary)
-                        .padding(.horizontal, 11)
-                        .frame(height: 30)
-                        .background(
-                            Capsule()
-                                .fill(LeverTheme.surface)
-                                .overlay(Capsule().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.6))
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
+                WorksPendingCountPillBridge(
+                    works: works,
+                    deviceFilter: deviceFilter,
+                    now: now,
+                    style: .triage,
+                    action: openTriageInbox
+                )
             }
             .padding(.horizontal, 16)
         }
@@ -2051,7 +2024,7 @@ struct WorksView: View {
         .buttonStyle(.plain)
     }
 
-    private func boardControlsBar(pendingWorksCount: Int, snoozedCount: Int, hasEditableTasks: Bool) -> some View {
+    private func boardControlsBar(snoozedCount: Int, hasEditableTasks: Bool, now: Date) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 7) {
                 filterCapsule(title: L("全部", "All"), count: nil, selected: activeView == nil) {
@@ -2068,35 +2041,13 @@ struct WorksView: View {
                     }
                 }
 
-                if pendingWorksCount > 0 {
-                    Button {
-                        Haptics.light()
-                        openTriageInbox()
-                    } label: {
-                        HStack(spacing: 4.5) {
-                            Circle()
-                                .fill(LeverTheme.approvalAmberDot)
-                                .frame(width: 6, height: 6)
-                            Text(L("待处理", "Pending"))
-                                .font(.system(size: 12.5, weight: .semibold))
-                            Text("\(pendingWorksCount)")
-                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(LeverTheme.inkSecondary)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkTertiary)
-                        }
-                        .foregroundStyle(LeverTheme.inkPrimary)
-                        .padding(.horizontal, 11)
-                        .frame(height: 30)
-                        .background(
-                            Capsule()
-                                .fill(LeverTheme.surface)
-                                .overlay(Capsule().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.6))
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
+                WorksPendingCountPillBridge(
+                    works: works,
+                    deviceFilter: deviceFilter,
+                    now: now,
+                    style: .board,
+                    action: openTriageInbox
+                )
 
                 if snoozedCount > 0 {
                     filterCapsule(
@@ -2209,10 +2160,10 @@ struct WorksView: View {
         }
     }
 
-    private var agentQueueDockStrip: some View {
+    private func agentQueueDockStrip(metrics: [AgentQueueMetric]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(queueMetrics) { metric in
+                ForEach(metrics) { metric in
                     let isFiltered = agentFilterId == metric.agentId
                     let statusDotColor: Color = metric.attention > 0
                         ? LeverTheme.approvalAmber
@@ -2285,47 +2236,25 @@ struct WorksView: View {
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
     }
 
-    private func boardEmptyView(pendingTriageCount: Int) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "checklist")
-                .font(.system(size: 32, weight: .light))
-                .foregroundStyle(LeverTheme.inkTertiary)
-
-            Text(agentFilterId != nil || !dueFilter.isEmpty ? L("没有匹配筛选条件的任务", "No matching tasks") : L("当前看板还没有任务", "No tasks on this board"))
-                .font(.system(size: 15.5, weight: .semibold))
-                .foregroundStyle(LeverTheme.inkPrimary)
-
-            if pendingTriageCount > 0 && agentFilterId == nil && dueFilter.isEmpty {
-                Text(L("有 \(pendingTriageCount) 项工作待处理，可打开底部统一待处理面板快速确认、派发或延后。", "\(pendingTriageCount) work items need attention. Review, accept, dispatch, or snooze them in unified Pending."))
-                    .font(.system(size: 13))
-                    .foregroundStyle(LeverTheme.inkSecondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-            }
-
-            LiquidGlassGroup(spacing: 10) {
-                HStack(spacing: 10) {
-                    if agentFilterId != nil || !dueFilter.isEmpty {
-                        LiquidGlassCapsuleButton(title: L("清除筛选", "Clear Filters"), systemImage: "xmark", size: .sm) {
-                            agentFilterId = nil
-                            dueFilter = ""
-                        }
-                    } else if pendingTriageCount > 0 {
-                        LiquidGlassCapsuleButton(title: L("处理待办 (\(pendingTriageCount))", "Review Pending (\(pendingTriageCount))"), systemImage: "tray", size: .sm) {
-                            openTriageInbox()
-                        }
-                    }
-                    LiquidGlassProminentButton(title: L("新建工作项", "New Task"), systemImage: "plus", size: .sm) {
-                        if let dev = primaryWritableDevice {
-                            editingItem = EditingWorkItem(deviceId: dev, item: nil)
-                        } else {
-                            showingAccessGuide = true
-                        }
-                    }
+    private func boardEmptyView(now: Date) -> some View {
+        WorksBoardEmptyStateBridge(
+            works: works,
+            deviceFilter: deviceFilter,
+            now: now,
+            hasActiveFilters: agentFilterId != nil || !dueFilter.isEmpty,
+            onClearFilters: {
+                agentFilterId = nil
+                dueFilter = ""
+            },
+            onOpenTriage: openTriageInbox,
+            onCreateTask: {
+                if let dev = primaryWritableDevice {
+                    editingItem = EditingWorkItem(deviceId: dev, item: nil)
+                } else {
+                    showingAccessGuide = true
                 }
             }
-        }
-        .frame(maxWidth: .infinity)
+        )
     }
 
     private func filterCapsule(title: String, count: Int?, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -3645,5 +3574,117 @@ private struct WorksNotesWebViewWarmer: View {
                 guard !Task.isCancelled else { return }
                 NotesListView.warmEditorPoolIfNeeded(store: store, isDark: scheme == .dark)
             }
+    }
+}
+
+/// Isolates `MasterAttentionProjector` (`store.dataVersion` / `attentionStateVersion`) inside the
+/// Works pending pill so unrelated chat events never invalidate `WorksView.body`.
+private struct WorksPendingCountPillBridge: View {
+    enum Style {
+        case triage
+        case board
+    }
+
+    var works: WorksStore
+    let deviceFilter: String?
+    let now: Date
+    let style: Style
+    let action: () -> Void
+
+    var body: some View {
+        let pendingWorksCount = MasterAttentionProjector.project(
+            store: works.store,
+            works: works,
+            includedDeviceIds: deviceFilter.map { Set([$0]) },
+            dismissedIds: works.store.masterOptimisticDismissedIds,
+            snoozedAutomationUntil: works.store.masterSnoozedAutomations,
+            now: now
+        ).worksCount
+        if pendingWorksCount > 0 {
+            Button {
+                Haptics.light()
+                action()
+            } label: {
+                HStack(spacing: 4.5) {
+                    Circle()
+                        .fill(LeverTheme.approvalAmberDot)
+                        .frame(width: 6, height: 6)
+                    switch style {
+                    case .triage:
+                        Text(L("待拍板 \(pendingWorksCount)", "Triage \(pendingWorksCount)"))
+                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                    case .board:
+                        Text(L("待处理", "Pending"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text("\(pendingWorksCount)")
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+                }
+                .foregroundStyle(LeverTheme.inkPrimary)
+                .padding(.horizontal, 11)
+                .frame(height: 30)
+                .background(
+                    Capsule()
+                        .fill(LeverTheme.surface)
+                        .overlay(Capsule().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.6))
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+/// Isolates `MasterAttentionProjector` inside the empty board placeholder.
+private struct WorksBoardEmptyStateBridge: View {
+    var works: WorksStore
+    let deviceFilter: String?
+    let now: Date
+    let hasActiveFilters: Bool
+    let onClearFilters: () -> Void
+    let onOpenTriage: () -> Void
+    let onCreateTask: () -> Void
+
+    var body: some View {
+        let pendingTriageCount = MasterAttentionProjector.project(
+            store: works.store,
+            works: works,
+            includedDeviceIds: deviceFilter.map { Set([$0]) },
+            dismissedIds: works.store.masterOptimisticDismissedIds,
+            snoozedAutomationUntil: works.store.masterSnoozedAutomations,
+            now: now
+        ).worksCount
+        VStack(spacing: 12) {
+            Image(systemName: "checklist")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(LeverTheme.inkTertiary)
+
+            Text(hasActiveFilters ? L("没有匹配筛选条件的任务", "No matching tasks") : L("当前看板还没有任务", "No tasks on this board"))
+                .font(.system(size: 15.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkPrimary)
+
+            if pendingTriageCount > 0 && !hasActiveFilters {
+                Text(L("有 \(pendingTriageCount) 项工作待处理，可打开底部统一待处理面板快速确认、派发或延后。", "\(pendingTriageCount) work items need attention. Review, accept, dispatch, or snooze them in unified Pending."))
+                    .font(.system(size: 13))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+            }
+
+            LiquidGlassGroup(spacing: 10) {
+                HStack(spacing: 10) {
+                    if hasActiveFilters {
+                        LiquidGlassCapsuleButton(title: L("清除筛选", "Clear Filters"), systemImage: "xmark", size: .sm, action: onClearFilters)
+                    } else if pendingTriageCount > 0 {
+                        LiquidGlassCapsuleButton(title: L("处理待办 (\(pendingTriageCount))", "Review Pending (\(pendingTriageCount))"), systemImage: "tray", size: .sm, action: onOpenTriage)
+                    }
+                    LiquidGlassProminentButton(title: L("新建工作项", "New Task"), systemImage: "plus", size: .sm, action: onCreateTask)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 }

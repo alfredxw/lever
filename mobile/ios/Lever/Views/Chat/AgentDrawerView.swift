@@ -93,7 +93,7 @@ struct AgentDrawerView: View {
                 mainChatRow
 
                 // Section 1: Active (Un-cleared) Topics
-                LazyVStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Text(L("话题", "Topics"))
                             .font(.system(size: 12, weight: .semibold))
@@ -172,7 +172,7 @@ struct AgentDrawerView: View {
 
                 // Optional Section 2: Cleared Topics when toggle is ON
                 if showCleared {
-                    LazyVStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 6) {
                         sectionHeader(title: L("已清理话题", "Cleared Topics"), count: data.clearedTopics.count)
                         if data.clearedTopics.isEmpty {
                             emptyRow(L("暂无已清理的话题", "No cleared Topics"))
@@ -189,7 +189,7 @@ struct AgentDrawerView: View {
 
                 // On-demand fallback: ONLY shown when legacy multi-chat or dedicated SharedScope delegation chats exist
                 if !data.legacyChats.isEmpty {
-                    LazyVStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 6) {
                         let legacyHasAttention = data.legacyChats.contains {
                             $0.hasMainUnread || $0.mainPendingCount > 0 || $0.mainIsRunning || $0.mainHasActiveWatch
                         }
@@ -243,7 +243,7 @@ struct AgentDrawerView: View {
                 }
 
                 if data.quietTotalCount > 0 {
-                    LazyVStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Button {
                             Haptics.light()
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -1831,12 +1831,24 @@ private final class DrawerPanGestureController: UIViewController, UIGestureRecog
     private var didBeginPan = false
 
     private lazy var panGesture: UIPanGestureRecognizer = {
-        let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        let recognizer = HorizontalFailFastPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         recognizer.delegate = self
         recognizer.maximumNumberOfTouches = 1
         recognizer.cancelsTouchesInView = true
         recognizer.delaysTouchesBegan = false
         recognizer.delaysTouchesEnded = false
+        recognizer.shouldFailFastForVertical = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let drawer = self?.drawerController else { return true }
+                return drawer.progress <= 0.01 || drawer.progress >= 0.99
+            }
+        }
+        recognizer.shouldFailFastForRightward = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let drawer = self?.drawerController else { return false }
+                return !(drawer.isOpen || drawer.progress > 0.01)
+            }
+        }
         return recognizer
     }()
 

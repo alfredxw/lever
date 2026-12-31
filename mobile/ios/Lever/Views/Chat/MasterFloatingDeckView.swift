@@ -700,18 +700,46 @@ struct MasterFloatingDeckView: View {
                 }
                 .buttonStyle(.plain)
 
-                if canSelect {
-                    Button {
-                        quickHandleRow(item)
-                    } label: {
-                        Text(quickRowActionLabel(item))
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                            .padding(.horizontal, 9)
-                            .frame(height: 25)
-                            .background(LeverTheme.surfaceInset, in: Capsule())
+                if item.canQuickActRow {
+                    if item.isPendingDecisionAutomation || item.isFailedAutomation {
+                        Button {
+                            quickDismissRow(item)
+                        } label: {
+                            Text(L("忽略", "Dismiss"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .padding(.horizontal, 9)
+                                .frame(height: 25)
+                                .background(LeverTheme.surfaceInset, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button {
+                            quickHandleRow(item)
+                        } label: {
+                            Text(quickRowActionLabel(item))
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .padding(.horizontal, 9)
+                                .frame(height: 25)
+                                .background(LeverTheme.surfaceInset, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        if rowSupportsSeparateDismiss(item) {
+                            Button {
+                                quickDismissRow(item)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                    .frame(width: 24, height: 24)
+                                    .background(LeverTheme.surfaceInset.opacity(0.75), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L("忽略", "Dismiss"))
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
 
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
@@ -746,6 +774,77 @@ struct MasterFloatingDeckView: View {
             return L("打开", "Open")
         default:
             return L("处理", "Act")
+        }
+    }
+
+    private func rowSupportsSeparateDismiss(_ item: MasterAttentionItem) -> Bool {
+        switch item.kind {
+        case .workTask:
+            return true
+        case .automationRun(_, _, let run, _, _, _):
+            return !(run.workItemIds ?? []).isEmpty
+        default:
+            return false
+        }
+    }
+
+    private func quickDismissRow(_ item: MasterAttentionItem) {
+        guard let works else { return }
+        Haptics.light()
+        let label = L("已忽略", "Dismissed")
+        switch item.kind {
+        case .automationRun(let deviceId, _, let run, _, _, _):
+            let runs = item.allAutomationRuns(primary: run)
+            let entries = runs.map { (device: deviceId, run: $0) }
+            let hasLinked = runs.contains { !($0.workItemIds ?? []).isEmpty }
+            withAnimation(deckAnimation) {
+                selectedIds.remove(item.id)
+                works.setAutomationRunsDone(
+                    entries,
+                    done: true,
+                    acceptLinkedIssues: false,
+                    dismissLinkedIssues: hasLinked
+                )
+                store.recordMasterResolved(
+                    id: item.id,
+                    domain: item.domain,
+                    agentName: item.agentName,
+                    title: item.title,
+                    summary: label
+                )
+            }
+            store.showBanner(L("已忽略此项", "Dismissed item"), actionLabel: L("撤销", "Undo"), duration: 8) {
+                withAnimation(deckAnimation) {
+                    works.setAutomationRunsDone(entries, done: false)
+                }
+                store.showBanner(L("已撤销，恢复此项", "Restored item"))
+            }
+        case .workTask(let task, let reason, _, _, _):
+            withAnimation(deckAnimation) {
+                selectedIds.remove(item.id)
+                if reason == .unconfirmed {
+                    works.workflow(task, "close")
+                } else {
+                    works.setDone(task, true)
+                }
+                store.recordMasterResolved(
+                    id: item.id,
+                    domain: item.domain,
+                    agentName: item.agentName,
+                    title: item.title,
+                    summary: label
+                )
+            }
+            if reason != .unconfirmed {
+                store.showBanner(L("已忽略此项", "Dismissed item"), actionLabel: L("撤销", "Undo"), duration: 8) {
+                    withAnimation(deckAnimation) {
+                        works.setDone(task, false)
+                    }
+                    store.showBanner(L("已撤销，恢复此项", "Restored item"))
+                }
+            }
+        default:
+            break
         }
     }
 

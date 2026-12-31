@@ -560,6 +560,7 @@ struct AttachmentUploadRequest: Codable, Sendable, Equatable {
 }
 
 struct NativeAttachmentUploadRequest: Codable, Sendable {
+    let pendingUploadId: String?
     let transferId: String
     let deviceId: String
     let chatId: String
@@ -4073,6 +4074,9 @@ func runStatusLabel(_ status: String?) -> String {
 // Native Owner responses are decoded directly. Older paired devices keep their
 // archive decoder. Both feed the same SwiftUI presentation types.
 struct PeerNodeInfo: Codable, Sendable, Equatable {
+    var nodeId: String? = nil
+    var name: String? = nil
+    var platform: String? = nil
     let protocolVersion: Int
     let minCompatibleProtocol: Int
     let features: [String]
@@ -4284,6 +4288,7 @@ struct PeerIndex: Decodable {
             return r
         }
     }
+    let node: PeerNodeInfo?
     let delegationSettings: DelegationSettingsSpec?
     let permissionSettings: PermissionSettingsSpec?
     let agents: [Agent]?

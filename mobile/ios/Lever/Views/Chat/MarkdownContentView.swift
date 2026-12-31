@@ -245,7 +245,7 @@ final class CachedMarkdownParser: @unchecked Sendable {
 
     private struct State {
         var finalCache = BoundedLRUCache<PreparedMarkdown>(countLimit: 900, totalCostLimit: 24 * 1024 * 1024)
-        var streamingCache = BoundedLRUCache<PreparedMarkdown>(countLimit: 24, totalCostLimit: 4 * 1024 * 1024)
+        var streamingCache = BoundedLRUCache<PreparedMarkdown>(countLimit: 128, totalCostLimit: 8 * 1024 * 1024)
         var inFlightFinal: [String: Task<PreparedMarkdown, Error>] = [:]
         var inFlightStreaming: [String: Task<PreparedMarkdown, Error>] = [:]
         var mathFormulaCache = BoundedLRUCache<AttributedString>(countLimit: 256, totalCostLimit: 2 * 1024 * 1024)
@@ -542,9 +542,9 @@ final class CachedMarkdownParser: @unchecked Sendable {
                 foregroundTag: "p",
                 compactSpacing: false
             )
-            // Pre-build the user-bubble variant off the main thread for typical prompt lengths;
-            // rare multi-KB user pastes still build cleanly on demand via InlineMarkdownBlockCache.
-            if includeUserVariant && rawInput.utf8.count <= 2000 {
+            // Pre-build the user-bubble variant off the main thread for prompts and pasted logs/code;
+            // exceptionally large (>64KB) pastes still build cleanly on demand via InlineMarkdownBlockCache.
+            if includeUserVariant && rawInput.utf8.count <= 65_536 {
                 userInlineBlocks = InlineMarkdownBuilder.buildBlocks(
                     from: parsed,
                     cachePrefix: "1|u|\(sourceKey)",
@@ -4448,14 +4448,48 @@ private final class InlineTextSizeCache {
 }
 
 @MainActor
-private final class InlineSelectableTextViewPool {
+final class InlineSelectableTextViewPool {
     static let shared = InlineSelectableTextViewPool()
     private var pool: [InlineSelectableUITextView] = []
-    private let maxPoolSize = 18
+    private let maxPoolSize = 48
+    private weak var activeFirstResponder: UITextView?
+    private(set) var embeddedFallbackCount: Int = 0
+
+    var hasEmbeddedFallbackPresent: Bool { embeddedFallbackCount > 0 }
 
     private init() {}
 
-    func dequeue() -> InlineSelectableUITextView {
+    func registerFirstResponder(_ textView: UITextView) {
+        activeFirstResponder = textView
+    }
+
+    func unregisterFirstResponder(_ textView: UITextView) {
+        if activeFirstResponder === textView {
+            activeFirstResponder = nil
+        }
+    }
+
+    func registerEmbeddedFallback() {
+        embeddedFallbackCount += 1
+    }
+
+    func unregisterEmbeddedFallback() {
+        embeddedFallbackCount = max(0, embeddedFallbackCount - 1)
+    }
+
+    @discardableResult
+    func resignEmptyFirstResponderIfNeeded() -> Bool {
+        guard let tv = activeFirstResponder else { return false }
+        guard tv.isFirstResponder else {
+            activeFirstResponder = nil
+            return false
+        }
+        guard !tv.isEditable, tv.selectedRange.length == 0 else { return false }
+        _ = tv.resignFirstResponder()
+        return true
+    }
+
+    fileprivate func dequeue() -> InlineSelectableUITextView {
         if let reused = pool.popLast() {
             return reused
         }
@@ -4496,7 +4530,8 @@ private final class InlineSelectableTextViewPool {
         return textView
     }
 
-    func recycle(_ textView: InlineSelectableUITextView) {
+    fileprivate func recycle(_ textView: InlineSelectableUITextView) {
+        unregisterFirstResponder(textView)
         textView.onMoveToWindow = nil
         textView.onDidResignFirstResponder = nil
         textView.delegate = nil
@@ -4659,6 +4694,9 @@ private struct EmbeddedTextSelectionHardenerView: UIViewRepresentable {
 
     final class HardenerAnchorView: UIView {
         private var hardenScheduled = false
+        private var isRegisteredFallback = false
+        private weak var lastHardenedContainer: UIView?
+        private var lastHardenedSize: CGSize = .zero
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -4671,6 +4709,14 @@ private struct EmbeddedTextSelectionHardenerView: UIViewRepresentable {
             fatalError("init(coder:) has not been implemented")
         }
 
+        deinit {
+            if isRegisteredFallback {
+                Task { @MainActor in
+                    InlineSelectableTextViewPool.shared.unregisterEmbeddedFallback()
+                }
+            }
+        }
+
         override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
             nil
         }
@@ -4678,24 +4724,42 @@ private struct EmbeddedTextSelectionHardenerView: UIViewRepresentable {
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window != nil {
-                scheduleHarden()
+                if !isRegisteredFallback {
+                    isRegisteredFallback = true
+                    InlineSelectableTextViewPool.shared.registerEmbeddedFallback()
+                }
+                lastHardenedContainer = nil
+                scheduleHarden(force: true)
+            } else {
+                if isRegisteredFallback {
+                    isRegisteredFallback = false
+                    InlineSelectableTextViewPool.shared.unregisterEmbeddedFallback()
+                }
+                lastHardenedContainer = nil
             }
         }
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            if window != nil {
-                scheduleHarden()
+            if window != nil, abs(bounds.size.width - lastHardenedSize.width) > 0.5 || abs(bounds.size.height - lastHardenedSize.height) > 0.5 {
+                scheduleHarden(force: false)
             }
         }
 
-        func scheduleHarden() {
+        func scheduleHarden(force: Bool = false) {
             guard window != nil, !hardenScheduled else { return }
+            if !force, let container = resolveScanRoot(), container === lastHardenedContainer,
+               abs(bounds.size.width - lastHardenedSize.width) <= 0.5,
+               abs(bounds.size.height - lastHardenedSize.height) <= 0.5 {
+                return
+            }
             hardenScheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.hardenScheduled = false
                 guard self.window != nil, let container = self.resolveScanRoot() else { return }
+                self.lastHardenedContainer = container
+                self.lastHardenedSize = self.bounds.size
                 InlineTextSelectionScrollGuard.disableAccidentalScrollSelectionGesturesRecursively(in: container)
             }
         }
@@ -4858,12 +4922,18 @@ private final class InlineSelectableUITextView: UITextView, UITextInteractionDel
 
     override func becomeFirstResponder() -> Bool {
         let didBecome = super.becomeFirstResponder()
+        if didBecome {
+            InlineSelectableTextViewPool.shared.registerFirstResponder(self)
+        }
         hardenSelectionGestures()
         return didBecome
     }
 
     override func resignFirstResponder() -> Bool {
         let didResign = super.resignFirstResponder()
+        if didResign {
+            InlineSelectableTextViewPool.shared.unregisterFirstResponder(self)
+        }
         hardenSelectionGestures()
         if didResign {
             clearSelectionSynchronously()

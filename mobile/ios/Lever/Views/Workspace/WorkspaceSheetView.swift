@@ -75,15 +75,15 @@ struct WorkspaceSheetView: View {
     @State private var showBrowser = false
     @State private var liveDirVersion = 0
     @State private var liveGitVersion = 0
-    @State private var liveFileVersion = 0
+    @State private var liveFileSignal = WorkspaceLiveFileSignal()
 
-    private struct WorkspaceWatchPayload: Decodable {
+    private struct WorkspaceWatchPayload: Decodable, Sendable {
         let nodeId: String?
         let spec: String?
         let event: WorkspaceWatchEvent?
     }
 
-    private struct WorkspaceWatchEvent: Decodable {
+    private struct WorkspaceWatchEvent: Decodable, Sendable {
         let rootId: String?
         let overflow: Bool?
         let degraded: Bool?
@@ -92,6 +92,20 @@ struct WorkspaceSheetView: View {
         let removed: [String]?
         let gitStatus: Bool?
         let gitRefs: Bool?
+    }
+
+    private nonisolated static func decodeWatchEvent(
+        _ data: Data,
+        expectedNode: String,
+        expectedSpec: String
+    ) -> WorkspaceWatchEvent? {
+        guard !data.isEmpty,
+              let decoded = try? JSONDecoder().decode(WorkspaceWatchPayload.self, from: data),
+              decoded.nodeId == expectedNode,
+              decoded.spec == expectedSpec else {
+            return nil
+        }
+        return decoded.event
     }
 
     private var workspaceWatchSpec: String {
@@ -359,7 +373,7 @@ struct WorkspaceSheetView: View {
                         sessionId: sessionId,
                         highlightLine: line,
                         initialHTMLPreview: preferHTML,
-                        liveVersion: liveFileVersion,
+                        liveSignal: liveFileSignal,
                         onOpenFile: { nextPath, nextLine in
                             openLinkedFile(from: root, targetPath: nextPath, line: nextLine)
                         },
@@ -424,21 +438,85 @@ struct WorkspaceSheetView: View {
                     )
                 }
             }
-            var lastGitBump = Date.distantPast
             let expectedNode = device.id
             let expectedSpec = workspaceWatchSpec
             let stream = LeverBridge.shared.events(kinds: ["workspace_event"], bufferingPolicy: .bufferingNewest(32))
-            for await coreEvent in stream {
+            let decodedStream = AsyncStream<WorkspaceWatchEvent>(bufferingPolicy: .bufferingNewest(32)) { continuation in
+                let producer = Task.detached(priority: .utility) {
+                    for await coreEvent in stream {
+                        if Task.isCancelled { break }
+                        if let ev = Self.decodeWatchEvent(
+                            coreEvent.payloadData,
+                            expectedNode: expectedNode,
+                            expectedSpec: expectedSpec
+                        ) {
+                            continuation.yield(ev)
+                        }
+                    }
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in
+                    producer.cancel()
+                }
+            }
+
+            var lastGitBump = Date.distantPast
+            var pendingFilePaths = Set<String>()
+            var pendingFileRootId: String? = nil
+            var pendingFileRootAmbiguous = false
+            var pendingOverflow = false
+            var pendingDirChange = false
+            var fileFlushTask: Task<Void, Never>? = nil
+
+            defer { fileFlushTask?.cancel() }
+
+            for await ev in decodedStream {
                 if Task.isCancelled { break }
-                guard let decoded = try? JSONDecoder().decode(WorkspaceWatchPayload.self, from: coreEvent.payloadData),
-                      decoded.nodeId == expectedNode,
-                      decoded.spec == expectedSpec,
-                      let ev = decoded.event
-                else { continue }
                 let hasFiles = (ev.overflow == true) || !(ev.dirs ?? []).isEmpty || !(ev.paths ?? []).isEmpty || !(ev.removed ?? []).isEmpty
                 if hasFiles {
-                    liveDirVersion &+= 1
-                    liveFileVersion &+= 1
+                    pendingDirChange = true
+                    if ev.overflow == true {
+                        pendingOverflow = true
+                    }
+                    if let rid = ev.rootId, !rid.isEmpty {
+                        if pendingFileRootId == nil {
+                            pendingFileRootId = rid
+                        } else if pendingFileRootId != rid {
+                            pendingFileRootAmbiguous = true
+                        }
+                    } else {
+                        pendingFileRootAmbiguous = true
+                    }
+                    for p in ev.paths ?? [] { pendingFilePaths.insert(p) }
+                    for p in ev.removed ?? [] { pendingFilePaths.insert(p) }
+
+                    if fileFlushTask == nil {
+                        fileFlushTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(350))
+                            guard !Task.isCancelled else { return }
+                            let shouldDir = pendingDirChange
+                            let paths = pendingFilePaths
+                            let overflow = pendingOverflow
+                            let rootId = pendingFileRootAmbiguous ? nil : pendingFileRootId
+                            pendingDirChange = false
+                            pendingFilePaths.removeAll(keepingCapacity: true)
+                            pendingOverflow = false
+                            pendingFileRootId = nil
+                            pendingFileRootAmbiguous = false
+                            fileFlushTask = nil
+                            if shouldDir {
+                                liveDirVersion &+= 1
+                            }
+                            if overflow || !paths.isEmpty {
+                                liveFileSignal = WorkspaceLiveFileSignal(
+                                    version: liveFileSignal.version &+ 1,
+                                    rootId: rootId,
+                                    paths: paths,
+                                    overflow: overflow
+                                )
+                            }
+                        }
+                    }
                 }
                 if ev.overflow == true || ev.gitStatus == true || ev.gitRefs == true {
                     let now = Date()

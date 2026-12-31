@@ -189,6 +189,57 @@ final class SwipeRowCoordinator {
     }
 }
 
+/// `UIPanGestureRecognizer` subclass for horizontal row-swipe & drawer gestures that fails
+/// immediately once vertical intent (`>= 3.5pt`, `|dy| > |dx| * 1.15`) is detected while still
+/// `.possible`. Eliminates the ~10pt UIKit pan dead-zone that otherwise stalls vertical scrolling
+/// whenever `shouldBeRequiredToFailBy` yields `UIScrollView`s to horizontal gestures, while
+/// preserving crisp, jitter-free horizontal swipes.
+final class HorizontalFailFastPanGestureRecognizer: UIPanGestureRecognizer {
+    var shouldFailFastForVertical: (() -> Bool)?
+    var shouldFailFastForRightward: (() -> Bool)?
+    var onHorizontalIntentDetected: (() -> Void)?
+
+    private var initialWindowPoint: CGPoint?
+    private var didSignalHorizontalIntent = false
+
+    override func reset() {
+        super.reset()
+        initialWindowPoint = nil
+        didSignalHorizontalIntent = false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        initialWindowPoint = touches.first?.location(in: nil)
+        didSignalHorizontalIntent = false
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        guard state == .possible,
+              let start = initialWindowPoint,
+              let touch = touches.first else {
+            return
+        }
+        let current = touch.location(in: nil)
+        let rawDx = current.x - start.x
+        let dx = abs(rawDx)
+        let dy = abs(current.y - start.y)
+        if dy >= 3.5 && dy > dx * 1.15 && (shouldFailFastForVertical?() ?? true) {
+            state = .failed
+            return
+        }
+        if rawDx >= 4.0 && dx > dy * 1.15 && (shouldFailFastForRightward?() ?? false) {
+            state = .failed
+            return
+        }
+        if !didSignalHorizontalIntent && dx >= 3.0 && dx > dy * 1.15 {
+            didSignalHorizontalIntent = true
+            onHorizontalIntentDetected?()
+        }
+    }
+}
+
 private final class FeedSwipePanDriver: NSObject, UIGestureRecognizerDelegate {
     weak var coordinator: SwipeRowCoordinator?
     weak var scrollView: UIScrollView?
@@ -198,13 +249,18 @@ private final class FeedSwipePanDriver: NSObject, UIGestureRecognizerDelegate {
     private var didBegin = false
 
     lazy var pan: UIPanGestureRecognizer = {
-        let g = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        let g = HorizontalFailFastPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         g.name = SwipeRowCoordinator.panGestureName
         g.delegate = self
         g.maximumNumberOfTouches = 1
         g.cancelsTouchesInView = true
         g.delaysTouchesBegan = false
         g.delaysTouchesEnded = false
+        g.onHorizontalIntentDetected = {
+            MainActor.assumeIsolated {
+                Haptics.prepareSwipe()
+            }
+        }
         return g
     }()
 
@@ -262,7 +318,6 @@ private final class FeedSwipePanDriver: NSObject, UIGestureRecognizerDelegate {
             }
             activeAnchor = match.0
             activeAnimator = match.1
-            Haptics.prepareSwipe()
             return true
         }
     }
@@ -1117,31 +1172,34 @@ private struct SwipeActionsBackdrop: View {
 
     var body: some View {
         let x = animator.offset
-        let arm = animator.armProgress
-        let pop = animator.iconPop
         let isCommitting = animator.isCommitting
-        let committed = animator.committedAction
 
-        ZStack {
-            style.isInlinePill ? LeverTheme.surface : LeverTheme.canvas
+        if abs(x) > 0.01 || isCommitting {
+            let arm = animator.armProgress
+            let pop = animator.iconPop
+            let committed = animator.committedAction
 
-            if x > 0.01 && !leadingActions.isEmpty {
-                leadingLayer(exposed: x)
-            } else if x < -0.01 {
-                let activeTrailing: [SwipeActionItem] = {
-                    if isCommitting, let committed {
-                        return [committed]
+            ZStack {
+                style.isInlinePill ? LeverTheme.surface : LeverTheme.canvas
+
+                if x > 0.01 && !leadingActions.isEmpty {
+                    leadingLayer(exposed: x)
+                } else if x < -0.01 {
+                    let activeTrailing: [SwipeActionItem] = {
+                        if isCommitting, let committed {
+                            return [committed]
+                        }
+                        return trailingActions
+                    }()
+                    if !activeTrailing.isEmpty {
+                        trailingLayer(
+                            actions: activeTrailing,
+                            exposed: -x,
+                            arm: arm,
+                            pop: pop,
+                            isCommitting: isCommitting
+                        )
                     }
-                    return trailingActions
-                }()
-                if !activeTrailing.isEmpty {
-                    trailingLayer(
-                        actions: activeTrailing,
-                        exposed: -x,
-                        arm: arm,
-                        pop: pop,
-                        isCommitting: isCommitting
-                    )
                 }
             }
         }

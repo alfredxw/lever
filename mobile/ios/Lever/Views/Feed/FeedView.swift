@@ -194,30 +194,11 @@ struct FeedView: View {
                             ForEach(rows) { row in
                                 let isMasterRow = row.id == activeMasterRowId
                                 let expanded = isMasterRow ? false : isAgentTopicsExpanded(row)
-                                let masterCanonicalChat: (chatId: String, isPrivate: Bool)? = isMasterRow
-                                    ? MasterPadProjector.resolveCanonicalMasterChat(
-                                        store: store,
-                                        deviceId: row.device.id,
-                                        agentId: row.agentId,
-                                        fallbackChatId: row.latestChat?.id,
-                                        fallbackIsPrivate: row.isPrivate
-                                    )
-                                    : nil
-                                let masterPad: MasterPadSummary? = isMasterRow
-                                    ? MasterPadProjector.project(
-                                        store: store,
-                                        deviceId: row.device.id,
-                                        agentId: row.agentId,
-                                        masterChatId: masterCanonicalChat?.chatId,
-                                        masterIsPrivate: masterCanonicalChat?.isPrivate ?? row.isPrivate
-                                    )
-                                    : nil
-                                AgentWeChatGroupView(
+                                FeedAgentRowProjectionBridge(
                                     store: store,
                                     works: works,
                                     row: row,
                                     isMasterRow: isMasterRow,
-                                    masterPadSummary: masterPad,
                                     isPinned: pinnedSet.contains(row.id),
                                     isManualSort: isManualSort,
                                     canReorder: canReorderRows,
@@ -232,12 +213,12 @@ struct FeedView: View {
                                             openAgent(row, topicId: nil)
                                         }
                                     },
-                                    onOpenMasterPad: {
+                                    onOpenMasterPad: { masterChatId, masterIsPrivate in
                                         swipeCoordinator.closeOpenRow()
                                         masterPadTarget = MasterPadTarget(
                                             row: row,
-                                            masterChatId: masterCanonicalChat?.chatId,
-                                            masterIsPrivate: masterCanonicalChat?.isPrivate ?? row.isPrivate
+                                            masterChatId: masterChatId,
+                                            masterIsPrivate: masterIsPrivate
                                         )
                                     },
                                     onOpenMainChat: { mainCue in
@@ -2360,5 +2341,77 @@ private struct FeedConnectionDotPillView: View {
         } else {
             pill
         }
+    }
+}
+
+/// Isolates `MasterPadProjector` (`store.dataVersion` / `store.attentionStateVersion`) inside the
+/// single Master row so background sync ticks and unrelated chat events never invalidate `FeedView.body`
+/// or non-Master rows.
+private struct FeedAgentRowProjectionBridge: View {
+    var store: LeverStore
+    var works: WorksStore?
+    let row: AgentFeedRow
+    let isMasterRow: Bool
+    let isPinned: Bool
+    let isManualSort: Bool
+    let canReorder: Bool
+    let isTopicsExpanded: Bool
+    let showDeviceBadge: Bool
+    let swipeCoordinator: SwipeRowCoordinator
+    let onOpenChat: () -> Void
+    let onOpenMasterPad: (String?, Bool) -> Void
+    let onOpenMainChat: (ActiveMainSessionCue) -> Void
+    let onOpenTopic: (ActiveTopicCue) -> Void
+    let onOpenAutomationPlan: ((PlanRoute) -> Void)?
+    let onToggleTopics: () -> Void
+    let onClearCompleted: () -> Void
+    let onStartReorder: () -> Void
+    let onOpenProfile: () -> Void
+    let onDuplicateAgent: () -> Void
+
+    var body: some View {
+        let masterCanonicalChat: (chatId: String, isPrivate: Bool)? = isMasterRow
+            ? MasterPadProjector.resolveCanonicalMasterChat(
+                store: store,
+                deviceId: row.device.id,
+                agentId: row.agentId,
+                fallbackChatId: row.latestChat?.id,
+                fallbackIsPrivate: row.isPrivate
+            )
+            : nil
+        let masterPad: MasterPadSummary? = isMasterRow
+            ? MasterPadProjector.project(
+                store: store,
+                deviceId: row.device.id,
+                agentId: row.agentId,
+                masterChatId: masterCanonicalChat?.chatId,
+                masterIsPrivate: masterCanonicalChat?.isPrivate ?? row.isPrivate
+            )
+            : nil
+        AgentWeChatGroupView(
+            store: store,
+            works: works,
+            row: row,
+            isMasterRow: isMasterRow,
+            masterPadSummary: masterPad,
+            isPinned: isPinned,
+            isManualSort: isManualSort,
+            canReorder: canReorder,
+            isTopicsExpanded: isTopicsExpanded,
+            showDeviceBadge: showDeviceBadge,
+            swipeCoordinator: swipeCoordinator,
+            onOpenChat: onOpenChat,
+            onOpenMasterPad: {
+                onOpenMasterPad(masterCanonicalChat?.chatId, masterCanonicalChat?.isPrivate ?? row.isPrivate)
+            },
+            onOpenMainChat: onOpenMainChat,
+            onOpenTopic: onOpenTopic,
+            onOpenAutomationPlan: onOpenAutomationPlan,
+            onToggleTopics: onToggleTopics,
+            onClearCompleted: onClearCompleted,
+            onStartReorder: onStartReorder,
+            onOpenProfile: onOpenProfile,
+            onDuplicateAgent: onDuplicateAgent
+        )
     }
 }

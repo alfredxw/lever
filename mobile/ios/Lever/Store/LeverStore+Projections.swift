@@ -213,21 +213,28 @@ extension LeverStore {
         }
     }
 
-    func invalidateChatCache(forKey key: String, sessionId: String? = nil) {
+    func invalidateChatCache(
+        forKey key: String,
+        sessionId: String? = nil,
+        affectsAttention: Bool = true,
+        affectsParentTimeline: Bool = true
+    ) {
         timelineSnapshotCache.removeValue(forKey: key)
         timelineSnapshotTextDirtyKeys.remove(key)
         let isViewingTopicInSameChat = (activeTopicId != nil && activeChatKey == key)
         recentConversationsCache = nil
 
-        // Keep MasterAttentionProjector cache fresh when this chat is the active session overlay
-        // or its device has pending overview requests that this chat's records may have resolved.
-        let affectsActiveOverlay = (key == currentActiveChatKey)
-        let affectsPendingRequests: Bool = {
-            guard let parsed = parseChatKey(key) else { return false }
-            return !(overviewRequestsByDevice[parsed.deviceId]?.isEmpty ?? true)
-        }()
-        if affectsActiveOverlay || affectsPendingRequests {
-            attentionStateVersion &+= 1
+        if affectsAttention {
+            // Keep MasterAttentionProjector cache fresh when this chat is the active session overlay
+            // or its device has pending overview requests that this chat's records may have resolved.
+            let affectsActiveOverlay = (key == currentActiveChatKey)
+            let affectsPendingRequests: Bool = {
+                guard let parsed = parseChatKey(key) else { return false }
+                return !(overviewRequestsByDevice[parsed.deviceId]?.isEmpty ?? true)
+            }()
+            if affectsActiveOverlay || affectsPendingRequests {
+                attentionStateVersion &+= 1
+            }
         }
 
         if let sessionId, !sessionId.isEmpty {
@@ -238,6 +245,8 @@ extension LeverStore {
                 sig.bump()
             }
         }
+
+        guard affectsParentTimeline else { return }
 
         if isViewingTopicInSameChat {
             // Parent ChatDetailView is occluded beneath TopicDetailView on the NavigationStack;

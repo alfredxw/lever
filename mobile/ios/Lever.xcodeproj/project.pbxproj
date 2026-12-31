@@ -170,6 +170,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		90C8DD734CF3191A30F9B76C /* LeverStore+Usage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7591A0A631904D59BB0F179F /* LeverStore+Usage.swift */; };
 		189E166EF50633E4CDE8B112 /* LeverStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEC2D4DA7386A2F9724FCD42 /* LeverStore.swift */; };
 		3D5C908439C01CA38CCB02BE /* LiveActivityCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AD06C984FE943C871C941CB /* LiveActivityCoordinator.swift */; };
+		34FB176EACB0E44DB7AE8C1B /* OverviewSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DBB8451AF0F0462B66B56C5 /* OverviewSync.swift */; };
 		A94C71B42B0385EF35567182 /* WorksStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50415EE88A1112C5C7163B13 /* WorksStore.swift */; };
 		5A74D4D030646D5C3AFF156E /* LeverTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFDB5BF3E01D09B5032BD822 /* LeverTheme.swift */; };
 		5B38E1F2F2EB4DC64795CDE8 /* RuntimeIcons.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECB111581CFAA701EBDA1457 /* RuntimeIcons.swift */; };
@@ -288,6 +289,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		7591A0A631904D59BB0F179F /* LeverStore+Usage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LeverStore+Usage.swift"; path = "Lever/Store/LeverStore+Usage.swift"; sourceTree = "<group>"; };
 		DEC2D4DA7386A2F9724FCD42 /* LeverStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LeverStore.swift"; path = "Lever/Store/LeverStore.swift"; sourceTree = "<group>"; };
 		1AD06C984FE943C871C941CB /* LiveActivityCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LiveActivityCoordinator.swift"; path = "Lever/Store/LiveActivityCoordinator.swift"; sourceTree = "<group>"; };
+		1DBB8451AF0F0462B66B56C5 /* OverviewSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OverviewSync.swift"; path = "Lever/Store/OverviewSync.swift"; sourceTree = "<group>"; };
 		50415EE88A1112C5C7163B13 /* WorksStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorksStore.swift"; path = "Lever/Store/WorksStore.swift"; sourceTree = "<group>"; };
 		AFDB5BF3E01D09B5032BD822 /* LeverTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LeverTheme.swift"; path = "Lever/Theme/LeverTheme.swift"; sourceTree = "<group>"; };
 		ECB111581CFAA701EBDA1457 /* RuntimeIcons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RuntimeIcons.swift"; path = "Lever/Theme/RuntimeIcons.swift"; sourceTree = "<group>"; };
@@ -414,6 +416,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				7591A0A631904D59BB0F179F /* LeverStore+Usage.swift */,
 				DEC2D4DA7386A2F9724FCD42 /* LeverStore.swift */,
 				1AD06C984FE943C871C941CB /* LiveActivityCoordinator.swift */,
+				1DBB8451AF0F0462B66B56C5 /* OverviewSync.swift */,
 				50415EE88A1112C5C7163B13 /* WorksStore.swift */,
 				AFDB5BF3E01D09B5032BD822 /* LeverTheme.swift */,
 				ECB111581CFAA701EBDA1457 /* RuntimeIcons.swift */,
@@ -611,6 +614,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				90C8DD734CF3191A30F9B76C /* LeverStore+Usage.swift in Sources */,
 				189E166EF50633E4CDE8B112 /* LeverStore.swift in Sources */,
 				3D5C908439C01CA38CCB02BE /* LiveActivityCoordinator.swift in Sources */,
+				34FB176EACB0E44DB7AE8C1B /* OverviewSync.swift in Sources */,
 				A94C71B42B0385EF35567182 /* WorksStore.swift in Sources */,
 				5A74D4D030646D5C3AFF156E /* LeverTheme.swift in Sources */,
 				5B38E1F2F2EB4DC64795CDE8 /* RuntimeIcons.swift in Sources */,

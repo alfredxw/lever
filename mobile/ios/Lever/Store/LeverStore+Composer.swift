@@ -668,13 +668,14 @@ extension LeverStore {
         fileName: String,
         fileURL: URL,
         fileSize: Int64,
+        pendingUploadId: String? = nil,
         onProgress: @escaping @MainActor @Sendable (Double) -> Void
     ) async throws -> AttachmentRef {
         guard let sPath = spacePath else { throw LeverCoreError.message(L("尚未连接工作区", "Workspace not connected")) }
         let cleanChatId = chatId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let cleanAgentId = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if !hasNativeOwner(deviceId) {
+        if pendingUploadId == nil && !hasNativeOwner(deviceId) {
             if fileSize > AttachmentLimits.maxOfflineBytes {
                 throw LeverCoreError.message(L("目标设备当前离线，超过 20 MB 的视频或文件需等设备在线后发送", "Target device is offline. Videos or files over 20 MB require the device to be online."))
             }
@@ -708,6 +709,7 @@ extension LeverStore {
 
         do {
             let ref = try await bridge.uploadAttachmentFile(
+                pendingUploadId: pendingUploadId,
                 transferId: transferId,
                 deviceId: deviceId,
                 chatId: cleanChatId,

@@ -242,6 +242,14 @@ final class LiveActivityCoordinator {
         }
     }
 
+    func activeScopes() -> Set<String> {
+        var scopes = Set<String>()
+        for activity in Live.activities where activity.activityState == .active || activity.activityState == .stale {
+            scopes.insert(Self.canonicalScope(activity.attributes.space))
+        }
+        return scopes
+    }
+
     func hasActiveActivity(forScope scope: String) -> Bool {
         let canonical = Self.canonicalScope(scope)
         return Live.activities.contains {
@@ -867,6 +875,7 @@ extension LeverStore {
             scopes.insert(liveActivityScope(forHost: term.meta.deviceId))
         }
 
+        let existingActiveScopes = scopes.isEmpty ? Set<String>() : activities.activeScopes()
         var snapshotsByScope: [String: LiveActivityCoordinator.Snapshot] = [:]
         for scope in scopes where pushTargets.supports(scope: scope) {
             let scopeActive = activeNowByKey.values.filter { $0.scope == scope }
@@ -876,7 +885,7 @@ extension LeverStore {
             let runningList = scopeActive.filter { !$0.isWaiting }.sorted { $0.meta.startedAt > $1.meta.startedAt }
             let completedList = scopeTerminals.filter { !$0.failed }
             let failedList = scopeTerminals.filter(\.failed)
-            let hasExisting = activities.hasActiveActivity(forScope: scope)
+            let hasExisting = existingActiveScopes.contains(LiveActivityCoordinator.canonicalScope(scope))
 
             let phase: LeverActivityAttributes.ContentState.Phase?
             let focusMeta: TrackedRunMeta?
@@ -925,12 +934,9 @@ extension LeverStore {
                 var focusAllowOptId: String? = nil
                 var focusDenyOptId: String? = nil
                 if phase == .waitingUser, let focus = focusMeta {
-                    let chatRecs = chatRecordsByKey
-                        .filter {
-                            guard let parsed = parseChatKey($0.key) else { return false }
-                            return parsed.deviceId == focus.deviceId && parsed.chatId == focus.chatId
-                        }
-                        .flatMap(\.value)
+                    let publicRecs = chatRecordsByKey[chatKey(deviceId: focus.deviceId, chatId: focus.chatId, isPrivate: false)] ?? []
+                    let privateRecs = chatRecordsByKey[chatKey(deviceId: focus.deviceId, chatId: focus.chatId, isPrivate: true)] ?? []
+                    let chatRecs = privateRecs.isEmpty ? publicRecs : (publicRecs.isEmpty ? privateRecs : publicRecs + privateRecs)
                     let resolvedReqIds = Set(chatRecs.filter { $0.kind == "request" && $0.status != "pending" }.map(\.id))
                     let overviewReqs = (overviewRequestsByDevice[focus.deviceId] ?? []).filter { !resolvedReqIds.contains($0.id) }
                     let candidates = overviewReqs + chatRecs

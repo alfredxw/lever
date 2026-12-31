@@ -176,8 +176,10 @@ final class LeverStore {
     var pushSettings: PushSettings = PushSettings(available: false, enabled: false, silenceWhenDesktopActive: true)
 
     // Synced peer_v1 storage (views subscribe via per-device signal / `dataVersion`)
+    @ObservationIgnored var discoveringHostIDs = Set<String>()
     @ObservationIgnored var indexByDevice: [String: [ArchiveRecord]] = [:]
     @ObservationIgnored var syncCursorByDevice: [String: SyncCursor] = [:]
+    @ObservationIgnored var historyRevisions = HistoryRevisions()
     @ObservationIgnored var latestProgressRevByKey: [String: Int64] = [:]
 
     @ObservationIgnored var chatRecordsByKey: [String: [ArchiveRecord]] = [:]
@@ -2565,6 +2567,7 @@ final class LeverStore {
             origin: nil, hubId: nil, spaceId: nil, deviceId: nil, userId: nil, pushEnabled: nil
         )
         account = nil
+        discoveringHostIDs.removeAll()
         devices = []
         deviceRttMsById = [:]
         indexByDevice = [:]

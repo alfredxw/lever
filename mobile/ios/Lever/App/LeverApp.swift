@@ -1027,7 +1027,9 @@ private struct RootContainerView: View {
             .task(id: store.isPaired) {
                 guard store.isPaired else { return }
                 while !Task.isCancelled {
-                    await store.refreshScriptDecisions()
+                    if store.isSceneActive && store.isNetworkSatisfied {
+                        await store.refreshScriptDecisions()
+                    }
                     try? await Task.sleep(for: .seconds(30))
                 }
             }
@@ -1260,6 +1262,128 @@ private struct RootTabView: View {
     let onTabBottomSafeAreaChange: (CGFloat) -> Void
 
     var body: some View {
+        RootTabPendingAccessoryHost(
+            store: store,
+            works: works,
+            searchPresentation: searchPresentation,
+            worksSearchPresentation: worksSearchPresentation,
+            automationsSearchPresentation: automationsSearchPresentation,
+            onOpenPending: onOpenPending
+        ) {
+            TabView(selection: $selectedTab) {
+                Tab(L("聊天", "Chats"), systemImage: "message", value: RootTab.chats) {
+                    FeedView(
+                        store: store,
+                        works: works,
+                        searchPresentation: searchPresentation,
+                        onOpenChat: onOpenChat,
+                        onOpenTopic: onOpenTopic,
+                        onOpenAutomationPlan: onOpenPlan
+                    )
+                    .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
+                        if selectedTab == .chats, inset > 0 {
+                            onTabBottomSafeAreaChange(inset)
+                        }
+                    }
+                }
+                .badge(store.cachedTotalUnread)
+
+                if let works {
+                    Tab(L("工作", "Works"), systemImage: "list.bullet.clipboard.fill", value: RootTab.works) {
+                        WorksView(
+                            works: works,
+                            searchPresentation: worksSearchPresentation,
+                            onOpenNote: onOpenNote,
+                            onOpenProject: onOpenProject,
+                            onOpenPending: onOpenPending
+                        )
+                        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
+                            if selectedTab == .works, inset > 0 {
+                                onTabBottomSafeAreaChange(inset)
+                            }
+                        }
+                    }
+
+                    Tab(L("自动化", "Automations"), systemImage: "infinity", value: RootTab.automations) {
+                        AutomationsView(
+                            works: works,
+                            searchPresentation: automationsSearchPresentation,
+                            onOpenPlan: onOpenPlan,
+                            onOpenRun: onOpenRun,
+                            onOpenPending: onOpenPending
+                        )
+                        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
+                            if selectedTab == .automations, inset > 0 {
+                                onTabBottomSafeAreaChange(inset)
+                            }
+                        }
+                    }
+                }
+
+                Tab(L("我", "Me"), systemImage: "person.crop.circle", value: RootTab.settings) {
+                    SettingsView(
+                        store: store,
+                        works: works,
+                        onOpenSettings: onOpenSettings
+                    )
+                        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
+                            if selectedTab == .settings, inset > 0 {
+                                onTabBottomSafeAreaChange(inset)
+                            }
+                        }
+                }
+                .badge(store.pendingCloudEndorsementDevices.count)
+            }
+            .tint(LeverTheme.inkPrimary)
+            .task(id: store.isDemoMode) {
+                guard works == nil else { return }
+                let started = WorksStore(store: store)
+                works = started
+                await started.start()
+            }
+            .onChange(of: store.hostDevices.map(\.id)) { oldIds, newIds in
+                guard oldIds != newIds, !newIds.isEmpty, let works else { return }
+                Task { await works.refresh() }
+            }
+            .onChange(of: store.localeSyncVersion) { _, _ in
+                guard let works else { return }
+                Task { await works.handleLocaleDidChange() }
+            }
+        }
+    }
+}
+
+/// Isolates `MasterAttentionProjector` (`dataVersion` / `attentionStateVersion`) and Search
+/// expansion observations from `RootTabView` so background sync ticks, tool steps, and Search
+/// open/close never re-evaluate the 4 mounted Tab views.
+private struct RootTabPendingAccessoryHost<Content: View>: View {
+    var store: LeverStore
+    var works: WorksStore?
+    var searchPresentation: SearchPresentationState
+    var worksSearchPresentation: SearchPresentationState
+    var automationsSearchPresentation: SearchPresentationState
+    let onOpenPending: (MasterAttentionFilter) -> Void
+    let content: Content
+
+    init(
+        store: LeverStore,
+        works: WorksStore?,
+        searchPresentation: SearchPresentationState,
+        worksSearchPresentation: SearchPresentationState,
+        automationsSearchPresentation: SearchPresentationState,
+        onOpenPending: @escaping (MasterAttentionFilter) -> Void,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.store = store
+        self.works = works
+        self.searchPresentation = searchPresentation
+        self.worksSearchPresentation = worksSearchPresentation
+        self.automationsSearchPresentation = automationsSearchPresentation
+        self.onOpenPending = onOpenPending
+        self.content = content()
+    }
+
+    var body: some View {
         let pendingSnapshot = MasterAttentionProjector.project(
             store: store,
             works: works,
@@ -1270,88 +1394,8 @@ private struct RootTabView: View {
         let anySearchExpanded = searchPresentation.isExpanded || worksSearchPresentation.isExpanded || automationsSearchPresentation.isExpanded
         let showAccessory = store.isPaired && !anySearchExpanded && pendingSnapshot.totalCount > 0
 
-        let baseTabView = TabView(selection: $selectedTab) {
-            Tab(L("聊天", "Chats"), systemImage: "message", value: RootTab.chats) {
-                FeedView(
-                    store: store,
-                    works: works,
-                    searchPresentation: searchPresentation,
-                    onOpenChat: onOpenChat,
-                    onOpenTopic: onOpenTopic,
-                    onOpenAutomationPlan: onOpenPlan
-                )
-                .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
-                    if selectedTab == .chats, inset > 0 {
-                        onTabBottomSafeAreaChange(inset)
-                    }
-                }
-            }
-            .badge(store.cachedTotalUnread)
-
-            if let works {
-                Tab(L("工作", "Works"), systemImage: "list.bullet.clipboard.fill", value: RootTab.works) {
-                    WorksView(
-                        works: works,
-                        searchPresentation: worksSearchPresentation,
-                        onOpenNote: onOpenNote,
-                        onOpenProject: onOpenProject,
-                        onOpenPending: onOpenPending
-                    )
-                    .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
-                        if selectedTab == .works, inset > 0 {
-                            onTabBottomSafeAreaChange(inset)
-                        }
-                    }
-                }
-
-                Tab(L("自动化", "Automations"), systemImage: "infinity", value: RootTab.automations) {
-                    AutomationsView(
-                        works: works,
-                        searchPresentation: automationsSearchPresentation,
-                        onOpenPlan: onOpenPlan,
-                        onOpenRun: onOpenRun,
-                        onOpenPending: onOpenPending
-                    )
-                    .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
-                        if selectedTab == .automations, inset > 0 {
-                            onTabBottomSafeAreaChange(inset)
-                        }
-                    }
-                }
-            }
-
-            Tab(L("我", "Me"), systemImage: "person.crop.circle", value: RootTab.settings) {
-                SettingsView(
-                    store: store,
-                    works: works,
-                    onOpenSettings: onOpenSettings
-                )
-                    .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
-                        if selectedTab == .settings, inset > 0 {
-                            onTabBottomSafeAreaChange(inset)
-                        }
-                    }
-            }
-            .badge(store.pendingCloudEndorsementDevices.count)
-        }
-        .tint(LeverTheme.inkPrimary)
-        .task(id: store.isDemoMode) {
-            guard works == nil else { return }
-            let started = WorksStore(store: store)
-            works = started
-            await started.start()
-        }
-        .onChange(of: store.hostDevices.map(\.id)) { oldIds, newIds in
-            guard oldIds != newIds, !newIds.isEmpty, let works else { return }
-            Task { await works.refresh() }
-        }
-        .onChange(of: store.localeSyncVersion) { _, _ in
-            guard let works else { return }
-            Task { await works.handleLocaleDidChange() }
-        }
-
         if #available(iOS 26.1, *) {
-            baseTabView
+            content
                 .tabBarMinimizeBehavior(.never)
                 .tabViewBottomAccessory(isEnabled: showAccessory) {
                     UnifiedPendingAccessoryBar(
@@ -1363,7 +1407,7 @@ private struct RootTabView: View {
                     )
                 }
         } else if #available(iOS 26.0, *) {
-            baseTabView
+            content
                 .tabBarMinimizeBehavior(.never)
                 .overlay(alignment: .bottom) {
                     ZStack {
@@ -1382,7 +1426,7 @@ private struct RootTabView: View {
                     .animation(.spring(response: 0.30, dampingFraction: 0.86), value: showAccessory)
                 }
         } else {
-            baseTabView
+            content
                 .overlay(alignment: .bottom) {
                     ZStack {
                         if showAccessory {

@@ -492,9 +492,57 @@ enum ChatCitationProcessor {
         "。", "，", "；", "：", "！", "？", "）", "】", "》", "、"
     ]
 
+    private static let processedCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 256
+        c.totalCostLimit = 2 * 1024 * 1024
+        return c
+    }()
+
+    private static func fastCacheKey(text: String, citations: [Citation]?) -> NSString {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for b in text.utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1_099_511_628_211
+        }
+        if let citations {
+            for cite in citations {
+                hash ^= UInt64(bitPattern: Int64(cite.offset))
+                hash &*= 1_099_511_628_211
+                for source in cite.sources {
+                    for b in source.url.utf8 {
+                        hash ^= UInt64(b)
+                        hash &*= 1_099_511_628_211
+                    }
+                    if let title = source.title {
+                        for b in title.utf8 {
+                            hash ^= UInt64(b)
+                            hash &*= 1_099_511_628_211
+                        }
+                    }
+                }
+            }
+        }
+        return "\(text.utf8.count)|\(citations?.count ?? 0)|\(hash)" as NSString
+    }
+
     /// Strips any raw OpenAI/Codex PUA citation markers outside code blocks, and appends
     /// clickable markdown citation links when structured `citations` are provided.
     static func process(text: String, citations: [Citation]?, streaming: Bool) -> String {
+        let hasCitations = !(citations?.isEmpty ?? true)
+        if !hasCitations && !text.contains(puaStart) {
+            return text
+        }
+        if !streaming {
+            let key = fastCacheKey(text: text, citations: citations)
+            if let hit = processedCache.object(forKey: key) {
+                return hit as String
+            }
+            let cleaned = stripRawMarkers(text, streaming: false)
+            let result = hasCitations ? injectCitationLinks(into: cleaned, citations: citations!) : cleaned
+            processedCache.setObject(result as NSString, forKey: key, cost: result.utf8.count)
+            return result
+        }
         let cleaned = stripRawMarkers(text, streaming: streaming)
         guard let citations, !citations.isEmpty else { return cleaned }
         return injectCitationLinks(into: cleaned, citations: citations)

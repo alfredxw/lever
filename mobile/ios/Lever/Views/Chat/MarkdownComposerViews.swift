@@ -986,6 +986,8 @@ struct MarkdownComposerTextView: UIViewRepresentable {
         guard width > 0 else { return CGSize(width: fallbackWidth, height: minHeight) }
         let fitting = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         let height = min(max(ceil(fitting.height), minHeight), maxHeight)
+        context.coordinator.lastMeasuredHeight = height
+        context.coordinator.lastMeasuredWidth = width
         return CGSize(width: width, height: height)
     }
 
@@ -993,6 +995,8 @@ struct MarkdownComposerTextView: UIViewRepresentable {
         var parent: MarkdownComposerTextView
         var isUpdatingFromSwiftUI = false
         var needsStylingAfterComposition = false
+        var lastMeasuredHeight: CGFloat = -1
+        var lastMeasuredWidth: CGFloat = -1
 
         init(parent: MarkdownComposerTextView) {
             self.parent = parent
@@ -1074,12 +1078,53 @@ struct MarkdownComposerTextView: UIViewRepresentable {
             } else {
                 needsStylingAfterComposition = true
             }
-            markdownView.invalidateIntrinsicContentSize()
+            if !parent.isExpanded {
+                let width = markdownView.bounds.width > 1 ? markdownView.bounds.width : lastMeasuredWidth
+                if width > 1 {
+                    let fitting = markdownView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+                    let nextHeight = min(max(ceil(fitting.height), parent.minHeight), parent.maxHeight)
+                    if abs(nextHeight - lastMeasuredHeight) > 0.5 || abs(width - lastMeasuredWidth) > 0.5 {
+                        lastMeasuredHeight = nextHeight
+                        lastMeasuredWidth = width
+                        markdownView.invalidateIntrinsicContentSize()
+                    }
+                } else {
+                    markdownView.invalidateIntrinsicContentSize()
+                }
+            }
 
             if parent.text != latest {
                 parent.text = latest
             }
         }
+    }
+}
+
+/// Isolates rapidly-changing composer text into an `@Observable` reference box so typing
+/// in the bottom composer never invalidates `ChatDetailView.body` or `TopicDetailView.body`
+/// (avoiding full timeline rebuilds and `UICollectionView` diffs on every keystroke).
+@Observable
+@MainActor
+final class ComposerTextState {
+    var text: String
+
+    init(text: String = "") {
+        self.text = text
+    }
+}
+
+/// Evaluates `build()` inside a dedicated child `View.body` so `@Observable` reads inside the
+/// composer (such as `ComposerTextState.text`, `store.providersByDevice`, `store.skillsByScopeKey`,
+/// `works.drafts`, etc.) only re-evaluate the composer subtree instead of the enclosing timeline view.
+struct IsolatedComposerRegion<Content: View>: View {
+    let build: () -> Content
+
+    init(@ViewBuilder build: @escaping () -> Content) {
+        self.build = build
+    }
+
+    var body: some View {
+        build()
     }
 }
 

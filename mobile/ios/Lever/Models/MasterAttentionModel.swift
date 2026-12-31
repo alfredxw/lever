@@ -85,16 +85,28 @@ struct MasterAttentionItem: Identifiable, Equatable {
     var coalescedRuns: [AutomationRun] = []
 
     var isBlocker: Bool { domain == .blocker }
+    var canQuickActRow: Bool {
+        !isBlocker && isOnline && canControl
+    }
+    var isPendingDecisionAutomation: Bool {
+        guard case .automationRun(_, _, let run, _, _, _) = kind else { return false }
+        if !(run.pendingNotificationRunId ?? "").isEmpty { return true }
+        let hasFollowUp = (run.replyCount ?? 0) > 0
+            || (run.latestRunId != nil && !(run.latestRunId ?? "").isEmpty && run.latestRunId != run.execution?.runId)
+        let status = (hasFollowUp ? run.latestStatus : nil) ?? run.status
+        return status == "waiting_user"
+    }
+    var isFailedAutomation: Bool {
+        guard case .automationRun(_, _, let run, _, _, _) = kind else { return false }
+        let hasFollowUp = (run.replyCount ?? 0) > 0
+            || (run.latestRunId != nil && !(run.latestRunId ?? "").isEmpty && run.latestRunId != run.execution?.runId)
+        let status = (hasFollowUp ? run.latestStatus : nil) ?? run.status
+        let err = (hasFollowUp ? run.latestError : run.error)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return status == "failed" || !err.isEmpty
+    }
     var isBatchCleanable: Bool {
         if isBlocker || !isOnline || !canControl { return false }
-        if case .automationRun(_, _, let run, _, _, _) = kind {
-            if !(run.pendingNotificationRunId ?? "").isEmpty { return false }
-            let hasFollowUp = (run.replyCount ?? 0) > 0
-                || (run.latestRunId != nil && !(run.latestRunId ?? "").isEmpty && run.latestRunId != run.execution?.runId)
-            let status = (hasFollowUp ? run.latestStatus : nil) ?? run.status
-            let err = (hasFollowUp ? run.latestError : run.error)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if status == "waiting_user" || status == "failed" || !err.isEmpty { return false }
-        }
+        if isPendingDecisionAutomation || isFailedAutomation { return false }
         return true
     }
 
@@ -589,11 +601,12 @@ enum MasterAttentionProjector {
                     ?? effectiveSummary?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                     ?? (isFailed ? L("自动化执行失败，可立即重跑或忽略", "Automation run failed; retry or dismiss")
                         : L("自动化产生待确认结果", "Automation produced items to review"))
+                let hasPendingDecision = pendingRunId != nil
                 let badge = isFailed ? L("巡检异常", "Failed")
-                    : isWaiting ? L("等待处理", "Waiting")
-                    : run.execution?.reportState == "kept" && pendingRunId == nil && !works.hasPendingRunWorkItems(deviceId, run)
+                    : (isWaiting || hasPendingDecision) ? L("待确认", "Needs action")
+                    : run.execution?.reportState == "kept" && !works.hasPendingRunWorkItems(deviceId, run)
                         ? L("已读", "Read") : L("自动化提案", "Proposal")
-                let tone: MasterAttentionBadgeTone = isFailed ? .danger : (isWaiting ? .attention : .info)
+                let tone: MasterAttentionBadgeTone = isFailed ? .danger : ((isWaiting || hasPendingDecision) ? .attention : .info)
                 let ts = LeverDate.timestamp(run.latestActivityAt ?? run.latestFinishedAt ?? run.finishedAt ?? run.createdAt)
 
                 if canCoalesce {

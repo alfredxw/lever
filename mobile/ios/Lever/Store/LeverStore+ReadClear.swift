@@ -1144,6 +1144,9 @@ extension LeverStore {
             map[sessionId] = (bestStatus, nextPending)
         }
 
+        // Fresh history and realtime events already update these two collections.
+        // The open chat also contains disk snapshots and older pages, which can
+        // still say "running" or "pending" after the host has cleared the session.
         for run in liveRunsByDevice[deviceId] ?? [] where run.superseded != true {
             guard let sid = run.sessionId, isForegroundVisibleRun(deviceId: deviceId, run: run) else { continue }
             let st = run.status ?? ""
@@ -1161,32 +1164,6 @@ extension LeverStore {
         }
         for (sid, count) in overviewPendingBySession where count > 0 {
             merge(sessionId: sid, status: "waiting_user", pending: count, accumulatePending: false)
-        }
-
-        // Also overlay the currently open conversation's freshly loaded runs/requests
-        // so newly started runs immediately block clearing before the next overview poll.
-        // Uses `@ObservationIgnored` `currentActiveChatKey` so navigation push/pop never
-        // subscribes Root/Tab/Feed/Works views to `activeChatKey` transitions.
-        if let activeKey = currentActiveChatKey,
-           let parsed = parseChatKey(activeKey),
-           parsed.deviceId == deviceId,
-           let records = chatRecordsByKey[activeKey] {
-            var pendingBySession: [String: Int] = [:]
-            for req in records where req.kind == "request" && req.status == "pending" {
-                if let sid = req.sessionId, !sid.isEmpty {
-                    pendingBySession[sid, default: 0] += 1
-                }
-            }
-            for run in records where run.kind == "run" && run.superseded != true {
-                guard let sid = run.sessionId, !sid.isEmpty, isForegroundVisibleRun(deviceId: deviceId, run: run) else { continue }
-                let st = run.status ?? ""
-                if blocksClearingRunStatus(st) {
-                    merge(sessionId: sid, status: st, pending: 0, accumulatePending: false)
-                }
-            }
-            for (sid, count) in pendingBySession where count > 0 {
-                merge(sessionId: sid, status: "waiting_user", pending: count, accumulatePending: false)
-            }
         }
 
         // Overlay in-flight optimistic sends so navigating back to Feed or opening the Drawer

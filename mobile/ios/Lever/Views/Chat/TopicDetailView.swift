@@ -29,7 +29,17 @@ struct TopicDetailView: View {
     @State private var lastBidirectionalMainReadKey: String = ""
     @State private var isVisible = false
     @State private var isLaunchingNewTopic = false
-    @State private var replyText = ""
+    @State private var replyTextState = ComposerTextState()
+    private var replyText: String {
+        get { replyTextState.text }
+        nonmutating set { replyTextState.text = newValue }
+    }
+    private var replyTextBinding: Binding<String> {
+        Binding(
+            get: { replyTextState.text },
+            set: { replyTextState.text = $0 }
+        )
+    }
     @State private var selectedWorkingCopyId: String? = nil
     @State private var selectedProviderId: String?
     @State private var selectedModelId: String?
@@ -118,7 +128,7 @@ struct TopicDetailView: View {
         _currentTopicId = State(initialValue: route.topicId)
         let key = store.topicDraftKey(deviceId: route.deviceId, topicId: route.topicId)
         if let draft = store.composerDraft(forKey: key) {
-            _replyText = State(initialValue: draft.text)
+            _replyTextState = State(initialValue: ComposerTextState(text: draft.text))
             _draftReferences = State(initialValue: draft.references)
             _draftAttachments = State(initialValue: draft.attachments.map(DraftAttachmentItem.fromPersisted))
             _sideModeEnabled = State(initialValue: draft.side == true)
@@ -490,16 +500,25 @@ struct TopicDetailView: View {
                 topicId: currentTopicId,
                 run: run
             )
+            let runRequests = topic.requestsByRun[run.id] ?? []
+            let isTerminalRun = run.status == "completed"
+                || run.status == "failed"
+                || run.status == "interrupted"
+                || run.status == "cancelled"
+            let needsBusyState = (run.id == lastRunId)
+                || !isTerminalRun
+                || !runRequests.isEmpty
+                || !delegations.isEmpty
             return DisplayRun(
                 id: viewID,
                 run: run,
-                requests: topic.requestsByRun[run.id] ?? [],
+                requests: runRequests,
                 agentName: curAgentName,
                 agentAvatar: curAvatar,
                 agentAvatarSpec: curAvatarSpec,
                 agentRoots: curRoots,
                 primaryRootId: curPrimaryRootId,
-                isBusy: isSending,
+                isBusy: isSending && needsBusyState,
                 isSessionCleared: topic.isCleared,
                 canRetry: run.id == lastRunId,
                 syncTransition: syncTransition,
@@ -981,28 +1000,30 @@ struct TopicDetailView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if !isLaunchingNewTopic,
-               !isSideMode,
-               let active = activeTopicRun,
-               active.isBackgroundWaiting {
-                let targetDevice = store.devices.first(where: { $0.id == route.deviceId })
-                let canStopBackground = active.canFinishWaiting == true
-                    && targetDevice?.online == true
-                    && targetDevice?.revoked != true
-                    && targetDevice?.draining != true
-                    && targetDevice?.node?.draining != true
-                    && targetDevice?.node?.readOnlyFs != true
-                    && store.hasNativeOwner(route.deviceId)
-                BackgroundTasksBarView(
-                    run: active,
-                    canStop: canStopBackground,
-                    isStopping: isSending,
-                    onStop: {
-                        handleRunAction(runId: active.id, kind: "finish_waiting")
-                    }
-                )
-                .equatable()
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+            IsolatedComposerRegion {
+                if !isLaunchingNewTopic,
+                   !isSideMode,
+                   let active = activeTopicRun,
+                   active.isBackgroundWaiting {
+                    let targetDevice = store.devices.first(where: { $0.id == route.deviceId })
+                    let canStopBackground = active.canFinishWaiting == true
+                        && targetDevice?.online == true
+                        && targetDevice?.revoked != true
+                        && targetDevice?.draining != true
+                        && targetDevice?.node?.draining != true
+                        && targetDevice?.node?.readOnlyFs != true
+                        && store.hasNativeOwner(route.deviceId)
+                    BackgroundTasksBarView(
+                        run: active,
+                        canStop: canStopBackground,
+                        isStopping: isSending,
+                        onStop: {
+                            handleRunAction(runId: active.id, kind: "finish_waiting")
+                        }
+                    )
+                    .equatable()
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
 
             let sessionDelegations = topicSessionDelegations
@@ -1050,7 +1071,13 @@ struct TopicDetailView: View {
                 topicQueuedBar
             }
 
-            topicComposer
+            IsolatedComposerRegion {
+                topicComposer
+                    .onChange(of: replyTextState.text) { _, _ in
+                        suggestionDismissed = false
+                        persistCurrentDraft(immediate: false)
+                    }
+            }
         }
         .animation(.easeOut(duration: 0.2), value: inlineError != nil)
         .animation(.easeInOut(duration: 0.16), value: isLaunchingNewTopic)
@@ -1420,10 +1447,6 @@ struct TopicDetailView: View {
         }
 
         let trackingDraft = loading
-        .onChange(of: replyText) { _, _ in
-            suggestionDismissed = false
-            persistCurrentDraft(immediate: false)
-        }
         .onChange(of: draftReferences) { _, _ in
             persistCurrentDraft(immediate: false)
         }
@@ -1700,7 +1723,7 @@ struct TopicDetailView: View {
                 onToggleSide: (canStartSide || isSideMode) ? {
                     toggleSideMode(focusInline: false)
                 } : nil,
-                text: $replyText,
+                text: replyTextBinding,
                 composeNewTopic: nil,
                 isLaunchingNewTopic: isLaunchingNewTopic,
                 hasOtherNewTopicDraft: otherModeHasDraft,
@@ -2825,7 +2848,7 @@ struct TopicDetailView: View {
 
                 HStack(alignment: .top, spacing: 4) {
                     MarkdownComposerTextView(
-                        text: $replyText,
+                        text: replyTextBinding,
                         isFocused: $inputFocused,
                         placeholder: editingQueuedRun != nil
                             ? L("编辑排队消息…", "Edit queued message…")
@@ -3403,6 +3426,7 @@ struct TopicDetailView: View {
         originIsChatComposer: Bool,
         chatKey: String?
     ) {
+        let pendingUploadId = draftAttachments.first { $0.id == draftId }?.pendingUploadId
         let devId = route.deviceId
         let agentId = route.agentId
         let task = Task {
@@ -3415,6 +3439,7 @@ struct TopicDetailView: View {
                     fileName: fileName,
                     fileURL: fileURL,
                     fileSize: fileSize,
+                    pendingUploadId: pendingUploadId,
                     onProgress: { fraction in
                         if activeDraftKey == originDraftKey {
                             updateDraftAttachment(draftId) { $0.progress = fraction }
@@ -3446,6 +3471,7 @@ struct TopicDetailView: View {
                             $0.isUploading = false
                             $0.isVideo = isVideo || ref.isVideo
                             $0.progress = nil
+                            $0.pendingUploadId = nil
                             $0.retryFileURL = nil
                             $0.localPreviewURL = nil
                             $0.fileSize = ref.size ?? fileSize
@@ -3478,6 +3504,7 @@ struct TopicDetailView: View {
                     updateDraftAttachment(draftId) {
                         $0.isUploading = false
                         $0.progress = nil
+                        $0.pendingUploadId = (error as? PendingUploadError)?.uploadId
                         $0.retryFileURL = fileURL
                         $0.fileSize = fileSize
                         $0.error = error.localizedDescription
@@ -3502,7 +3529,7 @@ struct TopicDetailView: View {
             updateDraftAttachment(id) {
                 $0.isUploading = true
                 $0.error = nil
-                $0.progress = 0
+                $0.progress = item.pendingUploadId == nil ? 0 : 1
             }
             let originIsNewTopic = isLaunchingNewTopic
             startFileAttachmentUpload(

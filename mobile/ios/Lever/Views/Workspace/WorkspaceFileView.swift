@@ -3,6 +3,22 @@ import Textual
 import UIKit
 import WebKit
 
+struct WorkspaceLiveFileSignal: Equatable, Sendable {
+    var version: Int = 0
+    var rootId: String? = nil
+    var paths: Set<String> = []
+    var overflow: Bool = false
+
+    func affects(rootId targetRootId: String, filePath: String) -> Bool {
+        guard version > 0 else { return false }
+        if overflow { return true }
+        if let rootId, !rootId.isEmpty, rootId != targetRootId { return false }
+        if paths.contains(filePath) { return true }
+        let trimmed = filePath.hasPrefix("./") ? String(filePath.dropFirst(2)) : filePath
+        return paths.contains(trimmed)
+    }
+}
+
 struct WorkspaceFileView: View {
     let device: DeviceInfo
     let agentId: String
@@ -11,7 +27,7 @@ struct WorkspaceFileView: View {
     var sessionId: String? = nil
     var highlightLine: Int? = nil
     var initialHTMLPreview: Bool = false
-    var liveVersion: Int = 0
+    var liveSignal: WorkspaceLiveFileSignal = WorkspaceLiveFileSignal()
     var onOpenFile: ((String, Int?) -> Void)? = nil
     var onOpenDirectory: ((String) -> Void)? = nil
 
@@ -82,7 +98,7 @@ struct WorkspaceFileView: View {
         sessionId: String? = nil,
         highlightLine: Int? = nil,
         initialHTMLPreview: Bool = false,
-        liveVersion: Int = 0,
+        liveSignal: WorkspaceLiveFileSignal = WorkspaceLiveFileSignal(),
         onOpenFile: ((String, Int?) -> Void)? = nil,
         onOpenDirectory: ((String) -> Void)? = nil
     ) {
@@ -93,7 +109,7 @@ struct WorkspaceFileView: View {
         self.sessionId = sessionId
         self.highlightLine = highlightLine
         self.initialHTMLPreview = initialHTMLPreview
-        self.liveVersion = liveVersion
+        self.liveSignal = liveSignal
         self.onOpenFile = onOpenFile
         self.onOpenDirectory = onOpenDirectory
         let kind = WorkspaceFileKind.classify(path: filePath)
@@ -270,8 +286,8 @@ struct WorkspaceFileView: View {
         .task(id: retryToken) {
             await loadFile()
         }
-        .onChange(of: liveVersion) { _, _ in
-            guard !isHost else { return }
+        .onChange(of: liveSignal) { _, next in
+            guard !isHost, next.affects(rootId: root.id, filePath: filePath) else { return }
             if hasUnsavedChanges {
                 toastMessage = L("文件已在磁盘更新，请重新加载或保存副本", "File changed on disk — reload before saving")
                 return

@@ -2657,13 +2657,15 @@ private struct RunItemImageThumbnail: View {
     }
 
     var body: some View {
+        let key = cacheKey
+        let displayImage = image ?? RunItemImageCache.shared.object(forKey: key)
         Group {
-            if let image {
+            if let displayImage {
                 Button {
                     Haptics.light()
-                    previewImage?(image, title: file.displayName)
+                    previewImage?(displayImage, title: file.displayName)
                 } label: {
-                    Image(uiImage: image)
+                    Image(uiImage: displayImage)
                         .resizable()
                         .scaledToFill()
                         .frame(width: 112, height: 76)
@@ -2699,8 +2701,9 @@ private struct RunItemImageThumbnail: View {
                     )
             }
         }
-        .task(id: cacheKey) {
-            if let cached = RunItemImageCache.shared.object(forKey: cacheKey) {
+        .task(id: displayImage == nil ? key : nil) {
+            guard displayImage == nil else { return }
+            if let cached = RunItemImageCache.shared.object(forKey: key) {
                 image = cached
                 return
             }

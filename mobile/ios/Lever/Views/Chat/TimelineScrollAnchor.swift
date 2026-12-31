@@ -284,6 +284,10 @@ struct TimelineFollowTracker: Equatable {
 
 // MARK: - Anchor-Locked Single-Column Timeline Layout
 
+private final class TimelineSelfSizingInvalidationContext: UICollectionViewLayoutInvalidationContext {
+    var isSelfSizingIncremental = false
+}
+
 /// Single-column upright chat timeline layout engineered for zero-jump scrolling:
 /// - O(log N) visible-rect layout queries with binary search
 /// - Atomic `contentOffsetAdjustment` during self-sizing so earlier cells materializing or resizing
@@ -334,6 +338,23 @@ final class TimelineCollectionLayout: UICollectionViewLayout {
     private var unconsumedOffsetAdjustmentY: CGFloat = 0
     private var pendingBottomPinVerification: Bool = false
     private var pendingInlineResizeFollowSync: Bool = false
+    private var skipNextPrepare: Bool = false
+
+    override class var invalidationContextClass: AnyClass {
+        TimelineSelfSizingInvalidationContext.self
+    }
+
+    override func invalidateLayout(with context: UICollectionViewLayoutInvalidationContext) {
+        if let selfSizing = context as? TimelineSelfSizingInvalidationContext,
+           selfSizing.isSelfSizingIncremental,
+           !context.invalidateEverything,
+           !context.invalidateDataSourceCounts {
+            skipNextPrepare = true
+        } else {
+            skipNextPrepare = false
+        }
+        super.invalidateLayout(with: context)
+    }
 
     var onLayoutMetricsUpdated: (() -> Void)?
     var onProgrammaticAboveHeightShift: ((CGFloat) -> Void)?
@@ -458,6 +479,12 @@ final class TimelineCollectionLayout: UICollectionViewLayout {
         super.prepare()
         guard let cv = collectionView else { return }
         let boundsWidth = cv.bounds.width
+        if skipNextPrepare {
+            skipNextPrepare = false
+            if frames.count == itemIDs.count && abs(boundsWidth - lastPreparedWidth) <= 0.5 {
+                return
+            }
+        }
         lastPreparedWidth = boundsWidth
         let width = max(0, boundsWidth - horizontalInset * 2)
 
@@ -700,6 +727,7 @@ final class TimelineCollectionLayout: UICollectionViewLayout {
         context.contentSizeAdjustment = CGSize(width: 0, height: delta)
         let affected = (idx..<itemIDs.count).map { IndexPath(item: $0, section: 0) }
         context.invalidateItems(at: affected)
+        (context as? TimelineSelfSizingInvalidationContext)?.isSelfSizingIncremental = true
         onLayoutMetricsUpdated?()
         return context
     }
@@ -2185,7 +2213,11 @@ where Item.ID == String {
         guard lastEmittedChrome != state else { return }
         lastEmittedChrome = state
         guard let callback = currentConfig?.onScrollChromeChange else { return }
-        if isApplyingConfiguration || collectionView.isInLayoutSubviews || collectionView.isRunningAfterLayout {
+        if isApplyingConfiguration
+            || collectionView.isInLayoutSubviews
+            || collectionView.isRunningAfterLayout
+            || isUserScrolling
+            || layout.isProgrammaticAnimating {
             guard !hasScheduledChromeEmit else { return }
             hasScheduledChromeEmit = true
             DispatchQueue.main.async { [weak self] in
@@ -2634,7 +2666,7 @@ where Item.ID == String {
     // MARK: - UIScrollViewDelegate
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        resignEmptyTextViewFirstResponders(in: collectionView)
+        resignEmptyTextViewFirstResponders()
         hasUserScrolled = true
         layout.clearInlineResize()
         layout.isUserInteracting = true
@@ -2869,17 +2901,32 @@ where Item.ID == String {
     /// Resigns any non-editable `UITextView` stuck as first responder with an empty selection
     /// so stale responder state never interferes with scrolling or subsequent tap handling,
     /// while preserving intentional non-empty text selections across short scrolls.
-    private func resignEmptyTextViewFirstResponders(in view: UIView) {
+    private func resignEmptyTextViewFirstResponders() {
+        if InlineSelectableTextViewPool.shared.resignEmptyFirstResponderIfNeeded() {
+            return
+        }
+        guard InlineSelectableTextViewPool.shared.hasEmbeddedFallbackPresent else { return }
+        for cell in collectionView.visibleCells {
+            if resignEmptyTextViewFirstResponder(in: cell) {
+                return
+            }
+        }
+    }
+
+    private func resignEmptyTextViewFirstResponder(in view: UIView) -> Bool {
         if let textView = view as? UITextView,
            !textView.isEditable,
            textView.isFirstResponder,
            textView.selectedRange.length == 0 {
             _ = textView.resignFirstResponder()
-            return
+            return true
         }
         for subview in view.subviews {
-            resignEmptyTextViewFirstResponders(in: subview)
+            if resignEmptyTextViewFirstResponder(in: subview) {
+                return true
+            }
         }
+        return false
     }
 
     private func hasRecentInlineResizeTap() -> Bool {

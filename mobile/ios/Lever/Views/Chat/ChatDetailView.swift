@@ -54,7 +54,7 @@ struct ChatDetailView: View {
         let initialKey = resolvedChatId.map { store.chatDraftKey(deviceId: route.deviceId, chatId: $0) }
             ?? store.newChatDraftKey(deviceId: route.deviceId, agentId: route.agentId)
         if let draft = store.composerDraft(forKey: initialKey) {
-            _composerText = State(initialValue: draft.text)
+            _composerTextState = State(initialValue: ComposerTextState(text: draft.text))
             _composeNewTopic = State(initialValue: route.startWithNewTopic ? true : draft.composeNewTopic)
             _sideModeEnabled = State(initialValue: draft.side == true)
             _selectedWorkingCopyId = State(initialValue: draft.workingCopyId)
@@ -150,7 +150,17 @@ struct ChatDetailView: View {
     @State private var deferredMarkReadTask: Task<Void, Never>? = nil
 
     // Desktop-aligned Composer state (Default: Topic mode!)
-    @State private var composerText = ""
+    @State private var composerTextState = ComposerTextState()
+    private var composerText: String {
+        get { composerTextState.text }
+        nonmutating set { composerTextState.text = newValue }
+    }
+    private var composerTextBinding: Binding<String> {
+        Binding(
+            get: { composerTextState.text },
+            set: { composerTextState.text = $0 }
+        )
+    }
     @State private var composeNewTopic = false
     @State private var sideModeEnabled = false
     @State private var selectedProviderId: String?
@@ -503,7 +513,7 @@ struct ChatDetailView: View {
             )
             let shouldHighlight = arrivalState.shouldHighlightArrival(for: viewID)
             switch entry {
-            case .mainRun(let run, _):
+            case .mainRun(let run, let requests):
                 let delegations = (outgoingDelegations?[run.id] ?? []).compactMap { item -> DelegatedRunSpec? in
                     guard item.isBackgroundTopic, let topic = embedded[item.sessionId] else { return item }
                     guard topic.opening?.originRunId == run.id, (item.turn ?? 1) == 1 else { return nil }
@@ -532,6 +542,14 @@ struct ChatDetailView: View {
                         run: run
                     )
                 }
+                let isTerminalRun = run.status == "completed"
+                    || run.status == "failed"
+                    || run.status == "interrupted"
+                    || run.status == "cancelled"
+                let needsBusyState = (run.id == lastMainRunId)
+                    || !isTerminalRun
+                    || !requests.isEmpty
+                    || !delegations.isEmpty
                 return DisplayEntry(
                     id: viewID,
                     entry: entry,
@@ -540,7 +558,7 @@ struct ChatDetailView: View {
                     agentAvatarSpec: curAvatarSpec,
                     agentRoots: curRoots,
                     primaryRootId: curPrimaryRootId,
-                    isBusy: isSending,
+                    isBusy: isSending && needsBusyState,
                     isSessionCleared: mainCleared,
                     watchSummary: nil,
                     canRetry: run.id == lastMainRunId,
@@ -1093,27 +1111,29 @@ struct ChatDetailView: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    if let cid = currentChatId,
-                       let active = activeMainRun,
-                       active.isBackgroundWaiting {
-                        let targetDevice = store.devices.first(where: { $0.id == route.deviceId })
-                        let canStopBackground = active.canFinishWaiting == true
-                            && targetDevice?.online == true
-                            && targetDevice?.revoked != true
-                            && targetDevice?.draining != true
-                            && targetDevice?.node?.draining != true
-                            && targetDevice?.node?.readOnlyFs != true
-                            && store.hasNativeOwner(route.deviceId)
-                        BackgroundTasksBarView(
-                            run: active,
-                            canStop: canStopBackground,
-                            isStopping: isSending,
-                            onStop: {
-                                handleRunAction(chatId: cid, runId: active.id, kind: "finish_waiting")
-                            }
-                        )
-                        .equatable()
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    IsolatedComposerRegion {
+                        if let cid = currentChatId,
+                           let active = activeMainRun,
+                           active.isBackgroundWaiting {
+                            let targetDevice = store.devices.first(where: { $0.id == route.deviceId })
+                            let canStopBackground = active.canFinishWaiting == true
+                                && targetDevice?.online == true
+                                && targetDevice?.revoked != true
+                                && targetDevice?.draining != true
+                                && targetDevice?.node?.draining != true
+                                && targetDevice?.node?.readOnlyFs != true
+                                && store.hasNativeOwner(route.deviceId)
+                            BackgroundTasksBarView(
+                                run: active,
+                                canStop: canStopBackground,
+                                isStopping: isSending,
+                                onStop: {
+                                    handleRunAction(chatId: cid, runId: active.id, kind: "finish_waiting")
+                                }
+                            )
+                            .equatable()
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
 
                     if let cid = currentChatId {
@@ -1213,7 +1233,13 @@ struct ChatDetailView: View {
                         )
                     }
 
-                    desktopAlignedComposer
+                    IsolatedComposerRegion {
+                        desktopAlignedComposer
+                            .onChange(of: composerTextState.text) { _, _ in
+                                suggestionDismissed = false
+                                persistCurrentDraft(immediate: false)
+                            }
+                    }
                 }
                 .onChange(of: store.pendingMasterQuote, initial: true) { _, nextQuote in
                     guard isMasterChat, let nextQuote else { return }
@@ -1524,10 +1550,6 @@ struct ChatDetailView: View {
                 }
             }
         }
-        .onChange(of: composerText) { _, _ in
-            suggestionDismissed = false
-            persistCurrentDraft(immediate: false)
-        }
         .onChange(of: composeNewTopic) { _, newValue in
             if !newValue && comparisonSlots != nil {
                 comparisonSlots = nil
@@ -1805,7 +1827,7 @@ struct ChatDetailView: View {
                     showExpandedComposer = false
                     performContextReset(mode: "summary")
                 } : nil,
-                text: $composerText,
+                text: composerTextBinding,
                 composeNewTopic: $composeNewTopic,
                 workingCopies: isSideMode ? [] : (agentRecord?.groups ?? []),
                 selectedWorkingCopyId: $selectedWorkingCopyId,
@@ -2198,7 +2220,7 @@ struct ChatDetailView: View {
                 isBusy: item.isBusy,
                 isSessionCleared: item.isSessionCleared,
                 canRetry: item.canRetry,
-                canEditSent: agentRecord?.archived != true && activeMainRun == nil && store.hasNativeOwner(route.deviceId),
+                canEditSent: agentRecord?.archived != true && snapshot.mainActiveRun == nil && store.hasNativeOwner(route.deviceId),
                 automationName: works?.planName(device: route.deviceId, automationId: run.automationId),
                 onOpenAutomation: onOpenAutomationPlan.map { handler in
                     { aid in handler(PlanRoute(deviceId: route.deviceId, planId: aid)) }
@@ -2727,7 +2749,7 @@ struct ChatDetailView: View {
 
                 HStack(alignment: .top, spacing: 4) {
                     MarkdownComposerTextView(
-                        text: $composerText,
+                        text: composerTextBinding,
                         isFocused: $inputFocused,
                         placeholder: isComparing
                             ? L("输入要对比的提示词，将同时发给所选 Agent…", "Enter a prompt to compare across selected Agents…")
@@ -3834,6 +3856,7 @@ struct ChatDetailView: View {
         targetAgentId: String,
         originDraftKey: String
     ) {
+        let pendingUploadId = draftAttachments.first { $0.id == draftId }?.pendingUploadId
         let devId = route.deviceId
         let task = Task {
             defer { attachmentUploadTasks.removeValue(forKey: draftId) }
@@ -3845,6 +3868,7 @@ struct ChatDetailView: View {
                     fileName: fileName,
                     fileURL: fileURL,
                     fileSize: fileSize,
+                    pendingUploadId: pendingUploadId,
                     onProgress: { fraction in
                         if activeDraftKey == originDraftKey {
                             updateDraftAttachment(draftId) { $0.progress = fraction }
@@ -3876,6 +3900,7 @@ struct ChatDetailView: View {
                             $0.isUploading = false
                             $0.isVideo = isVideo || ref.isVideo
                             $0.progress = nil
+                            $0.pendingUploadId = nil
                             $0.retryFileURL = nil
                             $0.localPreviewURL = nil
                             $0.fileSize = ref.size ?? fileSize
@@ -3903,6 +3928,7 @@ struct ChatDetailView: View {
                     updateDraftAttachment(draftId) {
                         $0.isUploading = false
                         $0.progress = nil
+                        $0.pendingUploadId = (error as? PendingUploadError)?.uploadId
                         $0.retryFileURL = fileURL
                         $0.fileSize = fileSize
                         $0.error = error.localizedDescription
@@ -3927,7 +3953,7 @@ struct ChatDetailView: View {
             updateDraftAttachment(id) {
                 $0.isUploading = true
                 $0.error = nil
-                $0.progress = 0
+                $0.progress = item.pendingUploadId == nil ? 0 : 1
             }
             startFileAttachmentUpload(
                 draftId: id,

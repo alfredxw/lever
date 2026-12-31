@@ -21,9 +21,15 @@ struct MasterWorkingBarsView: View {
     }
 
     private func bar(low: CGFloat, high: CGFloat, delay: Double) -> some View {
-        RoundedRectangle(cornerRadius: 1, style: .continuous)
+        let minScale = max(0.2, low / max(high, 1))
+        return RoundedRectangle(cornerRadius: 1, style: .continuous)
             .fill(LeverTheme.runningEmerald)
-            .frame(width: 2, height: reduceMotion ? high * 0.85 : (pulse ? high : low))
+            .frame(width: 2, height: high)
+            .scaleEffect(
+                x: 1,
+                y: reduceMotion ? 0.85 : (pulse ? 1.0 : minScale),
+                anchor: .bottom
+            )
             .opacity(reduceMotion ? 0.9 : (pulse ? 1.0 : 0.55))
             .animation(
                 reduceMotion

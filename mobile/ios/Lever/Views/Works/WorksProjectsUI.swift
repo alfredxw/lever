@@ -1049,13 +1049,41 @@ struct WorksGlobalReviewSection: View {
     }
 
     var body: some View {
-        let items = filtered(segment)
+        var doneCount = 0
+        var deferredCount = 0
+        var cancelledCount = 0
+        var duplicateCount = 0
+        var items: [BoardTask] = []
+        for task in tasks {
+            let isDone = task.status == .done
+            let isDeferred = task.isTaskSnoozed(now: now)
+            let isCancelled = task.isCancelled || (task.status == .closed && !task.isDuplicate)
+            let isDuplicate = task.isDuplicate
+            if isDone { doneCount += 1 }
+            if isDeferred { deferredCount += 1 }
+            if isCancelled { cancelledCount += 1 }
+            if isDuplicate { duplicateCount += 1 }
+            switch segment {
+            case .done where isDone,
+                 .deferred where isDeferred,
+                 .cancelled where isCancelled,
+                 .duplicate where isDuplicate:
+                items.append(task)
+            default:
+                break
+            }
+        }
 
-        VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 12) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
                     ForEach(GlobalReviewSegment.allCases) { seg in
-                        let count = filtered(seg).count
+                        let count: Int = switch seg {
+                        case .done: doneCount
+                        case .deferred: deferredCount
+                        case .cancelled: cancelledCount
+                        case .duplicate: duplicateCount
+                        }
                         let active = segment == seg
                         Button {
                             Haptics.light()
@@ -1093,7 +1121,7 @@ struct WorksGlobalReviewSection: View {
                         .padding(.vertical, 18)
                 }
             } else {
-                LazyVStack(spacing: 0) {
+                VStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { idx, task in
                         reviewRow(task)
                         if idx < items.count - 1 {

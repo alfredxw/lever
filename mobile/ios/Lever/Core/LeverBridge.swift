@@ -63,16 +63,25 @@ private struct NativeOfflineRequestPayload: Encodable {
     let replaceSlot: String?
 }
 
+struct PendingUploadError: LocalizedError {
+    let uploadId: String
+    let errorDescription: String?
+}
+
 private struct RawEnvelope: Decodable {
     let ok: Bool
     let source: String?
     let error: String?
     let status: Int?
     let connectionLost: Bool?
+    let pendingUploadId: String?
 
     func validate() throws {
         guard !ok else { return }
         let message = error ?? L("操作失败", "Operation failed")
+        if let pendingUploadId {
+            throw PendingUploadError(uploadId: pendingUploadId, errorDescription: message)
+        }
         if let status { throw LeverCoreError.http(status, message) }
         if connectionLost == true { throw LeverCoreError.connectionLost(message) }
         throw LeverCoreError.message(message)
@@ -329,6 +338,7 @@ final class LeverBridge: @unchecked Sendable {
     }
 
     func uploadAttachmentFile(
+        pendingUploadId: String?,
         transferId: String,
         deviceId: String,
         chatId: String,
@@ -337,6 +347,7 @@ final class LeverBridge: @unchecked Sendable {
         filePath: String
     ) async throws -> AttachmentRef {
         let req = NativeAttachmentUploadRequest(
+            pendingUploadId: pendingUploadId,
             transferId: transferId,
             deviceId: deviceId,
             chatId: chatId,

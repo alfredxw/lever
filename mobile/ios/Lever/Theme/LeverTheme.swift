@@ -550,7 +550,8 @@ struct AgentAvatarView: View {
             Circle()
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
         )
-        .task(id: "\(imageTaskKey)|\(imageToDisplay == nil)") {
+        .task(id: imageToDisplay == nil ? imageTaskKey : "") {
+            guard imageToDisplay == nil else { return }
             let key = imageTaskKey
             guard !key.isEmpty, let request = avatarImageRequest, let store else {
                 if loadedImage != nil {
