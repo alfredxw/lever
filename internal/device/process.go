@@ -500,7 +500,7 @@ type Process struct {
 	Frames          chan json.RawMessage
 	Done            chan struct{}
 	in              io.WriteCloser
-	inClosed        bool
+	inClosed        atomic.Bool
 	mu              sync.Mutex
 	err             error
 	stderr          tailBuffer
@@ -711,12 +711,9 @@ func drainReader(readerDone, closing <-chan struct{}, out *activityReader, ioDra
 }
 
 func (p *Process) closeStdin() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.inClosed || p.in == nil {
+	if p.in == nil || !p.inClosed.CompareAndSwap(false, true) {
 		return nil
 	}
-	p.inClosed = true
 	return p.in.Close()
 }
 
@@ -736,7 +733,7 @@ func (p *Process) Alive() bool {
 func (p *Process) Send(v any) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.inClosed {
+	if p.inClosed.Load() {
 		return os.ErrClosed
 	}
 	return json.NewEncoder(p.in).Encode(v)
@@ -789,17 +786,18 @@ func (p *Process) close(immediate bool) {
 	}
 	p.once.Do(func() {
 		close(p.closing)
+		if immediate {
+			_ = p.tree.kill()
+			_ = p.closeStdin()
+			<-p.Done
+			return
+		}
 		_ = p.closeStdin()
 		select {
 		case <-p.exited:
 			<-p.Done
 			return
 		default:
-		}
-		if immediate {
-			_ = p.tree.kill()
-			<-p.Done
-			return
 		}
 		if p.stdinCloseGrace > 0 {
 			timer := time.NewTimer(p.stdinCloseGrace)

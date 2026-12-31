@@ -498,13 +498,13 @@ func SupportsLoginProfile(config model.Provider) bool {
 // Only expose authentication confirmed by the selected runtime. Neither command
 // output nor account credentials are part of the provider list.
 func LoginStatus(ctx context.Context, config model.Provider, path string) string {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	switch config.PluginID {
 	case "lever.codex":
-		client, err := openDiscovery(ctx, config, "", nil)
+		codexCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		client, err := openDiscovery(codexCtx, config, "", nil)
 		if err != nil {
-			if HasLocalAuthHint(ctx, config) {
+			if HasLocalAuthHint(codexCtx, config) {
 				return "signedIn"
 			}
 			return ""
@@ -529,7 +529,7 @@ func LoginStatus(ctx context.Context, config model.Provider, path string) string
 			}
 			return "signedOut"
 		}
-		if HasLocalAuthHint(ctx, config) {
+		if HasLocalAuthHint(claudeCtx, config) {
 			return "signedIn"
 		}
 	case "lever.pi", "lever.dsh", "lever.antigravity":

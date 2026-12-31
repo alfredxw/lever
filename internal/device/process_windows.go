@@ -185,7 +185,7 @@ func lookupWindowsInterpreter(name string) (string, []string) {
 }
 
 type processTree struct {
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	job    windows.Handle
 	proc   *os.Process
 	reaped bool
@@ -276,25 +276,22 @@ func (t *processTree) attachAndResume(cmd *exec.Cmd) error {
 func (t *processTree) terminate() error { return nil }
 
 func (t *processTree) kill() error {
-	t.mu.Lock()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	if t.reaped {
-		t.mu.Unlock()
 		return nil
 	}
-	job, proc := t.job, t.proc
-	t.mu.Unlock()
-
-	if job != 0 {
-		if err := windows.TerminateJobObject(job, 1); err != nil {
-			if active, qErr := jobActiveProcesses(job); qErr == nil && active == 0 {
+	if t.job != 0 {
+		if err := windows.TerminateJobObject(t.job, 1); err != nil {
+			if active, qErr := jobActiveProcesses(t.job); qErr == nil && active == 0 {
 				return nil
 			}
 			return err
 		}
 		return nil
 	}
-	if proc != nil {
-		return proc.Kill()
+	if t.proc != nil {
+		return t.proc.Kill()
 	}
 	return nil
 }

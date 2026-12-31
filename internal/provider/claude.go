@@ -846,8 +846,11 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 		isAsyncBash := ok && !isError && claudeToolAction(toolNames[id]) == model.ToolActionCommand &&
 			(rawInput["run_in_background"] == true || bgTaskID != "" || str(receipt["status"]) == "async_launched")
 		if isAsyncBash {
+			entry := cmp.Or(bgBash[bgTaskID], bgBashByTool[toolUseID])
 			tid := cmp.Or(bgTaskID, toolUseID)
-			entry := cmp.Or(bgBash[tid], bgBashByTool[toolUseID])
+			if entry != nil && bgTaskID == "" && entry.taskID != "" {
+				tid = entry.taskID
+			}
 			if entry == nil {
 				cmdText := strings.TrimSpace(str(rawInput["command"]))
 				title := strings.TrimSpace(cmp.Or(str(rawInput["description"]), claudeToolTitle(toolNames[id], rawInput, cwd)))
@@ -858,6 +861,8 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 					command:   cmdText,
 					startedAt: time.Now().UTC().Format(time.RFC3339),
 				}
+			} else if entry.taskID != "" && entry.taskID != tid {
+				delete(bgBash, entry.taskID)
 			}
 			entry.taskID = tid
 			bgBash[tid] = entry
@@ -1087,6 +1092,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 				loop.idle, loop.possibleWake = false, false
 				waitingSubagents = false
 				stopSubagentWake()
+				stopSubagentHold()
 				syncIdleExempt()
 				err = p.Send(object{"type": "user", "uuid": message.RunID, "priority": "next", "message": object{"role": "user", "content": content}})
 				if err != nil {
@@ -1132,11 +1138,14 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 			if err := subagents.frame(f, sink); err != nil {
 				return err
 			}
-			if waitingSubagents {
-				if !subagents.hasRunning() && len(bgBash) == 0 && subagentWakeTimer == nil {
+			maybeArmSubagentWake := func() {
+				if waitingSubagents && !subagents.hasRunning() && len(bgBash) == 0 && subagentWakeTimer == nil {
 					subagentWakeTimer = time.NewTimer(claudeSubagentWakeGrace())
 					subagentWakeC = subagentWakeTimer.C
 				}
+			}
+			if waitingSubagents {
+				maybeArmSubagentWake()
 				if str(f["parent_tool_use_id"]) == "" {
 					ft := str(f["type"])
 					if (ft == "system" && str(f["subtype"]) == "init") || ft == "stream_event" ||
@@ -1297,12 +1306,32 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 							input := toolInputs[id]
 							cmdText := strings.TrimSpace(str(input["command"]))
 							title := strings.TrimSpace(cmp.Or(str(f["description"]), str(input["description"]), cmdText))
-							entry := &claudeBgBash{
-								taskID:    taskID,
-								toolUseID: toolUseID,
-								title:     title,
-								command:   cmdText,
-								startedAt: time.Now().UTC().Format(time.RFC3339),
+							entry := bgBash[taskID]
+							if entry == nil && toolUseID != "" {
+								entry = bgBashByTool[toolUseID]
+							}
+							if entry == nil {
+								entry = &claudeBgBash{
+									taskID:    taskID,
+									toolUseID: toolUseID,
+									title:     title,
+									command:   cmdText,
+									startedAt: time.Now().UTC().Format(time.RFC3339),
+								}
+							} else {
+								if entry.taskID != "" && entry.taskID != taskID {
+									delete(bgBash, entry.taskID)
+								}
+								entry.taskID = taskID
+								if entry.toolUseID == "" {
+									entry.toolUseID = toolUseID
+								}
+								if entry.title == "" {
+									entry.title = title
+								}
+								if entry.command == "" {
+									entry.command = cmdText
+								}
 							}
 							bgBash[taskID] = entry
 							if toolUseID != "" {
@@ -1321,6 +1350,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 					if loop.idle || waitingSubagents {
 						syncClaudeBackground()
 					}
+					maybeArmSubagentWake()
 				case "compact_boundary":
 					if err := finishCompactItem(); err != nil {
 						return err
@@ -1397,8 +1427,9 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 				// Keep reading control responses while a tool waits for the user.
 				subagentID := subagents.approvalSource(f)
 				autoAcceptElicit := r.getPermission() == "bypassPermissions"
+				inCopy := in
 				approvals.Go(func() {
-					if err := claudeApproval(approvalCtx, p, sink, f, subagentID, allowResumeDialog, autoAcceptElicit, in, userSettings, r); err != nil {
+					if err := claudeApproval(approvalCtx, p, sink, f, subagentID, allowResumeDialog, autoAcceptElicit, inCopy, userSettings, r); err != nil {
 						select {
 						case approvalErr <- err:
 						case <-approvalCtx.Done():
@@ -1717,6 +1748,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 					// with empty or reused upstream message IDs get fresh item IDs.
 					activeMessageKey = ""
 					activeMessageRawID = ""
+					maybeArmSubagentWake()
 				}
 				if !sawToolResult && f["isReplay"] != true {
 					rawText := str(obj(f["message"])["content"])

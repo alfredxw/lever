@@ -131,6 +131,7 @@ func openDSH(ctx context.Context, config model.Provider, cwd string, sink Sink, 
 		}
 	}
 	attachPreset := func(c *acpRuntime, cleanup func()) *acpRuntime {
+		c.mu.Lock()
 		if preset != nil {
 			c.dshPreset = preset
 			c.dshAutoApprove = preset.id == dshDangerFullAccess
@@ -144,6 +145,7 @@ func openDSH(ctx context.Context, config model.Provider, cwd string, sink Sink, 
 				cleanup()
 			}
 		}
+		c.mu.Unlock()
 		return c
 	}
 

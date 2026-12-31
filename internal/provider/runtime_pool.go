@@ -167,8 +167,9 @@ type runtimePool struct {
 }
 
 type detachedVictim struct {
-	key runtimePoolKey
-	res resident
+	key    runtimePoolKey
+	res    resident
+	finish func()
 }
 
 var defaultRuntimePool = &runtimePool{entries: map[runtimePoolKey]resident{}}
@@ -215,16 +216,20 @@ func (p *runtimePool) trackCloseLocked(key runtimePoolKey) func() {
 	}
 }
 
-func (p *runtimePool) take(stateDir, sessionID string) resident {
+func (p *runtimePool) take(stateDir, sessionID string) (resident, func()) {
 	if stateDir == "" || sessionID == "" {
-		return nil
+		return nil, nil
 	}
 	key := runtimePoolKey{stateDir: stateDir, sessionID: sessionID}
 	p.mu.Lock()
 	r := p.entries[key]
-	delete(p.entries, key)
+	var finish func()
+	if r != nil {
+		delete(p.entries, key)
+		finish = p.trackCloseLocked(key)
+	}
 	p.mu.Unlock()
-	return r
+	return r, finish
 }
 
 // takeIf pops any parked resident for (stateDir, sessionID). When it matches
@@ -234,16 +239,18 @@ func (p *runtimePool) take(stateDir, sessionID string) resident {
 // idle-expiry close on (stateDir, sessionID) so a newly launched process does
 // not race a still-exiting writer for the same session.
 func (p *runtimePool) takeIf(stateDir, sessionID, kind, nativeID string, match func(resident) bool) (resident, bool) {
-	prev := p.take(stateDir, sessionID)
+	prev, finish := p.take(stateDir, sessionID)
 	if prev == nil {
 		p.waitSessionClosing(stateDir, sessionID)
 		return nil, false
 	}
 	if nativeID != "" && prev.kind() == kind && prev.boundNativeID() == nativeID &&
 		(match == nil || match(prev)) && prev.stopIdle() {
+		finish()
 		return prev, true
 	}
 	prev.close()
+	finish()
 	p.waitSessionClosing(stateDir, sessionID)
 	return nil, false
 }
@@ -268,11 +275,11 @@ func (p *runtimePool) park(stateDir, sessionID string, r resident) {
 	}
 	timeout := effectiveKindIdleTimeout(kind)
 	key := runtimePoolKey{stateDir: stateDir, sessionID: sessionID}
-	var evicted []resident
+	var evicted []detachedVictim
 	p.mu.Lock()
 	if prev, ok := p.entries[key]; ok && prev != r {
 		delete(p.entries, key)
-		evicted = append(evicted, prev)
+		evicted = append(evicted, detachedVictim{key: key, res: prev, finish: p.trackCloseLocked(key)})
 	}
 	if hasKindMax {
 		evicted = append(evicted, p.evictOldestLocked(stateDir, kind, kindMax)...)
@@ -285,12 +292,15 @@ func (p *runtimePool) park(stateDir, sessionID string, r resident) {
 	p.entries[key] = r
 	p.mu.Unlock()
 	for _, old := range evicted {
-		old.close()
+		old.res.close()
+		if old.finish != nil {
+			old.finish()
+		}
 	}
 }
 
-func (p *runtimePool) evictOldestLocked(stateDir, kind string, limit int) []resident {
-	var evicted []resident
+func (p *runtimePool) evictOldestLocked(stateDir, kind string, limit int) []detachedVictim {
+	var evicted []detachedVictim
 	for {
 		count := 0
 		var oldestKey runtimePoolKey
@@ -308,7 +318,7 @@ func (p *runtimePool) evictOldestLocked(stateDir, kind string, limit int) []resi
 			break
 		}
 		delete(p.entries, oldestKey)
-		evicted = append(evicted, oldest)
+		evicted = append(evicted, detachedVictim{key: oldestKey, res: oldest, finish: p.trackCloseLocked(oldestKey)})
 	}
 	return evicted
 }
@@ -356,7 +366,7 @@ func (p *runtimePool) detach(stateDir string, filter EvictFilter) []detachedVict
 			continue
 		}
 		delete(p.entries, key)
-		victims = append(victims, detachedVictim{key: key, res: r})
+		victims = append(victims, detachedVictim{key: key, res: r, finish: p.trackCloseLocked(key)})
 	}
 	p.mu.Unlock()
 	return victims
@@ -367,16 +377,24 @@ func closeResidents(victims []detachedVictim) {
 	case 0:
 		return
 	case 1:
+		defer func() {
+			if victims[0].finish != nil {
+				victims[0].finish()
+			}
+		}()
 		victims[0].res.close()
 		return
 	}
 	var wg sync.WaitGroup
 	wg.Add(len(victims))
 	for _, v := range victims {
-		go func(r resident) {
+		go func(v detachedVictim) {
 			defer wg.Done()
-			r.close()
-		}(v.res)
+			if v.finish != nil {
+				defer v.finish()
+			}
+			v.res.close()
+		}(v)
 	}
 	wg.Wait()
 }
@@ -442,17 +460,13 @@ func (p *runtimePool) evictAsync(stateDir string, filter EvictFilter) int {
 	if len(victims) == 0 {
 		return 0
 	}
-	p.mu.Lock()
-	finishes := make([]func(), len(victims))
-	for i, v := range victims {
-		finishes[i] = p.trackCloseLocked(v.key)
-	}
-	p.mu.Unlock()
-	for i, v := range victims {
-		go func(r resident, finish func()) {
-			defer finish()
-			r.close()
-		}(v.res, finishes[i])
+	for _, v := range victims {
+		go func(v detachedVictim) {
+			if v.finish != nil {
+				defer v.finish()
+			}
+			v.res.close()
+		}(v)
 	}
 	return len(victims)
 }

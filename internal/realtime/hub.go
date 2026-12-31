@@ -206,8 +206,16 @@ func New(cfg Config) (*Broker, error) {
 	})
 
 	node.OnConnect(func(client *centrifuge.Client) {
+		var subMu sync.Mutex
+		subscribed := map[string]bool{}
 		if cfg.OnUnsubscribe != nil {
 			client.OnUnsubscribe(func(e centrifuge.UnsubscribeEvent) {
+				subMu.Lock()
+				defer subMu.Unlock()
+				if !subscribed[e.Channel] {
+					return
+				}
+				delete(subscribed, e.Channel)
 				cfg.OnUnsubscribe(client.Context(), client.UserID(), e.Channel)
 			})
 		}
@@ -226,15 +234,20 @@ func New(cfg Config) (*Broker, error) {
 				delete(b.gapMarked, e.Channel)
 				b.histMu.Unlock()
 			}
-			if cfg.OnSubscribe != nil {
-				cfg.OnSubscribe(client.Context(), client.UserID(), e.Channel)
-			}
 			cb(centrifuge.SubscribeReply{
 				Options: centrifuge.SubscribeOptions{
 					EnableRecovery:    recoverable,
 					EnablePositioning: recoverable,
 				},
 			}, nil)
+			if cfg.OnSubscribe != nil {
+				subMu.Lock()
+				defer subMu.Unlock()
+				if client.IsSubscribed(e.Channel) && !subscribed[e.Channel] {
+					subscribed[e.Channel] = true
+					cfg.OnSubscribe(client.Context(), client.UserID(), e.Channel)
+				}
+			}
 		})
 	})
 

@@ -1032,9 +1032,8 @@ func FetchGitHubTopic(ctx context.Context, src model.PluginSource, token string,
 // --- HTTP helpers with redirect credential stripping & optional CDN mirror race ---
 
 func newSourceHTTPClient(origHost string) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
 	return &http.Client{
-		Transport: transport,
+		Transport: http.DefaultTransport,
 		Timeout:   20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {

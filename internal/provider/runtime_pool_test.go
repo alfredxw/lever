@@ -344,3 +344,42 @@ func TestWatchTurnCancelFlushesInterruptBeforeClose(t *testing.T) {
 		t.Fatalf("expected child to receive abort frame before stdin closed; got %q (err=%v)", string(raw), err)
 	}
 }
+
+func TestRuntimePoolParkEvictionTracksClosingBarrier(t *testing.T) {
+	t.Setenv("LEVER_RUNTIME_MAX_IDLE", "1")
+	pool := &runtimePool{entries: map[runtimePoolKey]resident{}}
+	const dir = "/tmp/pool-park-evict-barrier-test"
+
+	var closedCount atomic.Int32
+	victim := &slowCloseResident{
+		delay: 140 * time.Millisecond,
+		count: &closedCount,
+	}
+	pool.park(dir, "sess-victim", victim)
+
+	parkDone := make(chan struct{})
+	go func() {
+		defer close(parkDone)
+		pool.park(dir, "sess-new", &slowCloseResident{delay: 10 * time.Millisecond})
+	}()
+
+	// Wait until park() has evicted sess-victim from entries and started closing it.
+	deadline := time.Now().Add(2 * time.Second)
+	for pool.has(dir, "sess-victim", "claude") && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if pool.has(dir, "sess-victim", "claude") {
+		t.Fatal("sess-victim was not evicted by park")
+	}
+
+	// takeIf for the evicted session must wait until victim.close() completes.
+	start := time.Now()
+	if _, ok := pool.takeIf(dir, "sess-victim", "claude", "native-v", nil); ok {
+		t.Fatal("unexpected hit for evicted sess-victim")
+	}
+	if closedCount.Load() != 1 || time.Since(start) < 60*time.Millisecond {
+		t.Fatalf("takeIf did not wait for park-evicted resident close: closed=%d elapsed=%v", closedCount.Load(), time.Since(start))
+	}
+	<-parkDone
+	pool.evict(dir, EvictFilter{All: true})
+}

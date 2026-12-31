@@ -330,3 +330,60 @@ func readPIDFile(t *testing.T, path string) int {
 	}
 	return pid
 }
+
+func TestProcessCloseDoesNotDeadlockOnBlockedSend(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh fixture")
+	}
+	// Spawn a child that never reads stdin so the OS pipe buffer fills up and
+	// Process.Send blocks inside json.Encoder.Encode while holding p.mu.
+	cmd := Command("/bin/sh", "-c", `trap '' TERM; printf '{"ready":true}\n'; sleep 30`)
+	p, err := Start(cmd)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	p.stdinCloseGrace = 30 * time.Millisecond
+	p.termGrace = 50 * time.Millisecond
+
+	select {
+	case <-p.Frames:
+	case <-time.After(3 * time.Second):
+		p.Terminate()
+		t.Fatal("timed out waiting for child ready frame")
+	}
+
+	payload := map[string]string{"blob": strings.Repeat("x", 32<<10)}
+	sendDone := make(chan error, 1)
+	go func() {
+		for range 128 {
+			if err := p.Send(payload); err != nil {
+				sendDone <- err
+				return
+			}
+		}
+		sendDone <- nil
+	}()
+	// Give the sender a moment to fill the pipe buffer and block in Write.
+	time.Sleep(50 * time.Millisecond)
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		p.Close()
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(3 * time.Second):
+		p.Terminate()
+		t.Fatal("Process.Close deadlocked while Process.Send was blocked on a full stdin pipe")
+	}
+	select {
+	case err := <-sendDone:
+		if err == nil {
+			t.Fatal("expected blocked Send to fail once Close closed stdin")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked Send goroutine did not unblock after Process.Close")
+	}
+}

@@ -287,6 +287,9 @@ func pruneClaudeTrailingRefusal(config model.Provider, sessionID string) (pruned
 			}
 		}
 		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				return false, true
+			}
 			break
 		}
 	}

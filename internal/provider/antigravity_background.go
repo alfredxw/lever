@@ -822,6 +822,9 @@ func (c *acpRuntime) finishHeldCommandsResultLocked(mon *antigravityCommandMonit
 		}
 		return false, acp.PromptResponse{}, nil
 	}
+	// Leaving an in-flight session/prompt early abandons the live RPC; never park
+	// this resident into the idle pool.
+	c.orphanedBackground = true
 	mon.syncFinishWaitingLocked(c, false)
 	if c.hasPostToolReplyLocked() {
 		if err := c.finishMessage(); err != nil {
@@ -1145,6 +1148,7 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 		mon = newAntigravityCommandMonitor()
 	}
 	defer func() {
+		background.waiting = false
 		mon.stopTimers()
 		mon.syncFinishWaitingLocked(c, false)
 	}()
