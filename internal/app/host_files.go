@@ -186,13 +186,16 @@ func (a *App) isBlockedAgentCredential(ctx context.Context, canonical string) bo
 	if isHomeClaude && home != "" && matchesHostDir(dir, []string{home}) {
 		return true
 	}
-	claudeDirs, codexDirs, agyDirs := a.knownAgentConfigDirs(ctx, home)
+	claudeDirs, codexDirs, agyDirs, err := a.knownAgentConfigDirs(ctx, home)
+	if err != nil {
+		return true
+	}
 	return (isClaude && matchesHostDir(dir, claudeDirs)) ||
 		(isCodex && matchesHostDir(dir, codexDirs)) ||
 		(isAntigravity && matchesHostDir(dir, agyDirs))
 }
 
-func (a *App) knownAgentConfigDirs(ctx context.Context, home string) (claude, codex, agy []string) {
+func (a *App) knownAgentConfigDirs(ctx context.Context, home string) (claude, codex, agy []string, err error) {
 	add := func(list *[]string, raw string) {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -225,30 +228,31 @@ func (a *App) knownAgentConfigDirs(ctx context.Context, home string) (claude, co
 	add(&agy, os.Getenv("ANTIGRAVITY_CLI_CONFIG_DIR"))
 	addGemini(os.Getenv("GEMINI_HOME"))
 
-	if a != nil && a.Store != nil && a.Store.DB != nil {
+	if a != nil && a.Store != nil && a.Store.ReadDB() != nil {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		providers, err := store.List[model.Provider](ctx, a.Store.DB, "SELECT data FROM providers")
-		if err == nil {
-			for _, cfg := range providers {
-				switch cfg.Type {
-				case "claude":
-					add(&claude, cfg.ConfigDir)
-					add(&claude, cfg.Env["CLAUDE_CONFIG_DIR"])
-				case "codex":
-					add(&codex, cfg.ConfigDir)
-					add(&codex, cfg.Env["CODEX_HOME"])
-				case "antigravity":
-					add(&agy, cfg.ConfigDir)
-					addGemini(cfg.ConfigDir)
-					add(&agy, cfg.Env["ANTIGRAVITY_CLI_CONFIG_DIR"])
-					addGemini(cfg.Env["GEMINI_HOME"])
-				}
+		providers, qerr := store.List[model.Provider](ctx, a.Store.ReadDB(), "SELECT data FROM providers")
+		if qerr != nil {
+			return nil, nil, nil, qerr
+		}
+		for _, cfg := range providers {
+			switch cfg.Type {
+			case "claude":
+				add(&claude, cfg.ConfigDir)
+				add(&claude, cfg.Env["CLAUDE_CONFIG_DIR"])
+			case "codex":
+				add(&codex, cfg.ConfigDir)
+				add(&codex, cfg.Env["CODEX_HOME"])
+			case "antigravity":
+				add(&agy, cfg.ConfigDir)
+				addGemini(cfg.ConfigDir)
+				add(&agy, cfg.Env["ANTIGRAVITY_CLI_CONFIG_DIR"])
+				addGemini(cfg.Env["GEMINI_HOME"])
 			}
 		}
 	}
-	return claude, codex, agy
+	return claude, codex, agy, nil
 }
 
 func foldHostDir(dir string) string {

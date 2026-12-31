@@ -355,7 +355,7 @@ func (a *App) removeBotCredentials(secretID string) {
 
 func (a *App) startBotChannels() {
 	a.botChannels.mu.Lock()
-	if a.botChannels.started {
+	if a.botChannels.started || a.ctx.Err() != nil {
 		a.botChannels.mu.Unlock()
 		return
 	}
@@ -374,7 +374,10 @@ func (a *App) startBotChannels() {
 }
 
 func (a *App) stopAllBotChannels() {
+	a.botChannels.syncMu.Lock()
+	defer a.botChannels.syncMu.Unlock()
 	a.botChannels.mu.Lock()
+	a.botChannels.started = false
 	for id, rt := range a.botChannels.runtimes {
 		rt.cancel()
 		delete(a.botChannels.runtimes, id)
@@ -383,6 +386,12 @@ func (a *App) stopAllBotChannels() {
 }
 
 func (a *App) stopBotChannelPlugin(pluginID string) {
+	a.botChannels.syncMu.Lock()
+	defer a.botChannels.syncMu.Unlock()
+	a.stopBotChannelPluginLocked(pluginID)
+}
+
+func (a *App) stopBotChannelPluginLocked(pluginID string) {
 	a.botChannels.mu.Lock()
 	for id, rt := range a.botChannels.runtimes {
 		if rt.pluginID == pluginID {
@@ -402,7 +411,7 @@ func (a *App) syncBotChannelPlugin(pluginID string) {
 	}
 	p, contrib, err := a.botChannelPlugin(a.ctx, pluginID)
 	if err != nil || !p.Enabled {
-		a.stopBotChannelPlugin(pluginID)
+		a.stopBotChannelPluginLocked(pluginID)
 		return
 	}
 	bots, err := a.loadBotChannelBots(a.ctx, a.Store.ReadDB(), pluginID)
@@ -443,7 +452,13 @@ func (a *App) syncBotChannelPlugin(pluginID string) {
 	}
 }
 
+// Callers hold syncMu until all goroutines are registered. Shutdown cancels
+// a.ctx and takes syncMu in stopAllBotChannels before waiting on a.wg.
+// Never take a.mu here: plugin replacement holds it while stopping bots.
 func (a *App) startBotInstanceRuntime(p model.Plugin, contrib model.ChannelContribution, cfg botChannelConfig) {
+	if a.ctx.Err() != nil {
+		return
+	}
 	drv, err := a.botChannelDriver(p, contrib)
 	if err != nil {
 		slog.Warn("bot channel driver unavailable", "plugin", p.ID, "bot", cfg.ID, "error", err)
@@ -514,6 +529,12 @@ func (a *App) startBotInstanceRuntime(p model.Plugin, contrib model.ChannelContr
 	})
 
 	a.botChannels.mu.Lock()
+	if !a.botChannels.started {
+		a.botChannels.mu.Unlock()
+		cancel()
+		close(done)
+		return
+	}
 	prev := a.botChannels.runtimes[cfg.ID]
 	if prev != nil {
 		prev.cancel()
@@ -527,13 +548,20 @@ func (a *App) startBotInstanceRuntime(p model.Plugin, contrib model.ChannelContr
 		case <-prev.done:
 		case <-waitTimer.C:
 		case <-ctx.Done():
-			waitTimer.Stop()
-			close(done)
-			return
 		}
 		waitTimer.Stop()
 	}
 
+	if ctx.Err() != nil {
+		a.botChannels.mu.Lock()
+		if a.botChannels.runtimes[cfg.ID] == rt {
+			delete(a.botChannels.runtimes, cfg.ID)
+		}
+		a.botChannels.mu.Unlock()
+		cancel()
+		close(done)
+		return
+	}
 	a.wg.Add(4)
 	go func() {
 		defer a.wg.Done()
@@ -1164,6 +1192,7 @@ func (a *App) DeleteBotChannelBot(ctx context.Context, pluginID, botID string) (
 	if err != nil {
 		return model.BotChannelView{}, err
 	}
+	a.botChannels.syncMu.Lock()
 	a.botChannels.mu.Lock()
 	if rt := a.botChannels.runtimes[botID]; rt != nil {
 		rt.cancel()
@@ -1173,6 +1202,7 @@ func (a *App) DeleteBotChannelBot(ctx context.Context, pluginID, botID string) (
 	delete(a.botChannels.accessRequests, botID)
 	a.botChannels.gate.Reset(botID)
 	a.botChannels.mu.Unlock()
+	a.botChannels.syncMu.Unlock()
 	if secretID != "" {
 		a.removeBotCredentials(secretID)
 	}
@@ -1180,25 +1210,31 @@ func (a *App) DeleteBotChannelBot(ctx context.Context, pluginID, botID string) (
 }
 
 func (a *App) ReconnectBotChannelBot(ctx context.Context, pluginID, botID string) (model.BotChannelView, error) {
+	a.botChannels.syncMu.Lock()
 	p, contrib, err := a.botChannelPlugin(ctx, pluginID)
 	if err != nil {
+		a.botChannels.syncMu.Unlock()
 		return model.BotChannelView{}, err
 	}
 	if !p.Enabled {
+		a.botChannels.syncMu.Unlock()
 		return model.BotChannelView{}, conflict("Enable the channel plugin first")
 	}
 	bots, err := a.loadBotChannelBots(ctx, a.Store.ReadDB(), pluginID)
 	if err != nil {
+		a.botChannels.syncMu.Unlock()
 		return model.BotChannelView{}, err
 	}
 	idx := slices.IndexFunc(bots, func(b botChannelConfig) bool { return b.ID == botID })
 	if idx < 0 {
+		a.botChannels.syncMu.Unlock()
 		return model.BotChannelView{}, notFound("Bot instance not found")
 	}
 	if bots[idx].Enabled {
 		a.botChannels.gate.Reset(botID)
 		a.startBotInstanceRuntime(p, contrib, bots[idx])
 	}
+	a.botChannels.syncMu.Unlock()
 	return a.BotChannelView(ctx, pluginID)
 }
 

@@ -975,6 +975,14 @@ func (a *App) StartMCPOAuth(ctx context.Context, id string, openBrowser bool) (m
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		flowCancel()
+		unregisterPort()
+		_ = listener.Close()
+		return model.MCPOAuthStartResult{}, conflict("Host is shutting down")
+	}
 	a.mcpOAuthMu.Lock()
 	if a.mcpOAuthFlows == nil {
 		a.mcpOAuthFlows = map[string]*pendingMCPOAuthFlow{}
@@ -982,11 +990,15 @@ func (a *App) StartMCPOAuth(ctx context.Context, id string, openBrowser bool) (m
 	prev := a.mcpOAuthFlows[normID]
 	a.mcpOAuthFlows[normID] = flow
 	a.mcpOAuthMu.Unlock()
+	a.wg.Add(1)
+	a.mu.Unlock()
 	if prev != nil {
 		prev.close()
 	}
 
-	a.wg.Go(func() {
+	go func() {
+		defer a.wg.Done()
+		defer flowCancel()
 		defer unregisterPort()
 		defer listener.Close()
 		go func() {
@@ -997,7 +1009,7 @@ func (a *App) StartMCPOAuth(ctx context.Context, id string, openBrowser bool) (m
 		if err := flow.server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Warn("MCP OAuth callback server error", "server", normID, "error", err)
 		}
-	})
+	}()
 
 	opened := false
 	if openBrowser {

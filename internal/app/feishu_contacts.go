@@ -1022,10 +1022,14 @@ func (a *App) ResolveFeishuAccessRequest(ctx context.Context, botID string, inpu
 	rt := a.feishu.runtimes[botID]
 	a.scheduleFeishuUserHydrationLocked(rt, []string{openID})
 	view := a.feishuViewLocked()
+	sendConfirmDM := !a.closed && (action == "allow_dm" || action == "grant_admin") && rt != nil && rt.bot != nil
+	if sendConfirmDM {
+		a.wg.Add(1)
+	}
 	a.mu.Unlock()
 
 	// Send a friendly best-effort confirmation DM when granting access.
-	if (action == "allow_dm" || action == "grant_admin") && rt != nil && rt.bot != nil {
+	if sendConfirmDM {
 		var noticeText string
 		if action == "grant_admin" {
 			noticeText = "管理员已将你设为机器人管理员，现在可以直接发消息对话。\nYou have been granted admin access to this bot. You can send messages now."
@@ -1033,7 +1037,6 @@ func (a *App) ResolveFeishuAccessRequest(ctx context.Context, botID string, inpu
 			noticeText = "管理员已为你开通私聊权限，现在可以直接发消息对话。\nAn admin has granted you DM access to this bot. You can send messages now."
 		}
 		botClient := rt.bot
-		a.wg.Add(1)
 		go func() {
 			defer a.wg.Done()
 			sendCtx, cancel := context.WithTimeout(rt.ctx, 10*time.Second)

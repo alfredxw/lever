@@ -1163,6 +1163,9 @@ func TestFeishuMultiBotRegistrationWithDirectSettings(t *testing.T) {
 }
 
 func TestFeishuQRAdminReactionsAndContinuousDM(t *testing.T) {
+	// These assertions inspect the final reply in the initial POST. Keep
+	// slow test runs on that path. CardKit streaming is tested separately.
+	t.Cleanup(app.SetFeishuStreamTimings(10*time.Second, 40*time.Millisecond, 80*time.Millisecond))
 	const appID, secret = "cli_qr_admin", "secret-qr-admin"
 	feishu := newFeishuFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.FormValue("action") {

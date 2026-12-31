@@ -182,6 +182,12 @@ func (a *App) runBotChannelStreams(rt *botChannelRuntime) {
 }
 
 func (a *App) pollBotChannelStreams(rt *botChannelRuntime, editable plugin.BotEditableInstance) {
+	type activeBotStreamRow struct {
+		runID       string
+		originMsgID string
+		run         model.Run
+		meta        botDeliveryMeta
+	}
 	rows, err := a.Store.ReadDB().QueryContext(rt.ctx, `
 SELECT d.run_id, d.message_id, r.data, m.data
 FROM channel_deliveries d
@@ -194,8 +200,7 @@ ORDER BY r.sequence ASC`, rt.botID)
 	if err != nil {
 		return
 	}
-	defer rows.Close()
-	keep := map[string]bool{}
+	var active []activeBotStreamRow
 	for rows.Next() {
 		var runID, originMsgID, rawRun, rawMeta string
 		if err := rows.Scan(&runID, &originMsgID, &rawRun, &rawMeta); err != nil {
@@ -206,13 +211,28 @@ ORDER BY r.sequence ASC`, rt.botID)
 		if json.Unmarshal([]byte(rawRun), &run) != nil || json.Unmarshal([]byte(rawMeta), &meta) != nil {
 			continue
 		}
+		active = append(active, activeBotStreamRow{
+			runID:       runID,
+			originMsgID: originMsgID,
+			run:         run,
+			meta:        meta,
+		})
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return
+	}
+	keep := make(map[string]bool, len(active))
+	for _, row := range active {
+		run := row.run
 		a.Store.LiveText.Overlay(&run)
-		keep[runID] = true
-		s := rt.streams.getOrAttach(runID, originMsgID, meta)
+		keep[row.runID] = true
+		s := rt.streams.getOrAttach(row.runID, row.originMsgID, row.meta)
 		if s == nil {
 			continue
 		}
-		a.tickBotRunStream(rt, editable, s, run, meta)
+		a.tickBotRunStream(rt, editable, s, run, row.meta)
 	}
 	rt.streams.prune(keep)
 }

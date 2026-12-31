@@ -801,43 +801,42 @@ func (a *App) RevokeSessionSecret(ctx context.Context, sessionID, secretID strin
 	removeSecretFileSecurely(a.sessionSecretFilePath(session.ID, secretID))
 	removeDirIfEmpty(filepath.Dir(a.sessionSecretFilePath(session.ID, secretID)))
 
-	// Update any runs in this session referencing this secret so all clients reflect Revoked=true.
-	runs, err := store.List[model.Run](ctx, a.Store.ReadDB(), "SELECT data FROM runs WHERE session_id=?", session.ID)
-	if err != nil {
-		return err
-	}
-	var updated []model.Run
-	for _, r := range runs {
-		changed := false
-		for i := range r.References {
-			if r.References[i].Kind == "secret" && r.References[i].ID == secretID && r.References[i].Secret != nil && !r.References[i].Secret.Revoked {
-				r.References[i].Secret.Revoked = true
-				changed = true
-			}
-		}
-		if changed {
-			updated = append(updated, r)
-		}
-	}
-	if len(updated) == 0 {
-		return nil
-	}
+	// Update in-memory active runs first so subsequent flushes preserve
+	// Revoked=true, then re-read and update SQLite runs inside Store.Write
+	// without holding a.mu/ex.mu across the transaction (preserving ex.mu -> Store.Write).
 	a.mu.Lock()
-	for _, r := range updated {
-		if ex := a.active[r.ID]; ex != nil {
-			ex.mu.Lock()
+	for _, ex := range a.active {
+		if ex == nil {
+			continue
+		}
+		ex.mu.Lock()
+		if ex.session.ID == session.ID {
 			for i := range ex.run.References {
 				if ex.run.References[i].Kind == "secret" && ex.run.References[i].ID == secretID && ex.run.References[i].Secret != nil {
 					ex.run.References[i].Secret.Revoked = true
 				}
 			}
-			ex.mu.Unlock()
 		}
+		ex.mu.Unlock()
 	}
 	a.mu.Unlock()
 
 	return a.Store.Write(ctx, func(tx *sql.Tx) error {
-		for _, r := range updated {
+		runs, err := store.List[model.Run](ctx, tx, "SELECT data FROM runs WHERE session_id=?", session.ID)
+		if err != nil {
+			return err
+		}
+		for _, r := range runs {
+			changed := false
+			for i := range r.References {
+				if r.References[i].Kind == "secret" && r.References[i].ID == secretID && r.References[i].Secret != nil && !r.References[i].Secret.Revoked {
+					r.References[i].Secret.Revoked = true
+					changed = true
+				}
+			}
+			if !changed {
+				continue
+			}
 			if err := store.SaveRun(tx, r); err != nil {
 				return err
 			}

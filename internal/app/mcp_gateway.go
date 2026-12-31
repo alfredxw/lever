@@ -302,6 +302,7 @@ type managedMCPProcess struct {
 	managed   *device.ManagedCmd
 	in        *os.File
 	out       *os.File
+	closeIdle func()
 	closeOnce sync.Once
 }
 
@@ -318,6 +319,9 @@ func (p *managedMCPProcess) stop(grace time.Duration) {
 		}
 		if p.out != nil {
 			_ = p.out.Close()
+		}
+		if p.closeIdle != nil {
+			p.closeIdle()
 		}
 	})
 }
@@ -644,6 +648,14 @@ func hasExplicitAuthHeader(headers map[string]string) bool {
 }
 
 func buildMCPHTTPClient(app *App, serverID, expectedServerURL string, headers map[string]string, useOAuth bool, longLived bool) *http.Client {
+	client, _ := buildMCPHTTPClientWithContext(context.Background(), app, serverID, expectedServerURL, headers, useOAuth, longLived)
+	return client
+}
+
+func buildMCPHTTPClientWithContext(ctx context.Context, app *App, serverID, expectedServerURL string, headers map[string]string, useOAuth bool, longLived bool) (*http.Client, func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var expectedURL *url.URL
 	trimmed := strings.TrimSpace(expectedServerURL)
 	hasExpected := trimmed != ""
@@ -652,14 +664,19 @@ func buildMCPHTTPClient(app *App, serverID, expectedServerURL string, headers ma
 			expectedURL = parsed
 		}
 	}
-	crossOriginPolicy := deriveMCPOAuthHTTPPolicy(context.Background(), trimmed)
+	crossOriginPolicy := deriveMCPOAuthHTTPPolicy(ctx, trimmed)
 	clonedHeaders := maps.Clone(headers)
-	transport := &http.Transport{
-		DisableKeepAlives: !longLived,
-	}
-	crossOriginTransport := &http.Transport{
-		DisableKeepAlives: !longLived,
-		DialContext:       mcpOAuthDialContext(crossOriginPolicy),
+	baseTransport := http.DefaultTransport.(*http.Transport)
+	transport := baseTransport.Clone()
+	// Keep MCP connections direct. The cross-origin dialer must validate the
+	// destination address itself, not an environment proxy's address.
+	transport.Proxy = nil
+	transport.DisableKeepAlives = !longLived
+	crossOriginTransport := transport.Clone()
+	crossOriginTransport.DialContext = mcpOAuthDialContext(crossOriginPolicy)
+	closeIdle := func() {
+		transport.CloseIdleConnections()
+		crossOriginTransport.CloseIdleConnections()
 	}
 	return &http.Client{
 		Transport: &mcpAuthRoundTripper{
@@ -690,7 +707,7 @@ func buildMCPHTTPClient(app *App, serverID, expectedServerURL string, headers ma
 			}
 			return nil
 		},
-	}
+	}, closeIdle
 }
 
 func connectMCPUpstream(
@@ -756,19 +773,20 @@ func connectMCPUpstream(
 		return sess, proc, "stdio", nil
 
 	case "sse":
-		httpClient := buildMCPHTTPClient(app, srv.ID, resolved.URL, resolved.Headers, useOAuth, true)
+		httpClient, closeIdle := buildMCPHTTPClientWithContext(ctx, app, srv.ID, resolved.URL, resolved.Headers, useOAuth, true)
 		transport := &mcp.SSEClientTransport{
 			Endpoint:   resolved.URL,
 			HTTPClient: httpClient,
 		}
 		sess, err := client.Connect(ctx, transport, nil)
 		if err != nil {
+			closeIdle()
 			return nil, nil, "sse", err
 		}
-		return sess, nil, "sse", nil
+		return sess, &managedMCPProcess{closeIdle: closeIdle}, "sse", nil
 
 	default: // "http" (Streamable HTTP with graceful fallback to legacy SSE on 405/404)
-		httpClient := buildMCPHTTPClient(app, srv.ID, resolved.URL, resolved.Headers, useOAuth, longLived)
+		httpClient, closeIdle := buildMCPHTTPClientWithContext(ctx, app, srv.ID, resolved.URL, resolved.Headers, useOAuth, longLived)
 		maxRetries := -1
 		if longLived {
 			maxRetries = 2
@@ -781,8 +799,9 @@ func connectMCPUpstream(
 		}
 		sess, err := client.Connect(ctx, streamTransport, nil)
 		if err == nil {
-			return sess, nil, "http", nil
+			return sess, &managedMCPProcess{closeIdle: closeIdle}, "http", nil
 		}
+		closeIdle()
 		// If auth is required, surface immediately without masking via SSE fallback.
 		if isMCPAuthRequiredErr(err) {
 			return nil, nil, "http", err
@@ -791,13 +810,15 @@ func connectMCPUpstream(
 		errLower := strings.ToLower(err.Error())
 		if strings.Contains(errLower, "405") || strings.Contains(errLower, "method not allowed") || strings.Contains(errLower, "404") {
 			sseClient := mcp.NewClient(&mcp.Implementation{Name: "lever", Version: "0.7.0"}, opts)
+			sseHTTPClient, closeSSEIdle := buildMCPHTTPClientWithContext(ctx, app, srv.ID, resolved.URL, resolved.Headers, useOAuth, true)
 			sseTransport := &mcp.SSEClientTransport{
 				Endpoint:   resolved.URL,
-				HTTPClient: buildMCPHTTPClient(app, srv.ID, resolved.URL, resolved.Headers, useOAuth, true),
+				HTTPClient: sseHTTPClient,
 			}
 			if sseSess, sseErr := sseClient.Connect(ctx, sseTransport, nil); sseErr == nil {
-				return sseSess, nil, "sse", nil
+				return sseSess, &managedMCPProcess{closeIdle: closeSSEIdle}, "sse", nil
 			}
+			closeSSEIdle()
 		}
 		return nil, nil, "http", err
 	}

@@ -915,3 +915,15 @@ func TestMCPGatewayElicitationPreventsCrossSessionMisrouting(t *testing.T) {
 		t.Fatal("timed out waiting for session B to acquire slot after session A finished")
 	}
 }
+
+func TestMCPHTTPTransportKeepsDirectDialPolicy(t *testing.T) {
+	client, cleanup := buildMCPHTTPClientWithContext(t.Context(), nil, "", "https://192.0.2.1", nil, false, true)
+	defer cleanup()
+	rt := client.Transport.(*mcpAuthRoundTripper)
+	for _, base := range []http.RoundTripper{rt.base, rt.crossOriginBase} {
+		tr := base.(*http.Transport)
+		if tr.Proxy != nil || tr.DialContext == nil || tr.IdleConnTimeout <= 0 {
+			t.Fatal("MCP requires direct dialing with bounded idle connections")
+		}
+	}
+}

@@ -312,3 +312,39 @@ func TestValidateBotCredentialsClearsOptionalTextField(t *testing.T) {
 	}
 }
 
+func TestBotReconnectDoesNotWaitForPluginSwitchLock(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	const id = "lever.telegram"
+	a.botChannels.mu.Lock()
+	a.botChannels.drivers[id] = &fakeBotDriver{}
+	a.botChannels.mu.Unlock()
+	view, err := a.CreateBotChannelBot(t.Context(), id, model.BotCreateInput{
+		DisplayName: "Test", Preset: "dev", Credentials: map[string]string{"botToken": "test"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.startBotChannels()
+
+	// A plugin switch holds a.mu while it waits for the bot lifecycle lock.
+	a.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.ReconnectBotChannelBot(t.Context(), id, view.Bots[0].ID)
+		done <- err
+	}()
+	select {
+	case err = <-done:
+		a.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		a.mu.Unlock()
+		t.Fatal("bot reconnect blocked on the application lock")
+	}
+}
