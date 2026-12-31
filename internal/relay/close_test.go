@@ -683,6 +683,14 @@ func TestPooledQUICConnCloseUnblocksReadWithoutClosingPool(t *testing.T) {
 	st2 := &pooledQUICConn{Conn: rawSt2, ps: ps}
 	defer st2.Close()
 
+	// A user reconnecting another host must get a fresh session without
+	// cutting off this already established transfer on the same Relay.
+	key := quicPoolKey{endpoint: endpoint, port: quicPort}
+	clientQUICPool.putEntry(key, ps)
+	ResetIdleTransportHints()
+	if clientQUICPool.get(key) != nil {
+		t.Fatal("reconnect did not clear the pooled session")
+	}
 	if _, err := st2.Write([]byte("pool-still-alive")); err != nil {
 		t.Fatalf("write st2: %v", err)
 	}
@@ -692,5 +700,39 @@ func TestPooledQUICConnCloseUnblocksReadWithoutClosingPool(t *testing.T) {
 	}
 	if string(buf) != "pool-still-alive" {
 		t.Fatalf("st2 got %q, want pool-still-alive", string(buf))
+	}
+	_ = st2.Close()
+	select {
+	case <-sess.CloseChan():
+	case <-time.After(time.Second):
+		t.Fatal("last stream did not release the retired session")
+	}
+}
+
+func TestDropboxWakeCoalescesWhileHostWriterIsBusy(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	key := hostKey{accountID: "account", hostID: "host"}
+	h := &hostTunnel{ctrl: tunnelmux.NewControlConn(a), dropboxWake: make(chan int, 1)}
+	r := &Relay{hosts: map[hostKey]*hostTunnel{key: h}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for pending := 1; pending <= 1000; pending++ {
+			r.notifyHostDropbox(key.accountID, key.hostID, pending)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("uploads blocked behind stalled notice writer")
+	}
+	if len(h.dropboxWake) != 1 || <-h.dropboxWake <= 0 {
+		t.Fatal("expected one pending drain wake")
+	}
+	r.notifyHostDropbox(key.accountID, key.hostID, 2)
+	if len(h.dropboxWake) != 1 {
+		t.Fatal("lost wake after drain")
 	}
 }

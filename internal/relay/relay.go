@@ -89,6 +89,7 @@ type hostTunnel struct {
 	generation           int64
 	session              tunnelmux.Session
 	ctrl                 *tunnelmux.ControlConn
+	dropboxWake          chan int
 	maxBytes             int64
 	turnBlocked          bool
 	connected            time.Time
@@ -166,17 +167,24 @@ func (h *hostTunnel) closeBridgesForDevice(deviceID string) int {
 	return len(list)
 }
 
+const relayNoticeWriteTimeout = 2 * time.Second
+
 func (h *hostTunnel) closeWithNotice(reason string) {
 	sentNotice := false
 	if reason != "" && h.ctrl != nil {
-		sentNotice = h.ctrl.WriteFrame(ControlFrame{
+		sentNotice = h.ctrl.WriteFrameWithTimeout(ControlFrame{
 			Type:      "revoke",
 			HostID:    h.key.hostID,
 			Reason:    reason,
 			Timestamp: time.Now().Unix(),
-		}) == nil
+		}, relayNoticeWriteTimeout) == nil
 	}
 	h.cancel()
+	// A stalled SMUX stream may itself block sending FIN. Abort the
+	// transport first if there is no successful notice to flush.
+	if !sentNotice && h.session != nil {
+		_ = h.session.Close()
+	}
 	h.closeAllBridges()
 	if h.ctrl != nil {
 		_ = h.ctrl.Close()
@@ -188,8 +196,6 @@ func (h *hostTunnel) closeWithNotice(reason string) {
 		case <-h.session.CloseChan():
 		case <-time.After(30 * time.Millisecond):
 		}
-	}
-	if h.session != nil {
 		_ = h.session.Close()
 	}
 }
@@ -468,8 +474,24 @@ func (r *Relay) Shutdown(ctx context.Context) {
 		delete(r.hosts, k)
 	}
 	r.mu.Unlock()
-	for _, h := range allHosts {
-		h.closeWithNotice("relay shutting down")
+	if len(allHosts) > 0 {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			var wg sync.WaitGroup
+			wg.Add(len(allHosts))
+			for _, h := range allHosts {
+				go func(ht *hostTunnel) {
+					defer wg.Done()
+					ht.closeWithNotice("relay shutting down")
+				}(h)
+			}
+			wg.Wait()
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
 	}
 
 	if err := r.ReportUsage(ctx, false); err != nil {
@@ -790,21 +812,27 @@ func (r *Relay) NotifyDevicesChanged(accountID, excludeDeviceID, reason string) 
 		reason = "devices_changed"
 	}
 	now := time.Now().Unix()
-	notified := 0
+	var notified atomic.Int64
+	var wg sync.WaitGroup
 	for _, t := range targets {
 		if t.tunnel.ctrl == nil {
 			continue
 		}
-		if err := t.tunnel.ctrl.WriteFrame(ControlFrame{
-			Type:      "devices_changed",
-			HostID:    t.hostID,
-			Reason:    reason,
-			Timestamp: now,
-		}); err == nil {
-			notified++
-		}
+		wg.Add(1)
+		go func(t targetHost) {
+			defer wg.Done()
+			if err := t.tunnel.ctrl.WriteFrameWithTimeout(ControlFrame{
+				Type:      "devices_changed",
+				HostID:    t.hostID,
+				Reason:    reason,
+				Timestamp: now,
+			}, relayNoticeWriteTimeout); err == nil {
+				notified.Add(1)
+			}
+		}(t)
 	}
-	return notified
+	wg.Wait()
+	return int(notified.Load())
 }
 
 func (r *Relay) notifyPresenceChanged() {
@@ -880,13 +908,19 @@ func (r *Relay) Disconnect(accountID, deviceID, reason string) (hostsClosed, bri
 	}
 	r.mu.Unlock()
 
+	var closeWG sync.WaitGroup
 	for _, h := range toCloseHosts {
 		h.mu.Lock()
 		bridgesClosed += len(h.bridges)
 		h.mu.Unlock()
-		h.closeWithNotice(reason)
 		hostsClosed++
+		closeWG.Add(1)
+		go func(ht *hostTunnel) {
+			defer closeWG.Done()
+			ht.closeWithNotice(reason)
+		}(h)
 	}
+	closeWG.Wait()
 	if hostsClosed > 0 {
 		r.notifyPresenceChanged()
 	}
@@ -1195,6 +1229,7 @@ func (r *Relay) serveHostTunnel(parent context.Context, p authPrincipal, session
 		generation:  r.genSeq.Add(1),
 		session:     session,
 		ctrl:        ctrl,
+		dropboxWake: make(chan int, 1),
 		maxBytes:    p.MaxBytes,
 		turnBlocked: p.TurnBlocked,
 		connected:   time.Now().UTC(),
@@ -1208,7 +1243,7 @@ func (r *Relay) serveHostTunnel(parent context.Context, p authPrincipal, session
 	r.mu.Unlock()
 	if old != nil {
 		if old.bridgeCount() == 0 {
-			old.closeWithNotice("replaced by newer tunnel")
+			go old.closeWithNotice("replaced by newer tunnel")
 		} else {
 			go old.drainAndClose(r, "replaced by newer tunnel", 5*time.Second)
 		}
@@ -1252,8 +1287,9 @@ func (r *Relay) serveHostTunnel(parent context.Context, p authPrincipal, session
 		return
 	}
 
-	// Keepalive ping loop
+	// Keepalive and coalesced dropbox notifications share one writer.
 	go func() {
+		var pendingNotice int
 		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -1264,12 +1300,23 @@ func (r *Relay) serveHostTunnel(parent context.Context, p authPrincipal, session
 				cancel()
 				_ = ctrl.Close()
 				return
+			case pendingNotice = <-ht.dropboxWake:
 			case <-ticker.C:
 				if err := ctrl.WriteFrame(ControlFrame{Type: "ping", Timestamp: time.Now().Unix()}); err != nil {
 					cancel()
 					_ = ctrl.Close()
 					_ = session.Close()
 					return
+				}
+			}
+			// On timeout, retry on the next ping or upload without spinning.
+			if pendingNotice > 0 {
+				err := ctrl.WriteFrameWithTimeout(ControlFrame{
+					Type: "dropbox_notify", HostID: key.hostID,
+					PendingDropbox: pendingNotice, Timestamp: time.Now().Unix(),
+				}, relayNoticeWriteTimeout)
+				if err == nil {
+					pendingNotice = 0
 				}
 			}
 		}
@@ -1302,12 +1349,12 @@ func (r *Relay) notifyHostDropbox(accountID, hostID string, pending int) {
 	if h == nil || h.ctrl == nil {
 		return
 	}
-	_ = h.ctrl.WriteFrame(ControlFrame{
-		Type:           "dropbox_notify",
-		HostID:         hostID,
-		PendingDropbox: pending,
-		Timestamp:      time.Now().Unix(),
-	})
+	// One wake drains all pending items. Coalesce bursts behind the hello
+	// frame instead of creating a goroutine for every upload.
+	select {
+	case h.dropboxWake <- pending:
+	default:
+	}
 }
 
 // --- Zero-Knowledge Bidirectional Blind Stream Bridge ---

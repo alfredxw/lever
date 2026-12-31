@@ -532,13 +532,17 @@ func (q *peerRequest) patchPush(_ http.ResponseWriter, r *http.Request) (any, er
 	return state, nil
 }
 
-func (h *Host) resolvePushSealKey(hub, space, controller string, fallback []byte) []byte {
+func (h *Host) resolvePushSealKey(hub, space, controller string, fallback []byte) ([]byte, error) {
 	if secrets := h.App.Store.Secrets; secrets != nil {
-		if raw, ok, err := secrets.Get(store.HostSecretNamespace, store.PushSealSecretKey(hub, space, controller)); err == nil && ok && len(raw) > 0 {
-			return raw
+		raw, ok, err := secrets.Get(store.HostSecretNamespace, store.PushSealSecretKey(hub, space, controller))
+		if err != nil {
+			return nil, fmt.Errorf("read notification key: %w", err)
+		}
+		if ok && len(raw) > 0 {
+			return raw, nil
 		}
 	}
-	return fallback
+	return fallback, nil
 }
 
 func (q *peerRequest) deletePush(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -581,7 +585,10 @@ func (q *peerRequest) testPush(_ http.ResponseWriter, r *http.Request) (any, err
 	if err != nil {
 		return nil, err
 	}
-	sealKey = q.host.resolvePushSealKey(id, id, q.actor.device, sealKey)
+	sealKey, err = q.host.resolvePushSealKey(id, id, q.actor.device, sealKey)
+	if err != nil {
+		return nil, err
+	}
 	if !useCloudPush && !prov.Available(platform) {
 		if q.host.hasCloudPush(r.Context()) {
 			useCloudPush = true
@@ -1113,7 +1120,15 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	sealKey = h.resolvePushSealKey(id, id, controller, sealKey)
+
+	retry := func(cause error) (bool, error) {
+		delay := min(3600, 5<<min(attempts, 10))
+		writeErr := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+			_, e := tx.Exec(`UPDATE remote_push_outbox SET attempts=attempts+1,due=? WHERE id=? AND status=?`, nowUnix+int64(delay), rowID, status)
+			return e
+		})
+		return writeErr == nil, errors.Join(cause, writeErr)
+	}
 
 	var notice p.PushNotice
 	valid := false
@@ -1231,6 +1246,9 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 				}
 			}
 		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return retry(err)
+		}
 		if valid {
 			notice.ChatID = chatID
 			var chatAgentID, sessTitle, sessActivityTitle, sessKind, agentName string
@@ -1277,9 +1295,22 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 
 	useCloudPush := (prov == nil || !prov.Available(platform)) && hasCloud
 	if valid && (useCloudPush || (prov != nil && prov.Available(platform))) {
+		// Resolve keys only for eligible notices so expired rows drain even
+		// when the vault is unavailable.
+		sealKey, err = h.resolvePushSealKey(id, id, controller, sealKey)
+		if err != nil {
+			return retry(err)
+		}
 		env, err := p.SealPush(notice, sealKey)
 		if err != nil {
-			return false, err
+			if attempts < 4 {
+				return retry(err)
+			}
+			writeErr := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+				_, e := tx.Exec(`DELETE FROM remote_push_outbox WHERE id=? AND status=?`, rowID, status)
+				return e
+			})
+			return writeErr == nil, errors.Join(err, writeErr)
 		}
 		timeout, cancel := context.WithTimeout(ctx, 12*time.Second)
 		var resolvedEnv string
@@ -1300,12 +1331,7 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 		if err != nil {
-			delay := min(3600, 5<<min(attempts, 10))
-			_ = h.App.Store.Write(ctx, func(tx *sql.Tx) error {
-				_, e := tx.Exec(`UPDATE remote_push_outbox SET attempts=attempts+1,due=? WHERE id=? AND status=?`, nowUnix+int64(delay), rowID, status)
-				return e
-			})
-			return true, err
+			return retry(err)
 		}
 		if platform == "ios" && resolvedEnv != "" && resolvedEnv != apnsEnv {
 			_ = h.App.Store.Write(ctx, func(tx *sql.Tx) error {
@@ -1628,26 +1654,27 @@ func (h *Host) deliverDirectLiveActivityStart(ctx context.Context, prov *pushcli
 	if state.Ended() || state.Phase == "" {
 		return false, nil
 	}
-	var controller, startTok, apnsEnv, devLoc, mode string
-	var silence bool
+	desktopActive := 0
+	if h.App.DesktopActive() {
+		desktopActive = 1
+	}
+	var controller, startTok, apnsEnv, devLoc string
 	err = h.App.Store.DB.QueryRowContext(ctx, `SELECT d.controller,d.start_token,
 		coalesce(nullif(d.apns_env,''), coalesce(p.apns_env,'')),
-		coalesce(nullif(d.locale,''), coalesce(p.locale,'')),
-		d.mode,d.silence
+		coalesce(nullif(d.locale,''), coalesce(p.locale,''))
 		FROM remote_live_activity_devices d
 		LEFT JOIN remote_push_devices p ON (p.hub,p.space,p.controller)=(d.hub,d.space,d.controller)
-		WHERE d.hub=?1 AND d.space=?1 AND d.platform='ios' AND d.start_token!='' AND d.mode IN ('always','attention')
+		WHERE d.hub=?1 AND d.space=?1 AND d.platform='ios' AND d.start_token!=''
+		AND (d.mode='always' OR (d.mode='attention' AND ?4>0))
+		AND (?3=0 OR d.silence=0)
 		AND d.last_start_sent=0 AND d.start_retry_after<=?2
 		AND NOT EXISTS(SELECT 1 FROM remote_live_activities l WHERE l.hub=d.hub AND l.space=d.space AND l.controller=d.controller AND l.expires>?2)
-		ORDER BY d.start_retry_after ASC LIMIT 1`, id, now).Scan(&controller, &startTok, &apnsEnv, &devLoc, &mode, &silence)
+		ORDER BY d.start_retry_after ASC LIMIT 1`, id, now, desktopActive, state.WaitingCount).Scan(&controller, &startTok, &apnsEnv, &devLoc)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
-	}
-	if (silence && h.App.DesktopActive()) || (mode == "attention" && state.WaitingCount == 0) {
-		return false, nil
 	}
 	timeout, cancel := context.WithTimeout(ctx, 12*time.Second)
 	resolvedEnv, err := prov.SendActivity(timeout, startTok, pushclient.ActivityDelivery{

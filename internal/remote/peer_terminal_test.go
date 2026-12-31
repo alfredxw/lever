@@ -92,6 +92,7 @@ func readPeerTerminalUntil(t *testing.T, conn *websocket.Conn, marker string) st
 }
 
 func TestPeerTerminalSurvivesDisconnectSharesSpaceAndExplicitDelete(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("SHELL", "/bin/sh")
 	t.Setenv("HISTFILE", "/dev/null")
 

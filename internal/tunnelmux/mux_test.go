@@ -13,8 +13,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,6 +43,82 @@ func testTLSConfig(t *testing.T) *tls.Config {
 	return &tls.Config{
 		Certificates:       []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
 		InsecureSkipVerify: true,
+	}
+}
+
+type heldMuxWrite struct {
+	net.Conn
+	hold            atomic.Bool
+	started, resume chan struct{}
+}
+
+func (c *heldMuxWrite) Write(data []byte) (int, error) {
+	if c.hold.Swap(false) {
+		close(c.started)
+		<-c.resume
+	}
+	return c.Conn.Write(data)
+}
+
+// A timed-out write frees its caller to reuse the slice immediately. A busy
+// sibling stream must not send bytes from that slice after the timeout.
+func TestSMUXWriteTimeoutReleasesBuffer(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	conn := &heldMuxWrite{Conn: a, started: make(chan struct{}), resume: make(chan struct{})}
+	client, err := NewSMUXClient(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server, err := NewSMUXServer(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	open := func() (net.Conn, net.Conn) {
+		t.Helper()
+		outgoing, err := client.OpenStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		incoming, err := server.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return outgoing, incoming
+	}
+	blocker, _ := open()
+	out, in := open()
+	conn.hold.Store(true)
+	go func() { _, _ = blocker.Write([]byte("pause")) }()
+	select {
+	case <-conn.started:
+	case <-time.After(3 * time.Second):
+		close(conn.resume)
+		t.Fatal("first stream did not start writing")
+	}
+	buf := []byte("old")
+	_ = out.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+	n, err := out.Write(buf)
+	copy(buf, "BAD")
+	close(conn.resume)
+	if n != 0 || err == nil {
+		t.Fatalf("blocked Write = %d, %v", n, err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	_ = out.SetWriteDeadline(deadline)
+	_ = in.SetReadDeadline(deadline)
+	if _, err := out.Write([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	var got [3]byte
+	if _, err := io.ReadFull(in, got[:]); err != nil {
+		t.Fatal(err)
+	}
+	if string(got[:]) != "new" {
+		t.Fatalf("received %q after timeout, want new", got)
 	}
 }
 
@@ -359,5 +437,32 @@ func TestQUICStreamConnCloseUnblocksConcurrentReadAndWrite(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("quicStreamConn.Close() failed to unblock concurrent Write()")
+	}
+}
+
+func TestControlFrameTimeoutIncludesQueue(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	c := NewControlConn(a)
+	first := make(chan error, 1)
+	go func() { first <- c.WriteFrameWithTimeout("first", 3*time.Second) }()
+	var prefix [1]byte
+	if _, err := io.ReadFull(b, prefix[:]); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := c.WriteFrameWithTimeout("queued", 25*time.Millisecond); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("queued write: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("queue timeout took %s", elapsed)
+	}
+	// The timeout must not truncate the in-progress frame.
+	if _, err := io.ReadFull(b, make([]byte, 3+len(`"first"`))); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-first; err != nil {
+		t.Fatal(err)
 	}
 }

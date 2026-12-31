@@ -2694,8 +2694,11 @@ func (m *relayCloudManager) drainDropbox(ctx context.Context, endpoint, tlsPin, 
 	var listed struct {
 		Items []relay.DropboxItem `json:"items"`
 	}
-	_ = json.NewDecoder(listResp.Body).Decode(&listed)
+	decodeErr := json.NewDecoder(listResp.Body).Decode(&listed)
 	_ = listResp.Body.Close()
+	if decodeErr != nil {
+		return true
+	}
 
 	needsRetry := false
 	for _, item := range listed.Items {
@@ -2769,6 +2772,8 @@ func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, dedupID, s
 		var existing string
 		if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT result FROM remote_mailbox WHERE hub=? AND space=? AND id=?", scopeID, scopeID, dedupID).Scan(&existing); err == nil {
 			return true
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return false
 		}
 	}
 	scope := model.SharedScope{HubID: scopeID, SpaceID: scopeID}
@@ -2776,7 +2781,11 @@ func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, dedupID, s
 	switch env.Kind {
 	case "cursor":
 		pp, err := m.host.peerPolicy(ctx, actor)
-		if err != nil || !pp.level.Allows(p.AccessChat) {
+		if err != nil {
+			// A missing grant is final. A failed lookup must not acknowledge the item.
+			return errors.Is(err, sql.ErrNoRows)
+		}
+		if !pp.level.Allows(p.AccessChat) {
 			return true
 		}
 		if len(env.SyncMutations) > 0 && len(env.SyncMutations) <= 200 {
@@ -2803,13 +2812,19 @@ func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, dedupID, s
 			}
 		}
 		if len(env.ReadMarks) > 0 && len(env.ReadMarks) <= 500 {
-			_ = m.host.markScopeSessionsRead(ctx, scopeID, scopeID, senderDeviceID, env.ReadMarks)
+			if err := m.host.markScopeSessionsRead(ctx, scopeID, scopeID, senderDeviceID, env.ReadMarks); err != nil {
+				return false
+			}
 		}
 		if len(env.ClearMarks) > 0 && len(env.ClearMarks) <= 500 {
-			_ = m.host.markScopeSessionsCleared(ctx, scopeID, scopeID, senderDeviceID, env.ClearMarks)
+			if err := m.host.markScopeSessionsCleared(ctx, scopeID, scopeID, senderDeviceID, env.ClearMarks); err != nil {
+				return false
+			}
 		}
 		if len(env.PinMarks) > 0 && len(env.PinMarks) <= 500 {
-			_ = m.host.markScopeSessionsPinned(ctx, scopeID, scopeID, senderDeviceID, env.PinMarks)
+			if err := m.host.markScopeSessionsPinned(ctx, scopeID, scopeID, senderDeviceID, env.PinMarks); err != nil {
+				return false
+			}
 		}
 		if dedupID != "" {
 			_, _ = m.host.App.Store.DB.ExecContext(ctx, "INSERT OR IGNORE INTO remote_mailbox VALUES(?,?,?,?)", scopeID, scopeID, dedupID, `{"status":"applied"}`)

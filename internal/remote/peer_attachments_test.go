@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -90,6 +91,19 @@ func TestPeerChunkedAttachmentUploadAndInlineVideo(t *testing.T) {
 		t.Fatalf("unexpected peer attachment: %+v", att)
 	}
 
+	if tgt, err := q.target(t.Context(), "attachment_complete", sess.UploadID); err != nil || tgt != chat.ID {
+		t.Fatalf("completed upload target: %q, %v", tgt, err)
+	}
+	if _, err := other.target(t.Context(), "attachment_complete", sess.UploadID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("another space must not recover the result: %v", err)
+	}
+	if _, err := q.target(t.Context(), "attachment_upload", sess.UploadID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("published files must not authorize chunk writes: %v", err)
+	}
+	if replay, err := q.commitAttachmentUpload(httptest.NewRecorder(), commitReq); err != nil || replay != att {
+		t.Fatalf("commit replay: %+v, %v", replay, err)
+	}
+
 	// GET serves inline video with Range support.
 	getReq := httptest.NewRequest(http.MethodGet, "/peer/v1/attachments/"+att.ID, nil)
 	getReq.SetPathValue("id", att.ID)
@@ -117,6 +131,17 @@ func TestPeerChunkedAttachmentUploadAndInlineVideo(t *testing.T) {
 	}
 	if !strings.HasPrefix(dlW.Header().Get("Content-Disposition"), "attachment;") {
 		t.Fatalf("expected attachment disposition, got %q", dlW.Header().Get("Content-Disposition"))
+	}
+
+	// Authorization is live, even if this space completed the upload itself.
+	if _, err := a.Store.DB.Exec("UPDATE remote_memberships SET expose_all=0 WHERE hub=? AND space=?", "hub-1", "space-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.target(t.Context(), "attachment_complete", sess.UploadID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("revoked share still authorized replay: %v", err)
+	}
+	if _, err := a.Store.DB.Exec("UPDATE remote_memberships SET expose_all=1 WHERE hub=? AND space=?", "hub-1", "space-1"); err != nil {
+		t.Fatal(err)
 	}
 
 	// DELETE unused peer attachment succeeds.

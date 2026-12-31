@@ -572,7 +572,7 @@ func (s *webE2EESession) closeAllStreams() {
 		st.cancel(context.Canceled)
 	}
 	for _, st := range wss {
-		st.closeLocal(websocket.StatusGoingAway, "session closed")
+		st.closeLocalNow()
 	}
 }
 
@@ -2049,8 +2049,22 @@ func (st *webE2EEWSStream) setWS(ws *websocket.Conn) bool {
 	return true
 }
 
+func (st *webE2EEWSStream) closeLocalNow() {
+	st.closeOnce.Do(func() {
+		st.cancel()
+		st.wsMu.Lock()
+		st.closed = true
+		ws := st.ws
+		st.wsMu.Unlock()
+		if ws != nil {
+			_ = ws.CloseNow()
+		}
+	})
+}
+
 func (st *webE2EEWSStream) closeLocal(code websocket.StatusCode, reason string) {
 	st.closeOnce.Do(func() {
+		st.cancel()
 		st.wsMu.Lock()
 		st.closed = true
 		ws := st.ws
@@ -2062,7 +2076,6 @@ func (st *webE2EEWSStream) closeLocal(code websocket.StatusCode, reason string) 
 				_ = ws.Close(code, reason)
 			}
 		}
-		st.cancel()
 	})
 }
 
@@ -2190,7 +2203,9 @@ func (s *webE2EESession) serveWSStream(st *webE2EEWSStream, wsPath string, proto
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.host.servePeer(w, r, s.actor)
 		}),
+		BaseContext: func(net.Listener) context.Context { return st.ctx },
 	}
+	defer srv.Close()
 	srvDone := make(chan struct{})
 	go func() {
 		defer close(srvDone)
@@ -2335,9 +2350,9 @@ func (s *webE2EESession) handleWSFrame(frame webE2EEMuxFrame) {
 	select {
 	case st.inCh <- msg:
 	default:
-		// Slow local handler / flooded inbound stream: close just this stream,
-		// never block the session's main read loop.
-		st.closeLocal(websocket.StatusPolicyViolation, "inbound ws buffer overflow")
+		// Slow local handler / flooded inbound stream: close just this stream
+		// immediately without blocking the session's main read loop.
+		st.closeLocalNow()
 		go s.sendWSClose(frame.streamID, int(websocket.StatusPolicyViolation), "inbound ws buffer overflow")
 	}
 }
@@ -2350,5 +2365,6 @@ func (s *webE2EESession) handleWSClose(frame webE2EEMuxFrame) {
 		return
 	}
 	code, reason := decodeWebE2EEWSClose(frame.payload)
-	st.closeLocal(code, reason)
+	st.cancel()
+	go st.closeLocal(code, reason)
 }

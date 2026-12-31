@@ -68,7 +68,7 @@ func TestRemoteTaskAndPeerExposure(t *testing.T) {
 		}
 		return nil
 	}
-	wait := func(check func() bool) {
+	wait := func(t *testing.T, check func() bool) {
 		t.Helper()
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
@@ -81,7 +81,7 @@ func TestRemoteTaskAndPeerExposure(t *testing.T) {
 	}
 
 	var overviewRaw json.RawMessage
-	wait(func() bool {
+	wait(t, func() bool {
 		if err := phoneCall("GET", nodeBase+"/overview", nil, &overviewRaw); err != nil {
 			return false
 		}
@@ -118,7 +118,7 @@ func TestRemoteTaskAndPeerExposure(t *testing.T) {
 		waitRequest := func(run p.Receipt, status string) model.Request {
 			t.Helper()
 			var found model.Request
-			wait(func() bool {
+			wait(t, func() bool {
 				var cv model.ChatView
 				if err := phoneCall("GET", nodeBase+"/chats/"+run.ChatID+"?limit=20&steps=lazy", nil, &cv); err != nil {
 					return false
@@ -163,6 +163,9 @@ func TestRemoteTaskAndPeerExposure(t *testing.T) {
 			t.Fatal(n, err)
 		}
 
+		// An accepted answer unblocks the provider. The main session is still
+		// busy until the provider finishes the first turn.
+		f.wait(sent.RunID, "completed")
 		sendBody2 := model.SendInput{CommandID: p.NewID(), ChatID: sent.ChatID, Operation: "main", Text: "[approval] second"}
 		var second p.Receipt
 		if err := phoneCall("POST", nodeBase+"/messages", sendBody2, &second); err != nil {
@@ -183,7 +186,7 @@ func TestRemoteTaskAndPeerExposure(t *testing.T) {
 	t.Run("peer cleared state updates Desktop Host DB", func(t *testing.T) {
 		var mainSessionID string
 		var unreadSeq int64
-		wait(func() bool {
+		wait(t, func() bool {
 			var ov p.NodeOverview
 			if err := phoneCall("GET", nodeBase+"/overview", nil, &ov); err != nil {
 				return false
@@ -202,7 +205,7 @@ func TestRemoteTaskAndPeerExposure(t *testing.T) {
 		}, nil); err != nil {
 			t.Fatal(err)
 		}
-		wait(func() bool {
+		wait(t, func() bool {
 			var clearedSeq int64
 			err := f.a.Store.DB.QueryRow("SELECT coalesce(json_extract(activity,'$.clearedSequence'),0) FROM sessions WHERE id=?", mainSessionID).Scan(&clearedSeq)
 			return err == nil && clearedSeq >= unreadSeq
@@ -212,7 +215,7 @@ func TestRemoteTaskAndPeerExposure(t *testing.T) {
 	t.Run("expose_all includes newly created agents automatically", func(t *testing.T) {
 		manage(remote.Management{Action: "expose_all", Scope: scope, Enabled: true})
 		fresh := f.agent("codex")
-		wait(func() bool {
+		wait(t, func() bool {
 			var ov p.NodeOverview
 			if err := phoneCall("GET", nodeBase+"/overview", nil, &ov); err != nil {
 				return false
@@ -225,7 +228,7 @@ func TestRemoteTaskAndPeerExposure(t *testing.T) {
 			return false
 		})
 		manage(remote.Management{Action: "expose_all", Scope: scope, Enabled: false})
-		wait(func() bool {
+		wait(t, func() bool {
 			var ov p.NodeOverview
 			if err := phoneCall("GET", nodeBase+"/overview", nil, &ov); err != nil {
 				return false
@@ -244,7 +247,7 @@ func TestRemoteTaskAndPeerExposure(t *testing.T) {
 	})
 
 	manage(remote.Management{Scope: scope, Action: "hide", AgentID: agent.ID})
-	wait(func() bool {
+	wait(t, func() bool {
 		var ov p.NodeOverview
 		if err := phoneCall("GET", nodeBase+"/overview", nil, &ov); err != nil {
 			return false

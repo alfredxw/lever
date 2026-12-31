@@ -113,8 +113,10 @@ func TestPeerWorkspaceWatchAuthorizationAndFiltering(t *testing.T) {
 		t.Fatal("timed out waiting for hidden agent rejection")
 	}
 
-	// Allow async watcher setup to finish before writing files.
-	time.Sleep(150 * time.Millisecond)
+	// The subscription acknowledgement precedes asynchronous OS watch setup.
+	waitUntil(t, 3*time.Second, "peer workspace watcher", func() bool {
+		return workspace.DefaultWatcher.IsCleanlyWatched(rootDir)
+	})
 
 	if err := os.WriteFile(filepath.Join(rootDir, ".env"), []byte("SECRET=1\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -164,11 +166,15 @@ func TestPeerWorkspaceWatchSSEEndpoint(t *testing.T) {
 		t.Fatalf("GET /peer/v1/agents/agent-a/watch status = %d, want 200", resp.StatusCode)
 	}
 
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		_ = os.WriteFile(filepath.Join(rootDir, ".env"), []byte("TOKEN=abc\n"), 0600)
-		_ = os.WriteFile(filepath.Join(rootDir, "sse-check.txt"), []byte("ok\n"), 0644)
-	}()
+	waitUntil(t, 3*time.Second, "SSE workspace watcher", func() bool {
+		return workspace.DefaultWatcher.IsCleanlyWatched(rootDir)
+	})
+	if err := os.WriteFile(filepath.Join(rootDir, ".env"), []byte("TOKEN=abc\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "sse-check.txt"), []byte("ok\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
 
 	gotPublic := false
 	err = eventstream.Consume(ctx, resp.Body, func(rec eventstream.Record) error {

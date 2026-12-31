@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -263,5 +264,70 @@ func TestMobileDirectoryDownloadToFile(t *testing.T) {
 	}
 	if _, err := os.Stat(cappedDest); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no destination file after cap rejection, err=%v", err)
+	}
+}
+
+func TestMobileUploadLostReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		oldHost  bool
+		failures int
+		status   int
+	}{
+		{"truncated response", false, 1, 200},
+		{"manual confirmation", false, 3, 503},
+		{"access denied", false, 1, 403},
+		{"old host", true, 1, 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := p.NewID()
+			var begins, puts, commits, deletes atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /peer/v1/chats/c/attachment-uploads", func(w http.ResponseWriter, r *http.Request) {
+				begins.Add(1)
+				session := model.AttachmentUploadSession{UploadID: id}
+				if !tc.oldHost {
+					session.AttachmentID = id
+				}
+				_ = json.NewEncoder(w).Encode(session)
+			})
+			route := "/peer/v1/attachment-uploads/" + id
+			mux.HandleFunc("PUT "+route, func(w http.ResponseWriter, r *http.Request) {
+				puts.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				_, _ = io.WriteString(w, `{"offset":1}`)
+			})
+			mux.HandleFunc("DELETE "+route, func(w http.ResponseWriter, r *http.Request) { deletes.Add(1) })
+			mux.HandleFunc("POST "+route+"/complete", func(w http.ResponseWriter, r *http.Request) {
+				if int(commits.Add(1)) <= tc.failures {
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, `{"id":`)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(model.Attachment{ID: id, ChatID: "c", Name: "x.txt", Size: 1})
+			})
+			dir, host := newTestMobileDir(t, mux)
+			path := filepath.Join(t.TempDir(), "x.txt")
+			if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := dir.UploadFileChunked(t.Context(), host, "c", "", "x.txt", path, nil)
+			var pending *PendingUploadError
+			if tc.oldHost || tc.status == 403 {
+				if err == nil || errors.As(err, &pending) || commits.Load() != 1 || deletes.Load() != 1 {
+					t.Fatalf("unexpected replay or cleanup: err=%v commits=%d deletes=%d", err, commits.Load(), deletes.Load())
+				}
+				return
+			}
+			if tc.failures == 3 {
+				if !errors.As(err, &pending) || pending.UploadID != id || commits.Load() != 3 {
+					t.Fatalf("missing pending ID: %v", err)
+				}
+				saved, err = dir.ConfirmUpload(t.Context(), host, pending.UploadID)
+			}
+			if err != nil || saved.ID != id || begins.Load() != 1 || puts.Load() != 1 || deletes.Load() != 0 || int(commits.Load()) != tc.failures+1 {
+				t.Fatalf("saved=%+v err=%v begin=%d put=%d complete=%d delete=%d", saved, err, begins.Load(), puts.Load(), commits.Load(), deletes.Load())
+			}
+		})
 	}
 }

@@ -945,7 +945,16 @@ func TestSSHDirectUpgradeWithoutSSHAndAutoRescue(t *testing.T) {
 	macHost.wakeNode(added.NodeID)
 	macHost.reload()
 
-	waitUntil(t, 8*time.Second, "failing ssh:// peer auto-rescued to direct LAN TLS", func() bool {
+	// The previous upgrade can still report an online LAN route while reload
+	// is processing the ssh:// reset. Wait for this rescue to persist its address.
+	waitUntil(t, 8*time.Second, "persisted direct address and online LAN route at "+directAddr, func() bool {
+		var savedAddr string
+		if err := macApp.Store.DB.QueryRowContext(ctx, "SELECT address FROM remote_peers WHERE node_id=?", added.NodeID).Scan(&savedAddr); err != nil {
+			t.Fatal(err)
+		}
+		if savedAddr != directAddr {
+			return false
+		}
 		for _, nv := range macHost.Nodes() {
 			if nv.Node.NodeID == added.NodeID && nv.Node.Online && nv.Route == "lan" && nv.AccessMode == "lan_only" {
 				return true
@@ -953,13 +962,6 @@ func TestSSHDirectUpgradeWithoutSSHAndAutoRescue(t *testing.T) {
 		}
 		return false
 	})
-	var savedAddr string
-	if err := macApp.Store.DB.QueryRowContext(ctx, "SELECT address FROM remote_peers WHERE node_id=?", added.NodeID).Scan(&savedAddr); err != nil {
-		t.Fatal(err)
-	}
-	if savedAddr != directAddr {
-		t.Fatalf("expected persisted remote_peers.address=%q, got %q", directAddr, savedAddr)
-	}
 }
 
 // TestRedeploySSHHostWakesNonSystemdDaemon ensures updating a non-systemd

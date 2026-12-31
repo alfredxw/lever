@@ -610,7 +610,7 @@ func (c *core) reconnectAnyPeer(ctx context.Context, hostID string) (p.Device, e
 		return p.Device{}, errors.New(c.tr("未找到对应的已配对设备", "Paired device not found"))
 	}
 	c.resetMobileLeaseRefreshCooldowns()
-	relay.ResetTransportHints()
+	relay.ResetIdleTransportHints()
 	c.lan.ClearDiscoveryBackoff()
 	c.lan.ResetIdle()
 	c.directory.ResetRouteHysteresis()
@@ -802,7 +802,7 @@ func (c *core) prepareReconnect(forceRestart bool) {
 	// forceRestart=true to recycle potentially NAT-dead idle sockets immediately.
 	if !forceRestart {
 		if c.directory.HasOfflineNode() {
-			relay.ResetTransportHints()
+			relay.ResetIdleTransportHints()
 			cloudclient.ResetIdleConnections()
 			c.directory.ResetRouteHysteresis()
 			c.lan.ResetIdle()
@@ -1235,12 +1235,13 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 	defer finish()
 	if method == "POST" && path == "/native/attachments/upload" {
 		var args struct {
-			TransferID string `json:"transferId"`
-			DeviceID   string `json:"deviceId"`
-			ChatID     string `json:"chatId"`
-			AgentID    string `json:"agentId"`
-			Name       string `json:"name"`
-			Path       string `json:"path"`
+			PendingUploadID string `json:"pendingUploadId"`
+			TransferID      string `json:"transferId"`
+			DeviceID        string `json:"deviceId"`
+			ChatID          string `json:"chatId"`
+			AgentID         string `json:"agentId"`
+			Name            string `json:"name"`
+			Path            string `json:"path"`
 		}
 		if err := json.Unmarshal([]byte(body), &args); err != nil {
 			return nil, "", err
@@ -1264,7 +1265,13 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 			c.emit("transfer.progress", string(b))
 		}
 		c.directory.EnsureRegistered(accounts, &c.lan, args.DeviceID)
-		att, err := c.directory.UploadFileChunked(ctx, args.DeviceID, args.ChatID, args.AgentID, args.Name, args.Path, emitProgress)
+		var att model.Attachment
+		var err error
+		if args.PendingUploadID != "" {
+			att, err = c.directory.ConfirmUpload(ctx, args.DeviceID, args.PendingUploadID)
+		} else {
+			att, err = c.directory.UploadFileChunked(ctx, args.DeviceID, args.ChatID, args.AgentID, args.Name, args.Path, emitProgress)
+		}
 		if err != nil {
 			return nil, "", err
 		}
@@ -2615,6 +2622,11 @@ func errJSON(err error) *C.char {
 func requestErrJSON(err error, peer bool) *C.char {
 	msg, lost := instance.requestError(err, peer)
 	payload := map[string]any{"ok": false, "error": msg}
+	var pending *multinode.PendingUploadError
+	if errors.As(err, &pending) {
+		payload["pendingUploadId"] = pending.UploadID
+		payload["error"] = instance.tr("暂未确认上传结果，重试时会先检查原附件", "Upload not confirmed. Retry to check the original attachment.")
+	}
 	if lost {
 		payload["connectionLost"] = true
 	}

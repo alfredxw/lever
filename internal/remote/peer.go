@@ -280,7 +280,7 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("POST /peer/v1/chats/{id}/attachment-uploads", p.AccessWorkspace, "chat", (*peerRequest).beginAttachmentUpload)
 	handle("POST /peer/v1/agents/{id}/attachment-uploads", p.AccessWorkspace, "agent", (*peerRequest).beginAttachmentUpload)
 	handle("PUT /peer/v1/attachment-uploads/{id}", p.AccessWorkspace, "attachment_upload", (*peerRequest).writeAttachmentUploadChunk)
-	handle("POST /peer/v1/attachment-uploads/{id}/complete", p.AccessWorkspace, "attachment_upload", (*peerRequest).commitAttachmentUpload)
+	handle("POST /peer/v1/attachment-uploads/{id}/complete", p.AccessWorkspace, "attachment_complete", (*peerRequest).commitAttachmentUpload)
 	handle("DELETE /peer/v1/attachment-uploads/{id}", p.AccessWorkspace, "attachment_upload", (*peerRequest).abortAttachmentUpload)
 	handle("GET /peer/v1/visualizations", p.AccessWorkspace, "", (*peerRequest).visualizationPreview)
 	handle("GET /peer/v1/visualizations/fs/{scopeKey}/{asset...}", p.AccessWorkspace, "", (*peerRequest).visualizationPreviewAsset)
@@ -435,8 +435,12 @@ func (q *peerRequest) target(ctx context.Context, kind, id string) (string, erro
 	case "attachment":
 		query = `SELECT v.chat_id FROM peer_chats v JOIN attachments a USING(chat_id) WHERE v.hub=?1 AND v.space=?2 AND a.id=?3
 			UNION ALL SELECT v.agent_id FROM peer_agents v JOIN draft_attachments a USING(agent_id) WHERE v.hub=?1 AND v.space=?2 AND a.id=?3`
-	case "attachment_upload":
+	case "attachment_upload", "attachment_complete":
 		chatID, agentID, ok := q.host.App.AttachmentUploadTarget(id)
+		if !ok && kind == "attachment_complete" {
+			// Only complete can replay a published result. Authorize its current owner.
+			return q.target(ctx, "attachment", id)
+		}
 		if !ok {
 			return "", sql.ErrNoRows
 		}

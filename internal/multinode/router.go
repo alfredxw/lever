@@ -72,6 +72,7 @@ type Node struct {
 	probingDone          chan struct{}
 	lastProbeFailedAt    time.Time
 	openFailures         int
+	mobileReads          map[context.Context]context.CancelFunc
 	mobileOverview       mobileSnapshot
 	mobileHistory        map[string]mobileSnapshot
 	mobileHistoryLRU     []string
@@ -251,6 +252,18 @@ func classifyDisconnect(err error, accessMode string) (stage, reason string) {
 	}
 }
 
+func (n *Node) recordRouteLocked(route string, now time.Time, current context.Context) {
+	if n.lastRoute == route {
+		return
+	}
+	// A probe or a successful request can verify the fallback. Retire
+	// stalled LAN reads, except the request already receiving its response.
+	if n.lastRoute == "lan" && route == "relay" {
+		n.interruptMobileReadsLocked(current)
+	}
+	n.lastRoute, n.lastSwitch = route, now
+}
+
 func (n *Node) recordProbe(t Target, direct p.Device, directErr error, lanTime time.Duration) {
 	st := t.LAN
 	accessMode, cloudManaged := n.accessModeFor(t)
@@ -278,10 +291,7 @@ func (n *Node) recordProbe(t Target, direct p.Device, directErr error, lanTime t
 		if hintsChanged && route == "relay" {
 			n.hintUpgradePending.Store(true)
 		}
-		if n.lastRoute != route {
-			n.lastRoute = route
-			n.lastSwitch = now
-		}
+		n.recordRouteLocked(route, now, nil)
 		n.lastSeen = now
 		n.status = Status{
 			Revoked:        lanRevoked,
@@ -405,6 +415,11 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 			if status.Revoked {
 				return nil, &p.HTTPError{Status: http.StatusForbidden, Message: "device authorization revoked", Revoked: true}
 			}
+			// A route change can cancel a read while it waits for the shared
+			// probe. Preserve cancellation so the caller can use the new route.
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return nil, &p.HTTPError{Status: 503, Message: "target device is offline"}
 		}
 	}
@@ -450,10 +465,9 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 			nextRoute = "relay"
 		}
 		if n.status.Route != "" && n.status.Route != nextRoute {
+			n.recordRouteLocked(nextRoute, time.Now(), ctx)
 			n.status.Route = nextRoute
 			n.status.LastRoute = nextRoute
-			n.lastRoute = nextRoute
-			n.lastSwitch = time.Now()
 			routeChanged = true
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -367,5 +368,137 @@ func TestNodeOpenPreservesRouteOnTightCallerTimeout(t *testing.T) {
 	}
 	if addr := lan.ActiveRouteAddress(st, hostID); addr != hostAddr {
 		t.Fatalf("tight caller timeout must not evict lanclient route: got %q want %q", addr, hostAddr)
+	}
+}
+
+// Simulate a silent LAN failure while the foreground refresh has both a
+// snapshot GET and a directory probe or another GET in flight.
+func TestMobileDirectoryConcurrentLANFailover(t *testing.T) {
+	for _, name := range []string{"headers", "body", "other-get", "failed-write"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			id := p.NewID()
+			pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+			started := make(chan struct{})
+			release := make(chan struct{})
+			defer close(release)
+			var calls, chatCalls atomic.Int32
+			addr, st := startTestHTTP2NodeHost(t, id, pub, priv, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/peer/v1/commands/cmd-1" {
+					_, _ = io.WriteString(w, `{"status":"committed"}`)
+					return
+				}
+				if r.URL.Path == "/peer/v1/chats/active" || r.URL.Path == "/peer/v1/chats/active/messages" {
+					if chatCalls.Add(1) == 1 {
+						// Reset only this HTTP/2 stream, leaving the first GET stuck.
+						panic(http.ErrAbortHandler)
+					}
+					_, _ = io.WriteString(w, `{"chat":true}`)
+					return
+				}
+				if r.URL.Path != "/peer/v1/overview" {
+					http.NotFound(w, r)
+					return
+				}
+				if calls.Add(1) == 1 {
+					if name != "headers" {
+						_, _ = io.WriteString(w, `{"old":`)
+						w.(http.Flusher).Flush()
+					}
+					if name == "headers" {
+						close(started)
+					}
+					select {
+					case <-release:
+					case <-r.Context().Done():
+					}
+					return
+				}
+				_, _ = io.WriteString(w, `{"fresh":true}`)
+			})
+			proxy := startTestBlackholeProxy(t, addr)
+			st.LANAddr = proxy.ln.Addr().String()
+			lan := &lanclient.Client{
+				LANFastFallbackTimeout: 100 * time.Millisecond,
+				DiscoverAddrs:          func(ctx context.Context, _ string) ([]string, error) { <-ctx.Done(); return nil, ctx.Err() },
+				CanDialRelay:           func(host string) bool { return host == id },
+				DialCustom: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+				},
+			}
+			other := &Node{}
+			siblingRead, stopSibling := other.startMobileRead(t.Context())
+			defer stopSibling()
+			d := MobileDirectory{nodes: map[string]*Node{"sibling": other}}
+			n := d.EnsureRegistered(Accounts{ClientState: st}, lan, id)
+			n.Probe(t.Context())
+			if n.Status().Route != "lan" {
+				t.Fatalf("initial route=%s", n.Status().Route)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
+			defer cancel()
+			if name != "headers" {
+				ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotFirstResponseByte: sync.OnceFunc(func() { close(started) })})
+			}
+			done := make(chan string, 1)
+			start := time.Now()
+			go func() {
+				raw, _, _, err := d.Request(ctx, "", http.MethodGet, "/api/nodes/"+id+"/overview?progress=1", "")
+				if err != nil {
+					done <- err.Error()
+					return
+				}
+				done <- string(raw)
+			}()
+			select {
+			case <-started:
+			case res := <-done:
+				t.Fatalf("request not started: %s", res)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			// The first GET is now outstanding on the cached HTTP/2 connection.
+			switch name {
+			case "other-get":
+				lan.SetLANAvailable(false)
+				raw, _, _, err := d.Request(ctx, "", http.MethodGet, "/api/nodes/"+id+"/chats/active", "")
+				if err != nil || string(raw) != `{"chat":true}` || chatCalls.Load() != 2 {
+					t.Fatalf("fallback GET body=%s calls=%d err=%v", raw, chatCalls.Load(), err)
+				}
+			case "failed-write":
+				lan.SetLANAvailable(false)
+				_, _, _, err := d.Request(ctx, "", http.MethodPost, "/api/nodes/"+id+"/chats/active/messages", `{"text":"hello"}`)
+				if err == nil || chatCalls.Load() != 1 || n.Status().Route != "" {
+					t.Fatalf("ambiguous write calls=%d route=%q err=%v", chatCalls.Load(), n.Status().Route, err)
+				}
+				receipt, _, _, err := d.Request(ctx, "", http.MethodGet, "/api/nodes/"+id+"/commands/cmd-1", "")
+				if err != nil || string(receipt) != `{"status":"committed"}` || chatCalls.Load() != 1 {
+					t.Fatalf("receipt=%s err=%v writes=%d", receipt, err, chatCalls.Load())
+				}
+			default:
+				proxy.blackhole.Store(true)
+				n.Probe(ctx)
+			}
+			if n.Status().Route != "relay" {
+				t.Fatalf("no fallback to relay: %+v", n.Status())
+			}
+			ready := time.Since(start)
+			select {
+			case got := <-done:
+				if got != `{"fresh":true}` || calls.Load() != 2 {
+					t.Fatalf("unexpected response: %s, calls=%d", got, calls.Load())
+				}
+				t.Logf("relay ready in %v, read recovered in %v", ready, time.Since(start))
+			case <-time.After(2 * time.Second):
+				t.Fatal("still waiting for the obsolete connection")
+			}
+			if siblingRead.Err() != nil {
+				t.Fatal("failover interrupted an unrelated host")
+			}
+			d.NetworkChanged()
+			if siblingRead.Err() == nil {
+				t.Fatal("network change did not interrupt the sibling")
+			}
+		})
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -568,6 +570,36 @@ func TestDirectPushScriptNoticeDecoupledFromNotifyResultsAndDistinctTags(t *test
 	}
 
 	if err := h.scanDirectPushEvents(t.Context(), map[string]bool{}, map[string]int64{}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a temporary read failure after the key has moved out of SQLite.
+	if err := a.Store.Secrets.Set(store.HostSecretNamespace, store.PushSealSecretKey(id, id, ctrlID), sealKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Store.DB.Exec("UPDATE remote_push_devices SET seal_key=?", []byte{}); err != nil {
+		t.Fatal(err)
+	}
+	vault := filepath.Join(a.Store.Dir, "secrets", store.HostSecretNamespace+".vault")
+	if err := os.Rename(vault, vault+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(vault, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.deliverDirectPushNext(t.Context()); err == nil || !strings.Contains(err.Error(), "read notification key") {
+		t.Fatalf("expected retryable key lookup error, got %v", err)
+	}
+	var queued, delayed int
+	if err := a.Store.DB.QueryRow("SELECT count(*),sum(attempts=1 AND due>?) FROM remote_push_outbox", time.Now().Unix()).Scan(&queued, &delayed); err != nil || queued != 2 || delayed != 1 {
+		t.Fatalf("queued=%d delayed=%d err=%v", queued, delayed, err)
+	}
+	if err := os.Remove(vault); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(vault+".saved", vault); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Store.DB.Exec("UPDATE remote_push_outbox SET due=0"); err != nil {
 		t.Fatal(err)
 	}
 	for {

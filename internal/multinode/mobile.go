@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"lever/internal/lanclient"
 	"lever/internal/model"
 	p "lever/internal/remoteproto"
@@ -32,8 +34,6 @@ type MobileDirectory struct {
 	mu             sync.RWMutex
 	nodes          map[string]*Node
 	refreshed      bool
-	network        context.Context
-	cancelNetwork  context.CancelFunc
 }
 
 func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *lanclient.Client) []p.Device {
@@ -555,9 +555,9 @@ func (d *MobileDirectory) UploadFileChunked(ctx context.Context, id, chatID, age
 	if session.ChunkBytes > 0 && session.ChunkBytes < chunkSize {
 		chunkSize = session.ChunkBytes
 	}
-	committed := false
+	cleanup := true
 	defer func() {
-		if committed {
+		if !cleanup {
 			return
 		}
 		abortCtx, abortCancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -585,7 +585,9 @@ func (d *MobileDirectory) UploadFileChunked(ctx context.Context, id, chatID, age
 			return out, io.ErrUnexpectedEOF
 		}
 		chunkRoute := fmt.Sprintf("/attachment-uploads/%s?offset=%s", url.PathEscape(session.UploadID), strconv.FormatInt(offset, 10))
-		if err := d.sendUploadChunk(ctx, n, chunkRoute, buf[:nr], chunkHeaders); err != nil {
+		if err := retryUpload(ctx, func(attempt context.Context) error {
+			return d.uploadRequest(attempt, n, http.MethodPut, chunkRoute, buf[:nr], chunkHeaders, nil)
+		}); err != nil {
 			return out, err
 		}
 		offset += int64(nr)
@@ -593,74 +595,117 @@ func (d *MobileDirectory) UploadFileChunked(ctx context.Context, id, chatID, age
 			onProgress(offset, size)
 		}
 	}
-	commitCtx, commitCancel := context.WithTimeout(ctx, 60*time.Second)
-	defer commitCancel()
-	commitResp, err := n.Open(commitCtx, http.MethodPost, "/attachment-uploads/"+url.PathEscape(session.UploadID)+"/complete", nil, nil)
-	if err != nil {
-		return out, err
-	}
-	defer commitResp.Body.Close()
-	if commitResp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(commitResp.Body, 4096))
-		msg := strings.TrimSpace(string(b))
-		if msg == "" {
-			msg = http.StatusText(commitResp.StatusCode)
-		}
-		return out, &p.HTTPError{Status: commitResp.StatusCode, Message: msg}
-	}
-	if err := json.NewDecoder(commitResp.Body).Decode(&out); err != nil {
-		return out, err
-	}
-	committed = true
-	return out, nil
+	replayable := session.AttachmentID == session.UploadID
+	out, err = d.completeUpload(ctx, n, session.UploadID, replayable)
+	var pending *PendingUploadError
+	cleanup = err != nil && !errors.As(err, &pending)
+	return out, err
 }
 
-func (d *MobileDirectory) sendUploadChunk(ctx context.Context, n *Node, route string, chunk []byte, headers http.Header) error {
-	backoffs := []time.Duration{300 * time.Millisecond, 900 * time.Millisecond}
-	var lastErr error
-	for attempt := 0; attempt <= len(backoffs); attempt++ {
+// PendingUploadError keeps a lost receipt attached to the original draft item.
+type PendingUploadError struct {
+	UploadID string
+	Err      error
+}
+
+func (e *PendingUploadError) Error() string { return e.Err.Error() }
+func (e *PendingUploadError) Unwrap() error { return e.Err }
+
+// ConfirmUpload retries only the final request, without opening the source file.
+func (d *MobileDirectory) ConfirmUpload(ctx context.Context, deviceID, uploadID string) (model.Attachment, error) {
+	if uuid.Validate(uploadID) != nil {
+		return model.Attachment{}, errors.New("invalid attachment upload ID")
+	}
+	n := d.node(deviceID)
+	if n == nil {
+		return model.Attachment{}, &PendingUploadError{uploadID, errors.New("unknown device")}
+	}
+	return d.completeUpload(ctx, n, uploadID, true)
+}
+
+func (d *MobileDirectory) completeUpload(ctx context.Context, n *Node, id string, replayable bool) (model.Attachment, error) {
+	route := "/attachment-uploads/" + url.PathEscape(id) + "/complete"
+	var out model.Attachment
+	send := func(attempt context.Context) error {
+		var saved model.Attachment
+		if err := d.uploadRequest(attempt, n, http.MethodPost, route, nil, nil, &saved); err != nil {
+			return err
+		}
+		if saved.ID == "" || (replayable && saved.ID != id) {
+			return errors.New("invalid attachment upload response")
+		}
+		out = saved
+		return nil
+	}
+	// Keep the original completion deadline across all confirmation attempts.
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	if !replayable {
+		err := send(ctx)
+		return out, err
+	}
+	err := retryUpload(ctx, send)
+	if err != nil && retryableUploadError(err) && !errors.Is(ctx.Err(), context.Canceled) {
+		return out, &PendingUploadError{id, err}
+	}
+	return out, err
+}
+
+func (d *MobileDirectory) uploadRequest(ctx context.Context, n *Node, method, route string, body []byte, headers http.Header, result *model.Attachment) error {
+	resp, err := n.Open(ctx, method, route, body, headers)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK && result != nil {
+		return json.NewDecoder(resp.Body).Decode(result)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	revoked := resp.Header.Get(p.HeaderRevoked) == "1"
+	if revoked && d.OnRevoked != nil {
+		if peer, ok := n.DirectState(); ok {
+			d.OnRevoked(peer)
+		}
+	}
+	msg := strings.TrimSpace(string(raw))
+	if msg == "" {
+		msg = http.StatusText(resp.StatusCode)
+	}
+	return &p.HTTPError{Status: resp.StatusCode, Message: msg, Revoked: revoked}
+}
+
+func retryableUploadError(err error) bool {
+	var he *p.HTTPError
+	if errors.As(err, &he) {
+		return !he.Revoked && (he.Status == http.StatusRequestTimeout || he.Status >= 500 && he.Status != http.StatusNotImplemented)
+	}
+	return true
+}
+
+func retryUpload(ctx context.Context, send func(context.Context) error) error {
+	var err error
+	for _, delay := range [...]time.Duration{0, 300 * time.Millisecond, 900 * time.Millisecond} {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		resp, err := n.Open(cctx, http.MethodPut, route, chunk, headers)
-		if err == nil {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			status := resp.StatusCode
-			revoked := resp.Header.Get(p.HeaderRevoked) == "1"
-			_ = resp.Body.Close()
-			cancel()
-			if status == http.StatusOK {
-				return nil
-			}
-			if revoked && d.OnRevoked != nil {
-				if peer, ok := n.DirectState(); ok {
-					d.OnRevoked(peer)
-				}
-			}
-			msg := strings.TrimSpace(string(body))
-			if msg == "" {
-				msg = http.StatusText(status)
-			}
-			lastErr = &p.HTTPError{Status: status, Message: msg, Revoked: revoked}
-			if status < 500 || status == http.StatusNotImplemented {
-				return lastErr
-			}
-		} else {
-			cancel()
-			lastErr = err
-		}
-		if attempt < len(backoffs) {
-			timer := time.NewTimer(backoffs[attempt])
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
+		attempt, cancel := context.WithTimeout(ctx, 60*time.Second)
+		err = send(attempt)
+		cancel()
+		if err == nil || !retryableUploadError(err) {
+			return err
 		}
 	}
-	return lastErr
+	return err
 }
 
 func (d *MobileDirectory) uploadLegacyMultipart(ctx context.Context, n *Node, route, name string, src *os.File, size int64, onProgress func(sent, total int64)) (model.Attachment, error) {
@@ -787,24 +832,42 @@ func encodePeerAttachmentUpload(rawBody string) ([]byte, http.Header, error) {
 	return buf.Bytes(), headers, nil
 }
 
-// NetworkChanged interrupts snapshot reads on obsolete sockets. Writes and
-// streams have their own delivery semantics and never use this context.
+// NetworkChanged interrupts reads on obsolete sockets across all peers. A
+// verified route failover can also retire the reads of just one peer.
 func (d *MobileDirectory) NetworkChanged() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.cancelNetwork != nil {
-		d.cancelNetwork()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for _, n := range d.nodes {
+		n.mu.Lock()
+		n.interruptMobileReadsLocked(nil)
+		n.mu.Unlock()
 	}
-	d.network, d.cancelNetwork = context.WithCancel(context.Background())
 }
 
-func (d *MobileDirectory) networkContext() context.Context {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.network == nil {
-		d.network, d.cancelNetwork = context.WithCancel(context.Background())
+func (n *Node) interruptMobileReadsLocked(except context.Context) {
+	for read, cancel := range n.mobileReads {
+		if read != except {
+			cancel()
+		}
 	}
-	return d.network
+}
+
+// Track only the first attempt of an idempotent GET. Writes and streams have
+// their own delivery semantics and are never interrupted by a route change.
+func (n *Node) startMobileRead(parent context.Context) (context.Context, context.CancelFunc) {
+	read, cancel := context.WithCancel(parent)
+	n.mu.Lock()
+	if n.mobileReads == nil {
+		n.mobileReads = make(map[context.Context]context.CancelFunc)
+	}
+	n.mobileReads[read] = cancel
+	n.mu.Unlock()
+	return read, func() {
+		n.mu.Lock()
+		delete(n.mobileReads, read)
+		n.mu.Unlock()
+		cancel()
+	}
 }
 
 // Keep the latest overview plus an 8-entry LRU of latest conversation pages per
@@ -920,16 +983,13 @@ func (d *MobileDirectory) Request(ctx context.Context, space, method, path, body
 	defer cancel()
 	if method == http.MethodGet && body == "" {
 		snapKind := classifySnapshotRoute(route)
-		network := d.networkContext()
-		attempt, stop := context.WithCancel(ctx)
-		detach := context.AfterFunc(network, stop)
+		attempt, stop := n.startMobileRead(ctx)
 		raw, source, err := d.requestJSON(attempt, n, method, route, nil, nil, snapKind)
-		detach()
+		pathChanged := errors.Is(err, context.Canceled) && attempt.Err() != nil
 		stop()
 		// A path change can strand any idempotent GET on an obsolete socket,
 		// and a truncated body arrives after Open has already returned success.
 		// Share one recovery attempt within the original deadline.
-		pathChanged := errors.Is(err, context.Canceled) && network.Err() != nil
 		truncated := (errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) && n.Status().Route == "relay"
 		if (pathChanged || truncated) && ctx.Err() == nil && d.node(id) == n {
 			raw, source, err = d.requestJSON(ctx, n, method, route, nil, nil, snapKind)

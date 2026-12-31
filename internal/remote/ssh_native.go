@@ -1252,7 +1252,7 @@ func (h *Host) WakeSSHHost(ctx context.Context, nodeID string) (SSHPeerConfig, e
 	if h.sshPool != nil {
 		h.sshPool.Reset(cfg.NodeID)
 	}
-	relay.ResetTransportHints()
+	relay.ResetIdleTransportHints()
 	h.lanClient.ResetIdle()
 	if h.relayCloud != nil {
 		h.relayCloud.invalidateConnectLease(cfg.NodeID)

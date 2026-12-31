@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -95,11 +96,11 @@ func NewSMUXServer(conn net.Conn) (Session, error) {
 	return &smuxSession{s: s}, nil
 }
 
-func (m *smuxSession) Accept() (net.Conn, error) { return m.s.AcceptStream() }
-func (m *smuxSession) Close() error              { return m.s.Close() }
-func (m *smuxSession) Addr() net.Addr            { return m.s.LocalAddr() }
+func (m *smuxSession) Accept() (net.Conn, error)  { return m.s.AcceptStream() }
+func (m *smuxSession) Close() error               { return m.s.Close() }
+func (m *smuxSession) Addr() net.Addr             { return m.s.LocalAddr() }
 func (m *smuxSession) CloseChan() <-chan struct{} { return m.s.CloseChan() }
-func (m *smuxSession) Transport() string         { return "smux" }
+func (m *smuxSession) Transport() string          { return "smux" }
 
 func (m *smuxSession) OpenStream(ctx context.Context) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
@@ -206,15 +207,23 @@ func (c *quicStreamConn) CloseWrite() error {
 // ControlConn frames JSON control messages over a dedicated stream inside the
 // unified tunnel, replacing the separate /ws/sync connection.
 type ControlConn struct {
-	conn net.Conn
-	wmu  sync.Mutex
+	conn    net.Conn
+	writing chan struct{}
 }
 
 func NewControlConn(conn net.Conn) *ControlConn {
-	return &ControlConn{conn: conn}
+	return &ControlConn{conn: conn, writing: make(chan struct{}, 1)}
 }
 
 func (c *ControlConn) WriteFrame(v any) error {
+	return c.WriteFrameWithTimeout(v, 20*time.Second)
+}
+
+func (c *ControlConn) WriteFrameWithTimeout(v any, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -225,11 +234,29 @@ func (c *ControlConn) WriteFrame(v any) error {
 	frame := make([]byte, 4+len(raw))
 	binary.BigEndian.PutUint32(frame[:4], uint32(len(raw)))
 	copy(frame[4:], raw)
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
+	// Queueing and writing share one budget. A queued writer must never
+	// change the deadline of the frame already being written.
+	select {
+	case c.writing <- struct{}{}:
+	case <-time.After(time.Until(deadline)):
+		return os.ErrDeadlineExceeded
+	}
+	defer func() { <-c.writing }()
+	if !time.Now().Before(deadline) {
+		return os.ErrDeadlineExceeded
+	}
+	if err := c.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
 	defer func() { _ = c.conn.SetWriteDeadline(time.Time{}) }()
-	_, err = c.conn.Write(frame)
+	n, err := c.conn.Write(frame)
+	if n != len(frame) && err == nil {
+		err = io.ErrShortWrite
+	}
+	if n > 0 && n < len(frame) {
+		// A partial length-prefixed frame cannot be followed by another frame.
+		_ = c.conn.Close()
+	}
 	return err
 }
 

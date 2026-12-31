@@ -72,16 +72,16 @@ type quicPoolKey struct {
 }
 
 type pooledQUICSession struct {
-	session tunnelmux.Session
-	mu      sync.Mutex
-	active  int
-	retired bool
+	session   tunnelmux.Session
+	mu        sync.Mutex
+	active    int
+	retiredBy *quicConnectPool
 }
 
 func (ps *pooledQUICSession) acquire() bool {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	if ps.retired {
+	if ps.retiredBy != nil {
 		return false
 	}
 	ps.active++
@@ -91,19 +91,19 @@ func (ps *pooledQUICSession) acquire() bool {
 func (ps *pooledQUICSession) release() {
 	ps.mu.Lock()
 	ps.active--
-	shouldClose := ps.retired && ps.active <= 0
+	p, last := ps.retiredBy, ps.active == 0
 	ps.mu.Unlock()
-	if shouldClose {
-		_ = ps.session.Close()
+	if p == nil || !last {
+		return
 	}
-}
 
-func (ps *pooledQUICSession) retire() {
-	ps.mu.Lock()
-	ps.retired = true
-	shouldClose := ps.active <= 0
-	ps.mu.Unlock()
-	if shouldClose {
+	// Never take the pool lock while holding the session lock. A full
+	// network reset may already have claimed this session for closing.
+	p.mu.Lock()
+	_, draining := p.draining[ps]
+	delete(p.draining, ps)
+	p.mu.Unlock()
+	if draining {
 		_ = ps.session.Close()
 	}
 }
@@ -123,6 +123,7 @@ func (c *pooledQUICConn) Close() error {
 type quicConnectPool struct {
 	mu       sync.Mutex
 	sessions map[quicPoolKey]*pooledQUICSession
+	draining map[*pooledQUICSession]struct{}
 }
 
 var clientQUICPool = &quicConnectPool{
@@ -177,13 +178,30 @@ func (p *quicConnectPool) put(key quicPoolKey, s tunnelmux.Session) {
 	p.putEntry(key, &pooledQUICSession{session: s})
 }
 
+// retireLocked moves an active session out of circulation without losing
+// track of it across a network reset. Close idle sessions after unlocking.
+func (p *quicConnectPool) retireLocked(ps *pooledQUICSession) (closeNow bool) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.retiredBy = p
+	if ps.active == 0 {
+		return true
+	}
+	if p.draining == nil {
+		p.draining = make(map[*pooledQUICSession]struct{})
+	}
+	p.draining[ps] = struct{}{}
+	return false
+}
+
 func (p *quicConnectPool) putEntry(key quicPoolKey, ps *pooledQUICSession) *pooledQUICSession {
 	p.mu.Lock()
 	old := p.sessions[key]
 	p.sessions[key] = ps
+	closeOld := old != nil && old != ps && p.retireLocked(old)
 	p.mu.Unlock()
-	if old != nil && old != ps {
-		old.retire()
+	if closeOld {
+		_ = old.session.Close()
 	}
 	return ps
 }
@@ -201,21 +219,34 @@ func (p *quicConnectPool) evict(key quicPoolKey, s tunnelmux.Session) {
 
 func (p *quicConnectPool) evictEntry(key quicPoolKey, ps *pooledQUICSession) {
 	p.mu.Lock()
-	if cur := p.sessions[key]; cur == ps {
-		delete(p.sessions, key)
+	if ps == nil || p.sessions[key] != ps {
+		p.mu.Unlock()
+		return
 	}
+	delete(p.sessions, key)
+	// A failed new stream does not prove that existing streams to other
+	// hosts on this Relay are dead. Drain them just as on pool replacement.
+	closeNow := p.retireLocked(ps)
 	p.mu.Unlock()
-	if ps != nil {
+	if closeNow {
 		_ = ps.session.Close()
 	}
 }
 
-func (p *quicConnectPool) closeAll() {
+func (p *quicConnectPool) reset(closeActive bool) {
 	p.mu.Lock()
 	list := make([]*pooledQUICSession, 0, len(p.sessions))
 	for k, ps := range p.sessions {
-		list = append(list, ps)
 		delete(p.sessions, k)
+		if closeActive || p.retireLocked(ps) {
+			list = append(list, ps)
+		}
+	}
+	if closeActive {
+		for ps := range p.draining {
+			list = append(list, ps)
+		}
+		p.draining = nil
 	}
 	p.mu.Unlock()
 	for _, ps := range list {
@@ -279,11 +310,21 @@ func (c *quicCooldownCache) markBlocked(endpoint string, port int, gen uint64) {
 // client QUIC sessions, and recycles idle WS transport sockets so the next dial
 // after a network transition (e.g. corporate Wi-Fi -> cellular/home Wi-Fi) starts fresh.
 func ResetTransportHints() {
+	resetTransportHints(true)
+}
+
+// ResetIdleTransportHints makes subsequent dials start fresh when reconnecting
+// a single peer. Existing streams on other peers may share its QUIC session.
+func ResetIdleTransportHints() {
+	resetTransportHints(false)
+}
+
+func resetTransportHints(closeActive bool) {
 	quicCooldown.gen.Add(1)
 	quicCooldown.mu.Lock()
 	clear(quicCooldown.blocked)
 	quicCooldown.mu.Unlock()
-	clientQUICPool.closeAll()
+	clientQUICPool.reset(closeActive)
 	sharedWSTransportMu.Lock()
 	tr := sharedWSTransport
 	sharedWSTransportMu.Unlock()
@@ -436,6 +477,40 @@ func isTerminalRelayError(err error) bool {
 	return errors.As(err, &authErr) || errors.As(err, &connErr)
 }
 
+type relayDialResult[T io.Closer] struct {
+	conn      T
+	err       error
+	transport string
+}
+
+// Each transport posts exactly once. Only the winner can post a connection,
+// but the loser's cancellation can reach us before that successful result.
+func awaitRelayDial[T io.Closer](ctx context.Context, results <-chan relayDialResult[T]) (T, error) {
+	var zero T
+	var firstErr error
+	for i := range 2 {
+		r := <-results
+		if r.err == nil {
+			return r.conn, nil
+		}
+		if isTerminalRelayError(r.err) || ctx.Err() != nil {
+			if i == 0 {
+				// Don't delay cancellation waiting for the other dial to finish.
+				go func() {
+					if other := <-results; other.err == nil {
+						_ = other.conn.Close()
+					}
+				}()
+			}
+			return zero, r.err
+		}
+		if firstErr == nil || r.transport == "ws" {
+			firstErr = r.err
+		}
+	}
+	return zero, firstErr
+}
+
 // DialHost establishes a Host reverse tunnel to a Lever Relay using Happy Eyeballs
 // QUIC-first racing when QUICPort > 0 and Endpoint is https://, otherwise WebSocket.
 func DialHost(ctx context.Context, opts DialOptions) (*HostConn, error) {
@@ -452,11 +527,7 @@ func dialHostHappyEyeballs(ctx context.Context, opts DialOptions) (*HostConn, er
 	defer quicCancel()
 	defer wsCancel()
 
-	type dialRes struct {
-		hc        *HostConn
-		err       error
-		transport string
-	}
+	type dialRes = relayDialResult[*HostConn]
 	resCh := make(chan dialRes, 2)
 	quicFailed := make(chan struct{})
 	var claimed atomic.Bool
@@ -476,7 +547,7 @@ func dialHostHappyEyeballs(ctx context.Context, opts DialOptions) (*HostConn, er
 		}
 		wsCancel()
 		hc, err := completeHostQUIC(ctx, conn, opts)
-		resCh <- dialRes{hc: hc, err: err, transport: "quic"}
+		resCh <- dialRes{conn: hc, err: err, transport: "quic"}
 	}()
 
 	// Start WSS after stagger (or immediately if QUIC dial errors early).
@@ -506,30 +577,10 @@ func dialHostHappyEyeballs(ctx context.Context, opts DialOptions) (*HostConn, er
 		}
 		quicCancel()
 		quicCooldown.markBlocked(opts.Endpoint, opts.QUICPort, gen)
-		resCh <- dialRes{hc: hc, transport: "ws"}
+		resCh <- dialRes{conn: hc, transport: "ws"}
 	}()
 
-	var firstErr error
-	for i := 0; i < 2; i++ {
-		r := <-resCh
-		if r.hc != nil {
-			return r.hc, nil
-		}
-		if r.err != nil {
-			if isTerminalRelayError(r.err) || ctx.Err() != nil {
-				quicCancel()
-				wsCancel()
-				return nil, r.err
-			}
-			if firstErr == nil || r.transport == "ws" {
-				firstErr = r.err
-			}
-		}
-	}
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return nil, context.Canceled
+	return awaitRelayDial(ctx, resCh)
 }
 
 func deadlineFromCtx(ctx context.Context, fallback time.Duration) time.Time {
@@ -697,11 +748,7 @@ func dialConnectHappyEyeballs(ctx context.Context, opts DialOptions, poolKey qui
 	defer quicCancel()
 	defer wsCancel()
 
-	type dialRes struct {
-		conn      net.Conn
-		err       error
-		transport string
-	}
+	type dialRes = relayDialResult[net.Conn]
 	resCh := make(chan dialRes, 2)
 	quicFailed := make(chan struct{})
 	var claimed atomic.Bool
@@ -773,27 +820,7 @@ func dialConnectHappyEyeballs(ctx context.Context, opts DialOptions, poolKey qui
 		resCh <- dialRes{conn: wsConn, err: nil, transport: "ws"}
 	}()
 
-	var firstErr error
-	for i := 0; i < 2; i++ {
-		r := <-resCh
-		if r.conn != nil {
-			return r.conn, nil
-		}
-		if r.err != nil {
-			if isTerminalRelayError(r.err) || ctx.Err() != nil {
-				quicCancel()
-				wsCancel()
-				return nil, r.err
-			}
-			if firstErr == nil || r.transport == "ws" {
-				firstErr = r.err
-			}
-		}
-	}
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return nil, context.Canceled
+	return awaitRelayDial(ctx, resCh)
 }
 
 type quicClientConn struct {

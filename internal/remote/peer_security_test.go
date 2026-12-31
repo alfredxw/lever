@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
@@ -151,7 +152,9 @@ func TestDropboxAntiReplayScopeConfinementAndCursorPolicy(t *testing.T) {
 		ReadMarks: []p.ReadMark{{SessionID: "sess1", Sequence: 50}},
 		Timestamp: now,
 	}
-	h.relayCloud.applyDropboxEnvelope(ctx, dropboxDedupID(senderID, blockedCursor, []byte("c-blk")), senderID, blockedCursor)
+	if !h.relayCloud.applyDropboxEnvelope(ctx, dropboxDedupID(senderID, blockedCursor, []byte("c-blk")), senderID, blockedCursor) {
+		t.Fatal("missing grant should be a permanent rejection")
+	}
 	var readSeq int64
 	_ = a.Store.DB.QueryRowContext(ctx, "SELECT COALESCE(json_extract(activity,'$.readSequence'),0) FROM sessions WHERE id='sess1'").Scan(&readSeq)
 	if readSeq != 0 {
@@ -169,7 +172,16 @@ func TestDropboxAntiReplayScopeConfinementAndCursorPolicy(t *testing.T) {
 		Timestamp: now,
 	}
 	dedupKey := dropboxDedupID(senderID, validCursor, []byte("c-ok"))
-	h.relayCloud.applyDropboxEnvelope(ctx, dedupKey, senderID, validCursor)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	for _, key := range []string{"", dedupKey} {
+		if h.relayCloud.applyDropboxEnvelope(cancelled, key, senderID, validCursor) {
+			t.Fatal("cancelled lookup acknowledged an unapplied cursor")
+		}
+	}
+	if !h.relayCloud.applyDropboxEnvelope(ctx, dedupKey, senderID, validCursor) {
+		t.Fatal("cursor was not acknowledged after recovery")
+	}
 	_ = a.Store.DB.QueryRowContext(ctx, "SELECT COALESCE(json_extract(activity,'$.readSequence'),0) FROM sessions WHERE id='sess1'").Scan(&readSeq)
 	if readSeq != 55 {
 		t.Fatalf("expected valid cursor readSequence=55, got %d", readSeq)

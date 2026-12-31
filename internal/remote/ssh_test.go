@@ -328,6 +328,9 @@ func TestSSHProbeCompatibility(t *testing.T) {
 		t.Skip("POSIX shell")
 	}
 	dir := t.TempDir()
+	// The mock runs the remote login shell locally. Keep the developer's
+	// startup scripts and SSH aliases out of the probe.
+	t.Setenv("HOME", dir)
 	write := func(name, script string) string {
 		path := filepath.Join(dir, name)
 		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script), 0700); err != nil {
@@ -335,7 +338,8 @@ func TestSSHProbeCompatibility(t *testing.T) {
 		}
 		return path
 	}
-	write("ssh", `for cmd do :; done
+	write("ssh", `if [ "$1" = "-G" ]; then echo "hostname devbox"; exit 0; fi
+for cmd do :; done
 exec sh -c "$cmd"`)
 	write("systemctl", "exit 1")
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
@@ -383,5 +387,72 @@ esac`)
 	}
 	if got, err := os.ReadFile(target); err != nil || string(got) != "#!/bin/sh\nexit 1" {
 		t.Fatal("replaced busy node")
+	}
+}
+
+func TestSSHTunnelPoolSyncConfigsAndCloseAllDoNotStallOrLeak(t *testing.T) {
+	pool := newSSHTunnelPool(nil)
+	dialStarted := make(chan struct{})
+	releaseDial := make(chan struct{})
+	pool.SetDialFunc(func(ctx context.Context, sshHost, remoteBin string) (*sshTunnel, error) {
+		if sshHost == "slow-host" {
+			close(dialStarted)
+			<-releaseDial
+			return &sshTunnel{closed: make(chan struct{})}, nil
+		}
+		return &sshTunnel{closed: make(chan struct{})}, nil
+	})
+	pool.SyncConfigs([]SSHPeerConfig{
+		{NodeID: "slow", SSHHost: "slow-host"},
+		{NodeID: "fast", SSHHost: "fast-host"},
+	})
+
+	dialErrCh := make(chan error, 1)
+	go func() {
+		_, err := pool.Dial(context.Background(), "slow", "")
+		dialErrCh <- err
+	}()
+	<-dialStarted
+
+	// SyncConfigs must not hold pool.mu while waiting on slow entry's dial.
+	// Reset on another healthy node must complete immediately.
+	syncDone := make(chan struct{})
+	go func() {
+		defer close(syncDone)
+		pool.SyncConfigs([]SSHPeerConfig{
+			{NodeID: "slow", SSHHost: "slow-host"},
+			{NodeID: "fast", SSHHost: "fast-host-v2"},
+		})
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	resetDone := make(chan struct{})
+	go func() {
+		defer close(resetDone)
+		pool.Reset("fast")
+	}()
+	select {
+	case <-resetDone:
+	case <-time.After(time.Second):
+		close(releaseDial)
+		t.Fatal("Reset on healthy node blocked on slow node Dial via SyncConfigs pool.mu convoy")
+	}
+
+	// Closing the pool while slow Dial is in flight must reject the returned
+	// tunnel and prevent any subsequent Dial from recreating entries.
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		pool.CloseAll()
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(releaseDial)
+	<-syncDone
+	<-closeDone
+	if err := <-dialErrCh; err == nil {
+		t.Fatal("expected in-flight Dial to fail after pool.CloseAll()")
+	}
+	if _, err := pool.Dial(context.Background(), "post-close", "ssh://after-close"); err == nil {
+		t.Fatal("expected Dial after pool.CloseAll() to fail")
 	}
 }

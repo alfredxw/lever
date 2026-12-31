@@ -301,9 +301,10 @@ func openSSHTunnel(ctx context.Context, sshHost, remoteBin string) (*sshTunnel, 
 	select {
 	case res = <-hsCh:
 	case <-waitCtx.Done():
+		_ = cmd.Process.Kill()
 		_ = stdin.Close()
 		_ = stdout.Close()
-		_ = cmd.Process.Kill()
+		<-hsCh
 		_ = cmd.Wait()
 		return nil, classifySSHError(stderrBuf.String(), fmt.Errorf("等待远端 Lever 节点握手超时: %w", waitCtx.Err()))
 	}
@@ -343,6 +344,7 @@ type sshPoolEntry struct {
 	mu          sync.Mutex
 	cfg         SSHPeerConfig
 	tunnel      *sshTunnel
+	removed     bool
 	lastFailAt  time.Time
 	lastFailErr error
 }
@@ -350,6 +352,7 @@ type sshPoolEntry struct {
 // sshTunnelPool owns persistent SMUX-over-SSH sessions keyed by remote nodeId.
 type sshTunnelPool struct {
 	mu      sync.Mutex
+	closed  bool
 	entries map[string]*sshPoolEntry
 	dialFn  SSHDialFunc
 	onError func(nodeID, message string)
@@ -385,34 +388,26 @@ func (pool *sshTunnelPool) SyncConfigs(configs []SSHPeerConfig) []string {
 		}
 		wanted[cfg.NodeID] = cfg
 	}
-	var toClose []*sshTunnel
-	var changedIDs []string
+	type updateItem struct {
+		id    string
+		entry *sshPoolEntry
+		cfg   SSHPeerConfig
+	}
+	var removed []*sshPoolEntry
+	var updates []updateItem
 	pool.mu.Lock()
+	if pool.closed {
+		pool.mu.Unlock()
+		return nil
+	}
 	for id, entry := range pool.entries {
 		cfg, ok := wanted[id]
 		if !ok {
-			entry.mu.Lock()
-			if entry.tunnel != nil {
-				toClose = append(toClose, entry.tunnel)
-				entry.tunnel = nil
-			}
-			entry.mu.Unlock()
+			removed = append(removed, entry)
 			delete(pool.entries, id)
 			continue
 		}
-		entry.mu.Lock()
-		changed := entry.cfg.SSHHost != cfg.SSHHost || entry.cfg.RemoteBin != cfg.RemoteBin
-		entry.cfg = cfg
-		if changed {
-			changedIDs = append(changedIDs, id)
-			if entry.tunnel != nil {
-				toClose = append(toClose, entry.tunnel)
-				entry.tunnel = nil
-			}
-			entry.lastFailAt = time.Time{}
-			entry.lastFailErr = nil
-		}
-		entry.mu.Unlock()
+		updates = append(updates, updateItem{id: id, entry: entry, cfg: cfg})
 	}
 	for id, cfg := range wanted {
 		if _, ok := pool.entries[id]; !ok {
@@ -420,6 +415,35 @@ func (pool *sshTunnelPool) SyncConfigs(configs []SSHPeerConfig) []string {
 		}
 	}
 	pool.mu.Unlock()
+
+	var toClose []*sshTunnel
+	var changedIDs []string
+	for _, entry := range removed {
+		entry.mu.Lock()
+		entry.removed = true
+		if entry.tunnel != nil {
+			toClose = append(toClose, entry.tunnel)
+			entry.tunnel = nil
+		}
+		entry.mu.Unlock()
+	}
+	for _, u := range updates {
+		u.entry.mu.Lock()
+		if !u.entry.removed {
+			changed := u.entry.cfg.SSHHost != u.cfg.SSHHost || u.entry.cfg.RemoteBin != u.cfg.RemoteBin
+			u.entry.cfg = u.cfg
+			if changed {
+				changedIDs = append(changedIDs, u.id)
+				if u.entry.tunnel != nil {
+					toClose = append(toClose, u.entry.tunnel)
+					u.entry.tunnel = nil
+				}
+				u.entry.lastFailAt = time.Time{}
+				u.entry.lastFailErr = nil
+			}
+		}
+		u.entry.mu.Unlock()
+	}
 	for _, t := range toClose {
 		_ = t.Close()
 	}
@@ -428,8 +452,14 @@ func (pool *sshTunnelPool) SyncConfigs(configs []SSHPeerConfig) []string {
 
 // Adopt installs an already-connected ad-hoc SSH tunnel into the pool.
 func (pool *sshTunnelPool) Adopt(cfg SSHPeerConfig, t *sshTunnel) {
-	var old *sshTunnel
 	pool.mu.Lock()
+	if pool.closed {
+		pool.mu.Unlock()
+		if t != nil {
+			_ = t.Close()
+		}
+		return
+	}
 	entry := pool.entries[cfg.NodeID]
 	if entry == nil {
 		entry = &sshPoolEntry{cfg: cfg}
@@ -438,7 +468,14 @@ func (pool *sshTunnelPool) Adopt(cfg SSHPeerConfig, t *sshTunnel) {
 	pool.mu.Unlock()
 
 	entry.mu.Lock()
-	old = entry.tunnel
+	if entry.removed {
+		entry.mu.Unlock()
+		if t != nil {
+			_ = t.Close()
+		}
+		return
+	}
+	old := entry.tunnel
 	entry.cfg = cfg
 	entry.tunnel = t
 	entry.lastFailAt = time.Time{}
@@ -471,6 +508,7 @@ func (pool *sshTunnelPool) Reset(nodeID string) {
 
 func (pool *sshTunnelPool) CloseAll() {
 	pool.mu.Lock()
+	pool.closed = true
 	entries := make([]*sshPoolEntry, 0, len(pool.entries))
 	for _, e := range pool.entries {
 		entries = append(entries, e)
@@ -479,6 +517,7 @@ func (pool *sshTunnelPool) CloseAll() {
 	pool.mu.Unlock()
 	for _, entry := range entries {
 		entry.mu.Lock()
+		entry.removed = true
 		t := entry.tunnel
 		entry.tunnel = nil
 		entry.mu.Unlock()
@@ -490,6 +529,10 @@ func (pool *sshTunnelPool) CloseAll() {
 
 func (pool *sshTunnelPool) Dial(ctx context.Context, nodeID, addr string) (net.Conn, error) {
 	pool.mu.Lock()
+	if pool.closed {
+		pool.mu.Unlock()
+		return nil, errors.New("SSH 连接池已关闭")
+	}
 	entry := pool.entries[nodeID]
 	dialFn := pool.dialFn
 	onError := pool.onError
@@ -498,6 +541,10 @@ func (pool *sshTunnelPool) Dial(ctx context.Context, nodeID, addr string) (net.C
 	if entry == nil && p.IsSSHAddr(addr) {
 		sshHost := p.SSHHostFromAddr(addr)
 		pool.mu.Lock()
+		if pool.closed {
+			pool.mu.Unlock()
+			return nil, errors.New("SSH 连接池已关闭")
+		}
 		entry = pool.entries[nodeID]
 		if entry == nil {
 			entry = &sshPoolEntry{cfg: SSHPeerConfig{NodeID: nodeID, SSHHost: sshHost}}
@@ -510,6 +557,10 @@ func (pool *sshTunnelPool) Dial(ctx context.Context, nodeID, addr string) (net.C
 	}
 
 	entry.mu.Lock()
+	if entry.removed {
+		entry.mu.Unlock()
+		return nil, errors.New("SSH 连接配置已移除")
+	}
 	if entry.tunnel != nil && entry.tunnel.Alive() {
 		t := entry.tunnel
 		entry.mu.Unlock()
@@ -525,6 +576,10 @@ func (pool *sshTunnelPool) Dial(ctx context.Context, nodeID, addr string) (net.C
 		entry.mu.Unlock()
 		_ = t.Close()
 		entry.mu.Lock()
+		if entry.removed {
+			entry.mu.Unlock()
+			return nil, errors.New("SSH 连接配置已移除")
+		}
 	}
 	if !entry.lastFailAt.IsZero() && time.Since(entry.lastFailAt) < sshFailureCooldown && entry.lastFailErr != nil {
 		err := entry.lastFailErr
@@ -541,6 +596,14 @@ func (pool *sshTunnelPool) Dial(ctx context.Context, nodeID, addr string) (net.C
 			onError(nodeID, err.Error())
 		}
 		return nil, err
+	}
+	pool.mu.Lock()
+	poolClosed := pool.closed
+	pool.mu.Unlock()
+	if entry.removed || poolClosed {
+		entry.mu.Unlock()
+		_ = t.Close()
+		return nil, errors.New("SSH 连接池已关闭")
 	}
 	entry.tunnel = t
 	entry.lastFailAt = time.Time{}

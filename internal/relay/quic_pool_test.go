@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -109,6 +110,7 @@ func (*timeoutErr) Temporary() bool { return true }
 type fakePooledQUICSession struct {
 	openFn  func(context.Context) (net.Conn, error)
 	closed  atomic.Bool
+	closes  atomic.Int32
 	closeCh chan struct{}
 	once    sync.Once
 }
@@ -129,6 +131,7 @@ func (f *fakePooledQUICSession) OpenStream(ctx context.Context) (net.Conn, error
 
 func (f *fakePooledQUICSession) Accept() (net.Conn, error) { return nil, net.ErrClosed }
 func (f *fakePooledQUICSession) Close() error {
+	f.closes.Add(1)
 	f.once.Do(func() {
 		f.closed.Store(true)
 		close(f.closeCh)
@@ -399,10 +402,155 @@ func TestQUICConnectPoolPutClosesOverwrittenIdleAndDrainedActiveSessions(t *test
 		t.Fatal("active QUIC session must not be force-closed while stream is in flight")
 	}
 	activeEntry.release()
-	if !fresh.closed.Load() {
+	if !fresh.closed.Load() || len(pool.draining) != 0 {
 		t.Fatal("expected retired QUIC session to close once last active stream released")
 	}
-	pool.closeAll()
+	pool.reset(true)
+}
+
+func TestQUICConnectPoolFailedDialPreservesActiveStreams(t *testing.T) {
+	pool := &quicConnectPool{sessions: map[quicPoolKey]*pooledQUICSession{}}
+	key := quicPoolKey{endpoint: "https://relay.example.invalid", port: 443}
+	session := newFakePooledQUICSession(nil)
+	pool.put(key, session)
+	active := pool.acquire(key)
+	failed := pool.acquire(key)
+	// DialConnect timed out opening a stream to a second host on the
+	// same Relay while the first host was still transferring data.
+	failed.release()
+	pool.evictEntry(key, failed)
+	if pool.get(key) != nil {
+		t.Fatal("further dials must avoid the suspect session")
+	}
+	if session.closed.Load() {
+		t.Fatal("a single failed dial interrupted the other host's active stream")
+	}
+	fresh := newFakePooledQUICSession(nil)
+	pool.put(key, fresh)
+	pool.evictEntry(key, failed) // a second late failure from the original session
+	active.release()
+	if !session.closed.Load() {
+		t.Fatal("retired session leaked after the last stream closed")
+	}
+	next := pool.acquire(key)
+	if next == nil || next.session != fresh || fresh.closed.Load() {
+		t.Fatal("a late failure evicted the replacement session")
+	}
+	pool.reset(true)
+	if !fresh.closed.Load() {
+		t.Fatal("full network reset must immediately close active sessions")
+	}
+	next.release()
+}
+
+func TestQUICConnectPoolFullResetClosesDrainingSessions(t *testing.T) {
+	for _, reason := range []string{"idle-reset", "failed-dial", "replacement"} {
+		t.Run(reason, func(t *testing.T) {
+			pool := &quicConnectPool{sessions: map[quicPoolKey]*pooledQUICSession{}}
+			key := quicPoolKey{endpoint: "https://relay.example.invalid", port: 443}
+			old := newFakePooledQUICSession(nil)
+			pool.put(key, old)
+			stream := pool.acquire(key)
+			switch reason {
+			case "idle-reset":
+				pool.reset(false)
+			case "failed-dial":
+				pool.evictEntry(key, stream)
+			case "replacement":
+				pool.put(key, newFakePooledQUICSession(nil))
+			}
+			if old.closed.Load() || pool.get(key) == old {
+				t.Fatal("active session must drain without accepting new streams")
+			}
+			// The network changed before the existing stream had finished.
+			pool.reset(true)
+			if !old.closed.Load() {
+				t.Fatal("full reset left the draining session alive")
+			}
+			stream.release()
+			if old.closes.Load() != 1 || len(pool.draining) != 0 {
+				t.Fatal("late release leaked or closed the drained session twice")
+			}
+		})
+	}
+}
+
+func TestQUICConnectPoolLastReleaseRacesNetworkReset(t *testing.T) {
+	pool := &quicConnectPool{sessions: map[quicPoolKey]*pooledQUICSession{}}
+	key := quicPoolKey{endpoint: "https://relay.example.invalid", port: 443}
+	for range 32 {
+		session := newFakePooledQUICSession(nil)
+		pool.put(key, session)
+		first, last := pool.acquire(key), pool.acquire(key)
+		pool.reset(false)
+		first.release()
+		if session.closed.Load() {
+			t.Fatal("first release interrupted the last stream")
+		}
+		var wg sync.WaitGroup
+		wg.Go(last.release)
+		wg.Go(func() { pool.reset(true) })
+		wg.Wait()
+		if session.closes.Load() != 1 || len(pool.draining) != 0 {
+			t.Fatal("last release and reset must close the session exactly once")
+		}
+	}
+}
+
+func TestDialConnectCancelReleasesSuccessfulQUIC(t *testing.T) {
+	for _, canceled := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			pool := &quicConnectPool{sessions: map[quicPoolKey]*pooledQUICSession{}}
+			session := newFakePooledQUICSession(nil)
+			ps := pool.putEntry(quicPoolKey{}, &pooledQUICSession{session: session, active: 1})
+			stream := &pooledQUICConn{Conn: newBlackholeStream(), ps: ps}
+
+			// QUIC claimed the race and canceled WS. Both results are ready
+			// before the caller checks whether its own dial was canceled.
+			results := make(chan relayDialResult[net.Conn], 2)
+			results <- relayDialResult[net.Conn]{err: context.Canceled, transport: "ws"}
+			results <- relayDialResult[net.Conn]{conn: stream, transport: "quic"}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if canceled {
+				cancel()
+			}
+			got, err := awaitRelayDial(ctx, results)
+			pool.reset(false)
+			synctest.Wait()
+			if canceled {
+				if got != nil || !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled dial = (%v, %v)", got, err)
+				}
+			} else {
+				if err != nil || got != stream || session.closed.Load() {
+					t.Fatalf("successful dial lost its live stream: (%v, %v)", got, err)
+				}
+				_ = got.Close()
+			}
+			if session.closes.Load() != 1 || len(pool.draining) != 0 {
+				t.Fatal("successful stream did not release its session exactly once")
+			}
+		})
+	}
+}
+
+func TestRelayDialTerminalErrorClosesLateHost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		results := make(chan relayDialResult[*HostConn], 2)
+		rejected := AuthError{Status: http.StatusForbidden}
+		results <- relayDialResult[*HostConn]{err: rejected, transport: "ws"}
+		if got, err := awaitRelayDial(t.Context(), results); got != nil || err != rejected {
+			t.Fatalf("rejected dial = (%v, %v)", got, err)
+		}
+		// The other transport can still finish after the caller has returned.
+		session := newFakePooledQUICSession(nil)
+		results <- relayDialResult[*HostConn]{conn: &HostConn{Session: session}, transport: "quic"}
+		synctest.Wait()
+		if session.closes.Load() != 1 {
+			t.Fatal("late host connection was not closed exactly once")
+		}
+	})
 }
 
 func TestRelayDisconnectNotifiesPresenceChanged(t *testing.T) {

@@ -195,14 +195,14 @@ func (h *Host) SetSSHDialFunc(fn SSHDialFunc) {
 }
 
 func (h *Host) Close() {
+	h.cancel()
 	h.closeWorkspaceWatches()
 	h.desktop.forwards.CloseAll()
-	h.closePeerRealtime()
 	if h.sshPool != nil {
 		h.sshPool.CloseAll()
 	}
+	h.closePeerRealtime()
 	ClearPeerAddr(h.App.Store.Dir)
-	h.cancel()
 	h.wg.Wait()
 }
 

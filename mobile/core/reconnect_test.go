@@ -353,6 +353,90 @@ func TestColdStartOpensPairedChatBeforeDeviceList(t *testing.T) {
 	}
 }
 
+// A cold client knows its paired IDs before the full directory is available.
+// A stalled second route must not block the first authenticated overview.
+func TestColdOverviewDuringDirectoryProbe(t *testing.T) {
+	c := newCore()
+	fast, key := mobileRelayState()
+	slow, _ := mobileRelayState()
+	id := fast.Membership.Hub.ID
+	addr, stop := startTestPeer(t, id, "Mac", key, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/peer/v1/overview" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(p.NodeOverview{Node: p.NodeDescriptor{
+			NodeID: id, Name: "Mac", Online: true, ReadOnlyFS: true,
+			ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version,
+			Features: []string{p.FeaturePeer}, AccessLevel: p.AccessChat,
+		}})
+	}))
+	defer stop()
+	accounts := multinode.Accounts{ClientState: fast, Peers: []p.ClientState{slow}}
+	data, err := json.Marshal(accounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.secretSet(accountKey, data); err != nil {
+		t.Fatal(err)
+	}
+	status, err := c.statusPayload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, _ := status["directPeerIds"].([]string)
+	if len(ids) != 2 || ids[0] != id || ids[1] != slow.Membership.Hub.ID {
+		t.Fatalf("unexpected paired IDs before discovery: %v", ids)
+	}
+	c.lan.SetLANAvailable(false)
+	blocked := make(chan struct{}, 1)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	c.lan.DialCustom = func(ctx context.Context, host, _ string) (net.Conn, error) {
+		if host == id {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		}
+		select {
+		case blocked <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return nil, errors.New("offline")
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	directory := make(chan error, 1)
+	go func() {
+		_, _, err := c.request(1, http.MethodGet, accounts.SpacePath()+"/devices", "")
+		directory <- err
+	}()
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("offline peer not probed")
+	}
+	start := time.Now()
+	raw, _, err := c.request(2, http.MethodGet, accounts.SpacePath()+"/nodes/"+id+"/overview?progress=1", "")
+	var ov p.NodeOverview
+	if err != nil || json.Unmarshal(raw, &ov) != nil || ov.Node.NodeID != id ||
+		!ov.Node.Supports(p.FeaturePeer) || ov.Node.AccessLevel != p.AccessChat || !ov.Node.ReadOnlyFS {
+		t.Fatalf("bad early overview: %s %v", raw, err)
+	}
+	select {
+	case err := <-directory:
+		t.Fatalf("directory finished before release: %v", err)
+	default:
+	}
+	t.Logf("healthy overview while sibling blocked: %v", time.Since(start))
+	unblock()
+	if err := <-directory; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestColdStartWritesMediaAndOffline503BeforeDeviceList(t *testing.T) {
 	// 1. Online paired host: POST /messages and FetchBinary (media) work on cold
 	// start before GET /devices has ever populated MobileDirectory.
@@ -1411,6 +1495,8 @@ func TestMobileSyncMutationWeakLinkLostReceipt(t *testing.T) {
 			http.Error(w, "unexpected batch", http.StatusBadRequest)
 			return
 		}
+		// A route change may interrupt reads, never a batch awaiting its receipt.
+		c.directory.NetworkChanged()
 		time.Sleep(400 * time.Millisecond)
 		if attempts.Add(1) == 1 {
 			w.Header().Set("Content-Length", "200")

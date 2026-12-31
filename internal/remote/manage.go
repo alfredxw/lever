@@ -213,7 +213,7 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		if h.sshPool != nil {
 			h.sshPool.Reset(in.ID)
 		}
-		relay.ResetTransportHints()
+		relay.ResetIdleTransportHints()
 		h.lanClient.ResetIdle()
 		if h.relayCloud != nil {
 			h.relayCloud.invalidateConnectLease(in.ID)
