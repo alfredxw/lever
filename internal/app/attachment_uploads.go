@@ -18,9 +18,9 @@ import (
 )
 
 const (
-	attachmentUploadIdleTTL    = 10 * time.Minute
-	maxPendingAttachmentCount  = 64
-	maxPendingAttachmentBytes  = 1 << 30 // 1 GiB reserved across in-flight chunked uploads
+	attachmentUploadIdleTTL   = 10 * time.Minute
+	maxPendingAttachmentCount = 64
+	maxPendingAttachmentBytes = 1 << 30 // 1 GiB reserved across in-flight chunked uploads
 )
 
 type attachmentUploadState struct {
@@ -103,7 +103,7 @@ func (a *App) BeginAttachmentUpload(ctx context.Context, chatID, agentID, name s
 		return session, err
 	}
 	nowTime := time.Now().UTC()
-	uploadID := ID()
+	uploadID := file.ID
 	dir := filepath.Join(a.attachmentUploadsRoot(), uploadID)
 	partPath := filepath.Join(dir, "data.part")
 
@@ -134,35 +134,34 @@ func (a *App) BeginAttachmentUpload(ctx context.Context, chatID, agentID, name s
 	a.attachmentUploadMu.Unlock()
 
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		a.dropAttachmentUpload(uploadID, dir)
+		_ = a.dropAttachmentUpload(st)
 		return session, err
 	}
 	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		a.dropAttachmentUpload(uploadID, dir)
+		_ = a.dropAttachmentUpload(st)
 		return session, err
 	}
 	if err := f.Close(); err != nil {
-		a.dropAttachmentUpload(uploadID, dir)
+		_ = a.dropAttachmentUpload(st)
 		return session, err
 	}
 	return model.AttachmentUploadSession{
-		UploadID:   uploadID,
-		Name:       file.Name,
-		Size:       size,
-		ChunkBytes: AttachmentUploadChunkBytes,
-		Offset:     0,
-		ExpiresAt:  nowTime.Add(attachmentUploadIdleTTL).Format(time.RFC3339Nano),
+		UploadID:     uploadID,
+		AttachmentID: uploadID,
+		Name:         file.Name,
+		Size:         size,
+		ChunkBytes:   AttachmentUploadChunkBytes,
+		Offset:       0,
+		ExpiresAt:    nowTime.Add(attachmentUploadIdleTTL).Format(time.RFC3339Nano),
 	}, nil
 }
 
-func (a *App) dropAttachmentUpload(uploadID, dir string) {
+func (a *App) dropAttachmentUpload(st *attachmentUploadState) error {
 	a.attachmentUploadMu.Lock()
-	delete(a.attachmentUploads, uploadID)
+	delete(a.attachmentUploads, st.id)
 	a.attachmentUploadMu.Unlock()
-	if dir != "" {
-		_ = os.RemoveAll(dir)
-	}
+	return os.RemoveAll(st.dir)
 }
 
 func (a *App) lookupAttachmentUpload(uploadID string) (*attachmentUploadState, error) {
@@ -270,18 +269,32 @@ func (a *App) touchAttachmentUpload(st *attachmentUploadState) {
 	a.attachmentUploadMu.Unlock()
 }
 
+// The published row is the receipt, including after a restart or a draft
+// moving to its chat. Never recreate an attachment that was deleted.
+func (a *App) publishedUpload(ctx context.Context, id string) (model.Attachment, error) {
+	file, err := a.Attachment(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Attachment{}, notFound("Upload session not found or expired")
+	}
+	return file, err
+}
+
 // CommitAttachmentUpload verifies the uploaded byte count and media type,
 // publishes the attachment into the database, and removes the staging folder.
 func (a *App) CommitAttachmentUpload(ctx context.Context, uploadID string) (model.Attachment, error) {
 	var file model.Attachment
 	st, err := a.lookupAttachmentUpload(uploadID)
 	if err != nil {
-		return file, err
+		if !validUploadID(uploadID) {
+			return file, err
+		}
+		return a.publishedUpload(ctx, uploadID)
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.closed {
-		return file, notFound("Upload session not found or expired")
+		// Another complete may have published while we waited on st.mu.
+		return a.publishedUpload(ctx, uploadID)
 	}
 	if st.offset != st.size {
 		return file, conflict(fmt.Sprintf("Upload is incomplete (%d of %d bytes)", st.offset, st.size))
@@ -311,7 +324,7 @@ func (a *App) CommitAttachmentUpload(ctx context.Context, uploadID string) (mode
 		return file, conflict(fmt.Sprintf("Upload size mismatch (%d of %d bytes)", info.Size(), st.size))
 	}
 	file = model.Attachment{
-		ID:        ID(),
+		ID:        st.id,
 		ChatID:    st.chatID,
 		Name:      st.name,
 		Size:      st.size,
@@ -319,7 +332,7 @@ func (a *App) CommitAttachmentUpload(ctx context.Context, uploadID string) (mode
 	}
 	if isImage(file) && file.Size > maxAttachmentImageBytes {
 		st.closed = true
-		a.dropAttachmentUpload(uploadID, st.dir)
+		_ = a.dropAttachmentUpload(st)
 		return model.Attachment{}, invalid("Images must be at most 5 MiB")
 	}
 	finalPath := a.AttachmentPath(file)
@@ -340,11 +353,11 @@ func (a *App) CommitAttachmentUpload(ctx context.Context, uploadID string) (mode
 	if err != nil {
 		_ = a.removeAttachmentFile(file)
 		st.closed = true
-		a.dropAttachmentUpload(uploadID, st.dir)
+		_ = a.dropAttachmentUpload(st)
 		return model.Attachment{}, err
 	}
 	st.closed = true
-	a.dropAttachmentUpload(uploadID, st.dir)
+	_ = a.dropAttachmentUpload(st)
 	return file, nil
 }
 
@@ -353,16 +366,15 @@ func (a *App) AbortAttachmentUpload(_ context.Context, uploadID string) error {
 	if !validUploadID(uploadID) {
 		return nil
 	}
-	a.attachmentUploadMu.Lock()
-	st := a.attachmentUploads[uploadID]
-	delete(a.attachmentUploads, uploadID)
-	a.attachmentUploadMu.Unlock()
-	if st != nil {
-		st.mu.Lock()
-		st.closed = true
-		dir := st.dir
-		st.mu.Unlock()
-		return os.RemoveAll(dir)
+	st, err := a.lookupAttachmentUpload(uploadID)
+	if err != nil {
+		return os.RemoveAll(filepath.Join(a.attachmentUploadsRoot(), uploadID))
 	}
-	return os.RemoveAll(filepath.Join(a.attachmentUploadsRoot(), uploadID))
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closed {
+		return nil
+	}
+	st.closed = true
+	return a.dropAttachmentUpload(st)
 }

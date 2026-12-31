@@ -215,3 +215,92 @@ func TestMessageAttachmentTotalLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestChunkedAttachmentReplay(t *testing.T) {
+	ctx := t.Context()
+	a, agentID, chatID := seedAttachmentApp(t)
+	sess, err := a.BeginAttachmentUpload(ctx, "", agentID, "draft.txt", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := sess.UploadID
+	if _, err := a.WriteAttachmentUploadChunk(ctx, id, 0, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		file model.Attachment
+		err  error
+	}
+	results := make(chan result, 8)
+	for range cap(results) {
+		go func() {
+			file, err := a.CommitAttachmentUpload(ctx, id)
+			results <- result{file, err}
+		}()
+	}
+	for range cap(results) {
+		r := <-results
+		if r.err != nil || r.file.ID != id || r.file.Size != 1 || r.file.ChatID != "" {
+			t.Fatalf("concurrent complete: %+v", r)
+		}
+	}
+	if err := a.AbortAttachmentUpload(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := a.messageAttachments(ctx, tx, chatID, agentID, []string{id})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := a.Store.Dir
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	replay, err := reopened.CommitAttachmentUpload(ctx, id)
+	if err != nil || replay.ID != id || replay.ChatID != chatID {
+		t.Fatalf("after draft promotion and restart: %+v, %v", replay, err)
+	}
+	if err := reopened.DeleteAttachment(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reopened.CommitAttachmentUpload(ctx, id); err == nil {
+		t.Fatal("replayed deleted attachment")
+	}
+}
+
+func TestChunkedAttachmentCommitAbortRace(t *testing.T) {
+	a, _, chatID := seedAttachmentApp(t)
+	ctx := t.Context()
+	for range 15 {
+		session, err := a.BeginAttachmentUpload(ctx, chatID, "", "empty.txt", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := session.UploadID
+		done := make(chan error, 1)
+		go func() { done <- a.AbortAttachmentUpload(ctx, id) }()
+		saved, err := a.CommitAttachmentUpload(ctx, id)
+		if abortErr := <-done; abortErr != nil {
+			t.Fatal(abortErr)
+		}
+		replay, replayErr := a.CommitAttachmentUpload(ctx, id)
+		if err != nil {
+			var ae *Error
+			if !errors.As(err, &ae) || ae.Status != 404 || replayErr == nil {
+				t.Fatalf("abort won: %v, replay: %v", err, replayErr)
+			}
+		} else if replayErr != nil || replay != saved {
+			t.Fatalf("lost published result: %+v, %v", replay, replayErr)
+		} else if _, err := os.Stat(a.AttachmentPath(saved)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

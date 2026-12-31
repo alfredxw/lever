@@ -72,6 +72,12 @@ func TestHTTPChunkedVideoUploadAndRangeServing(t *testing.T) {
 		t.Fatalf("unexpected committed attachment: %+v", att)
 	}
 
+	var replay model.Attachment
+	f.request("POST", "/attachment-uploads/"+sess.UploadID+"/complete", map[string]any{}, http.StatusOK, &replay)
+	if replay != att || att.ID != sess.UploadID || sess.AttachmentID != att.ID {
+		t.Fatalf("unexpected replay: %+v, original: %+v, session: %+v", replay, att, sess)
+	}
+
 	// Inline Range GET returns 206 Partial Content and inline disposition.
 	getAtt := func(rawQuery, rangeHdr string) (*http.Response, []byte) {
 		t.Helper()
