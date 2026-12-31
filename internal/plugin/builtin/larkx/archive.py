@@ -670,13 +670,17 @@ class MessageArchive:
                 self._save_config(cfg)
             except OSError:
                 pass
-        if cfg.enabled:
+        if cfg.enabled and not self._closed:
             with self._db_lock:
+                if self._closed:
+                    return
                 conn = self._ensure_db_locked()
                 self._prune_locked(force=True)
                 conn.commit()
 
     def _ensure_db_locked(self):
+        if self._closed:
+            raise RuntimeError("archive is closed")
         if self._conn is not None:
             return self._conn
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
@@ -747,6 +751,7 @@ class MessageArchive:
                 pass
             self._worker.join(timeout=2.0)
         with self._db_lock:
+            self._closed = True
             if self._conn is not None:
                 try:
                     self._conn.close()
@@ -787,28 +792,30 @@ class MessageArchive:
                 break
             else:
                 self._queue.task_done()
-                if kind == "stop":
-                    return
+                if kind == "backfill":
+                    with self._config_lock:
+                        self._backfill_scheduled = False
+                elif kind == "stop":
+                    try:
+                        self._queue.put_nowait(("stop", None))
+                    except queue.Full:
+                        pass
+                    raise RuntimeError("archive is stopping")
         with self._db_lock:
+            if self._closed:
+                raise RuntimeError("archive is closed")
             if self._conn is not None:
-                try:
+                # Roll back the entire clear on error and let the RPC report failure.
+                with self._conn:
                     self._conn.execute("DELETE FROM message_reactions")
                     self._conn.execute("DELETE FROM messages")
                     self._conn.execute("DELETE FROM threads")
                     self._conn.execute("DELETE FROM watched_threads")
                     self._conn.execute("DELETE FROM meta WHERE key LIKE 'chat_after:%'")
-                    self._conn.commit()
-                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                except Exception:
-                    pass
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             else:
                 for suffix in ("", "-wal", "-shm"):
-                    target = Path(str(self.db_path) + suffix)
-                    if target.exists():
-                        try:
-                            target.unlink()
-                        except OSError:
-                            pass
+                    Path(str(self.db_path) + suffix).unlink(missing_ok=True)
 
     def enqueue_push(self, pushed):
         if self._closed or not self.config.enabled or not isinstance(pushed, dict):
@@ -830,8 +837,11 @@ class MessageArchive:
         except queue.Full:
             # Never block the real-time command path.
             try:
-                self._queue.get_nowait()
+                evicted_kind, _ = self._queue.get_nowait()
                 self._queue.task_done()
+                if evicted_kind == "backfill":
+                    with self._config_lock:
+                        self._backfill_scheduled = False
             except queue.Empty:
                 pass
             try:
@@ -846,8 +856,11 @@ class MessageArchive:
             self._queue.put_nowait((kind, payload))
         except queue.Full:
             try:
-                self._queue.get_nowait()
+                evicted_kind, _ = self._queue.get_nowait()
                 self._queue.task_done()
+                if evicted_kind == "backfill":
+                    with self._config_lock:
+                        self._backfill_scheduled = False
             except queue.Empty:
                 pass
             try:

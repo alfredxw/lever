@@ -18,11 +18,15 @@ from bridge import (
     GatewayHTTP,
     MAX_ATTACHMENTS,
     TYPE_POST,
+    TYPE_TEXT,
+    _split_mentions,
+    _strip_explicit_at_tags,
     cache_chat_info,
     detect_image_extension,
     download_feishu_image,
     extract_message_images,
     fill_markdown_rich_text,
+    fill_text_rich_text,
     install_full_push_decoder,
     install_reaction_push_hook,
     markdown_plain_text,
@@ -1385,3 +1389,461 @@ class BridgeTest(unittest.TestCase):
                 links.append((lp.content, lp.href))
         self.assertEqual(set(at_users), {("88", "@Alice"), ("89", "@Bob")})
         self.assertIn(("Lever", "https://github.com/alfredxw/lever"), links)
+
+    def test_split_mentions_respects_boundaries_and_explicit_at_tags(self):
+        mentions = [
+            {"user_id": "88", "name": "周杨"},
+            {"user_id": "89", "name": "周"},
+            {"user_id": "91", "name": "Alice"},
+        ]
+        # Strict right word-char boundary: @周杨开了, @周明, @AliceChen, @Alice.com, and emails never match.
+        self.assertEqual(
+            _split_mentions("请@周杨 确认，不要切 @周杨开了 @周明 foo@Alice.test @AliceChen @Alice.com", mentions),
+            [
+                ("text", "请"),
+                ("at", ("88", "周杨")),
+                ("text", " 确认，不要切 @周杨开了 @周明 foo@Alice.test @AliceChen @Alice.com"),
+            ],
+        )
+        # Punctuation and end-of-line are valid right boundaries.
+        self.assertEqual(
+            _split_mentions("@周，请看 @Alice", mentions),
+            [("at", ("89", "周")), ("text", "，请看 "), ("at", ("91", "Alice"))],
+        )
+        # Explicit numeric <at> tags coexist with @name mentions; non-numeric / zero ids stay literal.
+        self.assertEqual(
+            _split_mentions(
+                '<at id="101">@张三</at> 和 <at user_id="102">李四</at>、@周杨、<at id="103"></at> <at id="all">@所有人</at> <at id="0">零</at>',
+                mentions,
+                allow_explicit_tags=True,
+                explicit_at_names={"103": "王五"},
+            ),
+            [
+                ("at", ("101", "张三")),
+                ("text", " 和 "),
+                ("at", ("102", "李四")),
+                ("text", "、"),
+                ("at", ("88", "周杨")),
+                ("text", "、"),
+                ("at", ("103", "王五")),
+                ("text", ' <at id="all">@所有人</at> <at id="0">零</at>'),
+            ],
+        )
+        # _strip_explicit_at_tags degrades prose <at> tags while preserving inline and fenced code.
+        self.assertEqual(
+            _strip_explicit_at_tags(
+                '<at id="101">@张三</at> 勿写 `<at id="101">@张三</at>`\n```\n<at id="101">@张三</at>\n```',
+                {"101": "张三"},
+            ),
+            '@张三 勿写 `<at id="101">@张三</at>`\n```\n<at id="101">@张三</at>\n```',
+        )
+
+    def test_reply_auto_resolves_mentions_from_context_and_group_roster(self):
+        class RichAtDecoder:
+            @staticmethod
+            def message_dict(raw):
+                return {
+                    "msg_type": raw.get("msg_type", 4),
+                    "from_type": 1,
+                    "chat_type": raw.get("kind", 2),
+                    "content": raw.get("body", ""),
+                    "content_data": raw.get("content_data"),
+                    "from_id": raw["fromId"],
+                }
+
+            @staticmethod
+            def extract_rich_text(rt):
+                return rt.get("innerText", "")
+
+            @staticmethod
+            def is_thread_chat(info):
+                return info.get("chatMode") == 2
+
+        quoted = {"id": "45", "chatId": "66", "fromId": "88", "kind": 2, "body": "帮开下权限", "createTime": self.channel.started - 5}
+        earlier = {
+            "id": "49",
+            "chatId": "66",
+            "fromId": "77",
+            "kind": 2,
+            "msg_type": 2,
+            "body": "@李四 关注下",
+            "createTime": self.channel.started - 2,
+            "content_data": {
+                "richText": {
+                    "innerText": "@李四 关注下",
+                    "elements": {"dictionary": {"1": {"tag": 5, "property": {"userId": "89", "content": "@李四"}}}},
+                }
+            },
+        }
+        trigger = {**self.raw, "id": "50", "parentId": "45", "position": 17, "body": "/ai 开一下"}
+        api_calls = []
+
+        def api(method, params):
+            api_calls.append((method, params))
+            if method == "messages.PullMessagesByIdsRequest":
+                data = {"50": trigger, "45": quoted}
+                return {"messages": {k: data[k] for k in params["messageIds"] if k in data}}
+            if method == "messages.PullMessagesByPositionsRequest":
+                return {"messages": {"16": earlier}}
+            if method == "chats.PullChatChattersRequest":
+                return {
+                    "chatters": {
+                        "12": {"name": "王兴广"},
+                        "88": {"name": "周杨", "alias": "私密备注"},
+                        "90": {"name": "陈明"},
+                        "95": {"name": "研发助手", "type": 2},
+                    },
+                    "groupNicknames": {90: "小明哥"},
+                }
+            if method == "chatters.PullChattersByIdsRequest":
+                data = {"77": {"name": "路人"}}
+                return {"chatters": {u: data[u] for u in params["chatterIds"] if u in data}}
+            raise AssertionError(f"unexpected RPC {method}: {params}")
+
+        self.client.api.side_effect = api
+        channel = Channel(self.client, "12", RichAtDecoder, compose=object())
+        sent = []
+        channel._send_managed_markdown = lambda *args, **kwargs: (sent.append(("md", kwargs.get("mentions"))), "960")[1]
+        channel._send_managed_text = lambda *args, **kwargs: (sent.append(("text", kwargs.get("mentions"))), "961")[1]
+
+        # context() enriches senderName and appends the group member/bot summary while warming caches.
+        ctx = channel.handle({"method": "context", "chat": "66", "message": "50", "limit": 1})
+        self.assertEqual(ctx["status"], "ok")
+        parsed_ctx = json.loads(ctx["text"])
+        self.assertEqual(parsed_ctx[0]["senderName"], "周杨")
+        self.assertEqual(parsed_ctx[1]["senderName"], "路人")
+        self.assertEqual(parsed_ctx[-1]["source"], "群成员")
+        self.assertIn("研发助手[BOT](id=95)", parsed_ctx[-1]["members"])
+        self.assertIn("周杨(id=88)", parsed_ctx[-1]["members"])
+        self.assertIn("小明哥(id=90)", parsed_ctx[-1]["members"])
+
+        # Reply resolves @周杨, @小明哥 (groupNickname), @研发助手 (bot), and @李四 (RT_AT label);
+        # private alias @私密备注 is NOT matched; warm caches require zero chatter/roster/search RPCs.
+        api_calls.clear()
+        res = channel.handle({
+            "method": "reply",
+            "chat": "66",
+            "message": "50",
+            "text": "@周杨 开了，@小明哥 @研发助手 @李四 知悉，@私密备注 忽略。",
+            "signature": "[Lever](https://github.com/alfredxw/lever)",
+        })
+        self.assertEqual(res, {"status": "ok", "remoteId": "960"})
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "md")
+        self.assertEqual(
+            {m["user_id"]: m["name"] for m in sent[0][1]},
+            {"88": "周杨", "90": "小明哥", "95": "研发助手", "89": "李四"},
+        )
+        methods = [m for m, _ in api_calls]
+        self.assertNotIn("chats.PullChatChattersRequest", methods)
+        self.client.search.assert_not_called()
+
+        # Second reply hits cached chatter names (including negative cache for uid 89) with zero extra lookups.
+        api_calls.clear()
+        sent.clear()
+        res2 = channel.handle({"method": "reply", "chat": "66", "message": "50", "text": "@周杨 刷新看看"})
+        self.assertEqual(res2, {"status": "ok", "remoteId": "961"})
+        self.assertEqual(sent, [("text", [{"user_id": "88", "name": "周杨"}])])
+        self.assertEqual(api_calls, [("messages.PullMessagesByIdsRequest", {"messageIds": ["50"]})])
+
+    def test_reply_direct_explicit_at_tags_for_non_members_and_lark_twin_fallback(self):
+        trigger = {**self.raw, "id": "50", "body": "/ai 通知外部同学"}
+        api_calls = []
+
+        def api(method, params):
+            api_calls.append(method)
+            if method == "messages.PullMessagesByIdsRequest":
+                return {"messages": {"50": trigger}}
+            if method == "chatters.PullChattersByIdsRequest":
+                return {"chatters": {"998": {"name": "空标签同学"}}}
+            raise AssertionError(f"unexpected RPC {method}: {params}")
+
+        self.client.api.side_effect = api
+        channel = Channel(self.client, "12", Decoder, compose=object())
+        sent = []
+        channel._send_managed_text = lambda *args, **kwargs: (
+            sent.append((kwargs.get("mentions"), kwargs.get("allow_explicit_tags"), kwargs.get("explicit_at_names"))),
+            "970",
+        )[1]
+
+        # Direct <at id="999">@外部同学</at> works for a non-member with 0 roster/chatter lookups.
+        res = channel.handle({"method": "reply", "chat": "66", "message": "50", "text": '<at id="999">@外部同学</at> 请关注'})
+        self.assertEqual(res, {"status": "ok", "remoteId": "970"})
+        self.assertEqual(sent, [([], True, {})])
+        self.assertEqual(api_calls, ["messages.PullMessagesByIdsRequest"])
+
+        # Empty <at id="998"></at> resolves public name via PullChattersByIdsRequest without pulling group roster.
+        api_calls.clear()
+        sent.clear()
+        res2 = channel.handle({"method": "reply", "chat": "66", "message": "50", "text": '<at id="998"></at> 请看'})
+        self.assertEqual(res2, {"status": "ok", "remoteId": "970"})
+        self.assertEqual(sent, [([], True, {"998": "空标签同学"})])
+        self.assertEqual(api_calls, ["messages.PullMessagesByIdsRequest", "chatters.PullChattersByIdsRequest"])
+
+        # External lark-twin (compose=None) strips <at> tags cleanly to @display instead of leaking raw tags.
+        twin_channel = Channel(self.client, "12", Decoder, compose=None)
+        res3 = twin_channel.handle({"method": "reply", "chat": "66", "message": "50", "text": '<at id="999">@外部同学</at> 好了'})
+        self.assertEqual(res3["status"], "ok")
+        self.assertEqual(self.client.send_message.call_args.args[0], {"kind": "text", "text": "@外部同学 好了"})
+
+    def test_reply_auto_mentions_safety_guards_ambiguity_and_dm(self):
+        trigger = {**self.raw, "id": "50", "body": "/ai hi"}
+
+        # 1. Code blocks, inline code, emails, URLs, @所有人/@all, invalid <at id="all">, and signature-only @ make 0 chatter RPCs.
+        api_methods = []
+
+        def api_only_origin(method, params):
+            api_methods.append(method)
+            if method == "messages.PullMessagesByIdsRequest":
+                return {"messages": {"50": trigger}}
+            raise AssertionError(f"should not call {method} for non-mention text")
+
+        self.client.api.side_effect = api_only_origin
+        channel = Channel(self.client, "12", Decoder, compose=object())
+        sent = []
+        channel._send_managed_markdown = lambda *args, **kwargs: (
+            sent.append((kwargs.get("mentions"), kwargs.get("allow_explicit_tags"))),
+            "980",
+        )[1]
+        channel._send_managed_text = lambda *args, **kwargs: (
+            sent.append((kwargs.get("mentions"), kwargs.get("allow_explicit_tags"))),
+            "981",
+        )[1]
+
+        safe_cases = [
+            ("普通回复无艾特", "—— @周杨"),
+            ("请勿写 `@周杨` 或 `<at id=\"88\">@周杨</at>`", ""),
+            ("```python\n@周杨\n<at id=\"88\">@周杨</at>\n```\n看 https://example.com/@周杨 和 [@周杨](https://example.com)", ""),
+        ]
+        for body, sig in safe_cases:
+            api_methods.clear()
+            sent.clear()
+            res = channel.handle({"method": "reply", "chat": "66", "message": "50", "text": body, "signature": sig})
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(sent, [([], False)], f"expected no mentions for {body!r}")
+            self.assertEqual(api_methods, ["messages.PullMessagesByIdsRequest"])
+
+        # 2. Ambiguous duplicate names and shorter-name overlap with ambiguous longer name are strictly skipped.
+        def api_ambiguous(method, params):
+            if method == "messages.PullMessagesByIdsRequest":
+                return {"messages": {"50": trigger}}
+            if method == "chatters.PullChattersByIdsRequest":
+                return {"chatters": {"12": {"name": "王兴广"}}}
+            if method == "chats.PullChatChattersRequest":
+                return {
+                    "chatters": {
+                        "12": {"name": "王兴广"},
+                        "88": {"name": "周杨"},
+                        "99": {"name": "周杨"},
+                        "71": {"name": "Alice"},
+                        "101": {"name": "Bot Pro", "type": 2},
+                        "102": {"name": "Bot Pro", "type": 2},
+                        "103": {"name": "Bot", "type": 2},
+                    }
+                }
+            raise AssertionError(f"unexpected {method}")
+
+        self.client.api.side_effect = api_ambiguous
+        ch_amb = Channel(self.client, "12", Decoder, compose=object())
+        sent_amb = []
+        ch_amb._send_managed_text = lambda *args, **kwargs: (
+            sent_amb.append((kwargs.get("mentions"), kwargs.get("allow_explicit_tags"))),
+            "982",
+        )[1]
+
+        # Duplicate @周杨, glued @周杨开了, @AliceChen, wrong-case @alice, @所有人/@all, <at id="all">,
+        # and @Bot overlapping ambiguous @Bot Pro are ALL rejected; only exact @Alice matches.
+        res = ch_amb.handle({
+            "method": "reply",
+            "chat": "66",
+            "message": "50",
+            "text": '@周杨 @周杨开了 @AliceChen @alice @Bot 和 @Bot Pro @所有人 @all <at id="all">所有人</at> @Alice 请看',
+        })
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(sent_amb, [([{"user_id": "71", "name": "Alice"}], False)])
+
+        # Duplicate @周杨 can still be disambiguated explicitly via <at id="88">@周杨</at>.
+        sent_amb.clear()
+        res_explicit = ch_amb.handle({
+            "method": "reply",
+            "chat": "66",
+            "message": "50",
+            "text": '<at id="88">@周杨</at> 开了',
+        })
+        self.assertEqual(res_explicit["status"], "ok")
+        self.assertEqual(sent_amb, [([], True)])
+
+        # 3. DM resolves partner from get_chat_info without calling group roster or search.
+        dm_trigger = {**self.raw, "id": "51", "chatId": "7701", "kind": 1, "body": "/ai hi"}
+        self.client.get_chat_info.return_value = {"chatMode": 1, "type": 1, "p2pChatterId": "88"}
+        self.client.search.reset_mock()
+
+        def api_dm(method, params):
+            if method == "messages.PullMessagesByIdsRequest":
+                return {"messages": {"51": dm_trigger}}
+            if method == "chatters.PullChattersByIdsRequest":
+                return {"chatters": {"12": {"name": "王兴广"}, "88": {"name": "周杨"}}}
+            raise AssertionError(f"DM must not call {method}")
+
+        self.client.api.side_effect = api_dm
+        ch_dm = Channel(self.client, "12", Decoder, compose=object())
+        sent_dm = []
+        ch_dm._send_managed_text = lambda *args, **kwargs: (sent_dm.append(kwargs.get("mentions")), "983")[1]
+        res_dm = ch_dm.handle({"method": "reply", "chat": "7701", "message": "51", "text": "@周杨 好了"})
+        self.assertEqual(res_dm, {"status": "ok", "remoteId": "983"})
+        self.assertEqual(sent_dm, [[{"user_id": "88", "name": "周杨"}]])
+        self.client.search.assert_not_called()
+
+    def test_managed_sdk_reply_auto_mentions_markdown_plain_and_fallback(self):
+        try:
+            from larkx.proto import compose, decoders, gateway, proto_pb2
+        except ModuleNotFoundError as error:
+            if error.name not in ("larkx", "larkx.proto"):
+                raise
+            self.skipTest("run with the plugin's managed interpreter to exercise the pinned SDK")
+
+        _, req_cls, _ = gateway.resolve_cmd("messages.PutMessageRequest")
+        E = gateway._lark_all().entities.RichTextElement
+
+        # Build real serialized protobuf content for trigger (/ai @周杨 帮开一下) and quoted message from Alice (89).
+        trigger_msg_req = compose.message_request(
+            "66",
+            text="/ai @周杨 帮开一下",
+            mentions=[{"user_id": "88", "name": "周杨"}],
+        )
+        trigger_post = proto_pb2.PostContent()
+        trigger_post.richText.ParseFromString(trigger_msg_req.content.richText.SerializeToString())
+
+        quoted_msg_req = compose.message_request("66", text="please grant access")
+        quoted_text = proto_pb2.TextContent()
+        quoted_text.richText.ParseFromString(quoted_msg_req.content.richText.SerializeToString())
+
+        trigger_raw = {
+            "id": "50",
+            "chatId": "66",
+            "fromId": "12",
+            "chatType": 2,
+            "type": TYPE_POST,
+            "status": 1,
+            "createTime": self.channel.started,
+            "parentId": "45",
+            "position": 17,
+            "content": trigger_post.SerializeToString(),
+        }
+        quoted_raw = {
+            "id": "45",
+            "chatId": "66",
+            "fromId": "89",
+            "chatType": 2,
+            "type": TYPE_TEXT,
+            "status": 1,
+            "createTime": self.channel.started - 5,
+            "content": quoted_text.SerializeToString(),
+        }
+
+        channel = Channel(self.client, "12", decoders, compose, gateway=gateway)
+        captured = []
+        fail_next_at = [False]
+
+        def gw(method, params):
+            if method == "messages.PullMessagesByIdsRequest":
+                data = {"50": trigger_raw, "45": quoted_raw}
+                return {"messages": {k: data[k] for k in params["messageIds"] if k in data}}
+            if method == "chats.PullChatChattersRequest":
+                return {"chatters": {"12": {"name": "王兴广"}, "89": {"name": "Alice"}}}
+            if method == "chatters.PullChattersByIdsRequest":
+                # Deliberately omit 88 to verify protobuf AtProperty label from trigger_raw resolves 88 directly!
+                return {"chatters": {"89": {"name": "Alice"}}}
+            if method == "messages.PutMessageRequest":
+                parsed = gateway.request_from_dict(req_cls, params)
+                captured.append(parsed)
+                if fail_next_at[0] and list(parsed.atUserIdList):
+                    err = RuntimeError("bad mention")
+                    err.response = Mock(status_code=400)
+                    raise err
+                return {"message": {"id": f"99{len(captured)}"}}
+            raise AssertionError(f"unexpected {method}: {params}")
+
+        self.client.api.side_effect = gw
+        self.client.get_chat_info.return_value = {"chatMode": 1, "name": "Eagleye研发"}
+
+        # 1. Markdown post with default Lever link signature: prose @周杨 and direct <at id="999">@外部同学</at>
+        # both become real RT_AT nodes, while inline code `@周杨` and `<at id="999">@外部同学</at>` stay literal.
+        res = channel.handle({
+            "method": "reply",
+            "chat": "66",
+            "message": "50",
+            "text": '@周杨 开了，同步 <at id="999">@外部同学</at>；不要写 `@周杨` 或 `<at id="999">@外部同学</at>`。',
+            "signature": "[Lever](https://github.com/alfredxw/lever)",
+        })
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(captured), 1)
+        p1 = captured[0]
+        self.assertEqual(p1.type, TYPE_POST)
+        self.assertEqual(list(p1.atUserIdList), [88, 999])
+        self.assertEqual(len(p1.content.richText.atIds), 2)
+        at_nodes = []
+        text_nodes = []
+        links = []
+        for el in p1.content.richText.elements.dictionary.values():
+            if el.tag == 5:
+                ap = E.AtProperty()
+                ap.ParseFromString(el.property)
+                at_nodes.append((ap.userId, ap.content))
+            elif el.tag == 1:
+                tp = E.TextProperty()
+                tp.ParseFromString(el.property)
+                text_nodes.append(tp.content)
+            elif el.tag == 6:
+                lp = E.AnchorProperty()
+                lp.ParseFromString(el.property)
+                links.append((lp.content, lp.href))
+        self.assertEqual(set(at_nodes), {("88", "@周杨"), ("999", "@外部同学")})
+        self.assertIn("@周杨", text_nodes)
+        self.assertIn('<at id="999">@外部同学</at>', text_nodes)
+        self.assertIn(("Lever", "https://github.com/alfredxw/lever"), links)
+
+        # 2. Plain text reply (no markdown, no signature -> TYPE_TEXT) resolves @Alice and direct <at id="999">@外部同学</at> while ignoring email.
+        captured.clear()
+        res2 = channel.handle({
+            "method": "reply",
+            "chat": "66",
+            "message": "50",
+            "text": '发给 foo@Alice.test 并抄送 @Alice 和 <at id="999">@外部同学</at> 确认',
+            "signature": "",
+        })
+        self.assertEqual(res2["status"], "ok")
+        self.assertEqual(len(captured), 1)
+        p2 = captured[0]
+        self.assertEqual(p2.type, TYPE_TEXT)
+        self.assertEqual(list(p2.atUserIdList), [89, 999])
+        self.assertEqual(len(p2.content.richText.atIds), 2)
+        p2_ats = []
+        p2_texts = []
+        for el in p2.content.richText.elements.dictionary.values():
+            if el.tag == 5:
+                ap = E.AtProperty()
+                ap.ParseFromString(el.property)
+                p2_ats.append((ap.userId, ap.content))
+            elif el.tag == 1:
+                tp = E.TextProperty()
+                tp.ParseFromString(el.property)
+                p2_texts.append(tp.content)
+        self.assertEqual(set(p2_ats), {("89", "@Alice"), ("999", "@外部同学")})
+        self.assertIn("发给 foo@Alice.test 并抄送 ", p2_texts)
+
+        # 3. 4xx when sending mentions safely degrades to plain text without raw <at> tags so delivery still succeeds.
+        captured.clear()
+        fail_next_at[0] = True
+        res3 = channel.handle({
+            "method": "reply",
+            "chat": "66",
+            "message": "50",
+            "text": '<at id="999">@外部同学</at> 开了',
+            "signature": "",
+        })
+        self.assertEqual(res3["status"], "ok")
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(list(captured[0].atUserIdList), [999])
+        self.assertEqual(list(captured[1].atUserIdList), [])
+        self.assertEqual(captured[1].content.richText.innerText, "@外部同学 开了")

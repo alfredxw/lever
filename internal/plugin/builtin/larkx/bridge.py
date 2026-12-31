@@ -17,6 +17,7 @@ from urllib.parse import quote as url_quote, urljoin, urlparse
 SAFE_RETRY_METHODS = (
     "messages.PullMessagesByIdsRequest",
     "chats.PullChatsByIdsRequest",
+    "chats.PullChatChattersRequest",
     "chatters.PullChattersByIdsRequest",
     "feed.PullFeedCardsRequest",
     "messages.PullMessagesByPositionsRequest",
@@ -292,6 +293,25 @@ MAX_IMAGE_REDIRECTS = 3
 IMAGE_KEY_RE = re.compile(r"^[A-Za-z0-9_.~:-]{1,256}$")
 LEADING_IMAGE_CMD_RE = re.compile(r"^((?:\[图片\]\s*)+)(/[^\s\[\]]+)(.*)$", re.DOTALL)
 CMD_STUCK_IMAGE_RE = re.compile(r"^(/[^\s\[\]]+)(\[图片\])")
+
+CHATTER_NAME_CACHE_TTL = 600
+CHATTER_NAME_CACHE_MAX = 2048
+CHAT_PARTICIPANTS_MAX_CHATS = 256
+CHAT_PARTICIPANTS_PER_CHAT = 128
+CHAT_ROSTER_CACHE_TTL = 600
+CHAT_ROSTER_CACHE_MAX = 64
+CHAT_ROSTER_LIMIT = 200
+CHAT_ROSTER_MAX_PAGES = 3
+MAX_AUTO_MENTIONS = 20
+MAX_CHATTER_LOOKUP_IDS = 60
+
+_AT_TRIGGER_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@(?=\S)")
+_EMAIL_DOMAIN_FOLLOW_RE = re.compile(r"^\.[A-Za-z]")
+_EXPLICIT_AT_RE = re.compile(
+    r"""<at\s+(?:user_id|id)\s*=\s*(?:"(\d+)"|'(\d+)'|(\d+))\s*>([^<\n]{0,128})</at>""",
+    re.IGNORECASE,
+)
+_RESERVED_MENTION_NAMES = frozenset({"all", "所有人", "everyone", "here"})
 
 # CodeBlockV2Property.Language; unknown languages default to PLAIN_TEXT (0).
 CODE_LANGS = {
@@ -865,10 +885,10 @@ def markdown_plain_text(blocks):
     return "\n".join(parts).strip()
 
 
-def prepare_reply(raw_text, signature=""):
+def _prepare_reply_parts(raw_text, signature=""):
     text = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
-        return "", [], False
+        return "", [], False, []
     blocks, use_markdown = parse_markdown_blocks(text)
     visible = markdown_plain_text(blocks) if use_markdown else text
     if text.startswith("/") or visible.lstrip().startswith("/"):
@@ -879,6 +899,7 @@ def prepare_reply(raw_text, signature=""):
         else:
             text = "AI · " + text
         blocks, use_markdown = parse_markdown_blocks(text)
+    body_blocks = list(blocks)
     signature = signature.replace("\r\n", "\n").replace("\r", "\n").strip()
     if signature:
         if not signature.startswith("——"):
@@ -891,6 +912,11 @@ def prepare_reply(raw_text, signature=""):
         blocks.extend(footer)
         text += "\n\n" + (markdown_plain_text(footer) if rich_footer else signature)
         use_markdown = use_markdown or rich_footer
+    return text, blocks, use_markdown, body_blocks
+
+
+def prepare_reply(raw_text, signature=""):
+    text, blocks, use_markdown, _ = _prepare_reply_parts(raw_text, signature)
     return text, blocks, use_markdown
 
 
@@ -909,18 +935,316 @@ def _normalize_mentions(raw):
     return out
 
 
-def _split_mentions(text, mentions):
-    names = sorted({m["name"] for m in mentions if m.get("name")}, key=len, reverse=True)
-    if not names or not text:
-        return [("text", text)] if text else []
-    pattern = re.compile("(" + "|".join("@" + re.escape(n) for n in names) + ")")
-    by_name = {m["name"]: m["user_id"] for m in mentions}
+def _is_mention_word_char(ch):
+    return bool(ch) and (ch.isalnum() or ch in ("_", "-"))
+
+
+def _mention_right_boundary_ok(tail, end):
+    if end >= len(tail):
+        return True
+    if _EMAIL_DOMAIN_FOLLOW_RE.match(tail[end:]):
+        return False
+    return not _is_mention_word_char(tail[end])
+
+
+def _clean_chatter_name(value):
+    return " ".join(str(value or "").split())[:128]
+
+
+def _extract_explicit_at_matches(text):
+    """Find valid numeric <at id="uid">label</at> tags in text -> [(start, end, uid, label)]."""
+    if not text or "<at" not in text.lower():
+        return []
     out = []
-    for idx, part in enumerate(pattern.split(text)):
-        if not part:
+    for match in _EXPLICIT_AT_RE.finditer(text):
+        uid = identifier(match.group(1) or match.group(2) or match.group(3))
+        if not uid:
             continue
-        out.append(("at", by_name[part[1:]]) if idx % 2 else ("text", part))
+        label = _clean_chatter_name(match.group(4).lstrip("@"))
+        out.append((match.start(), match.end(), uid, label))
     return out
+
+
+def _strip_explicit_at_tags(text, resolved_names=None):
+    if not text or "<at" not in text.lower():
+        return text
+    names = resolved_names or {}
+
+    def repl(match):
+        uid = identifier(match.group(1) or match.group(2) or match.group(3))
+        if not uid:
+            return match.group(0)
+        label = _clean_chatter_name(match.group(4).lstrip("@")) or names.get(uid) or uid
+        return "@" + label
+
+    out = []
+    fence = None
+    for line in text.splitlines(keepends=True):
+        if fence is not None:
+            out.append(line)
+            if _is_fence_close(line, fence[0], fence[1]):
+                fence = None
+            continue
+        opened = _match_fence_open(line)
+        if opened is not None:
+            fence = opened
+            out.append(line)
+            continue
+        parts = []
+        cursor = 0
+        for tok in re.finditer(INLINE_CODE_OR_LINK, line):
+            if tok.start() > cursor:
+                parts.append(_EXPLICIT_AT_RE.sub(repl, line[cursor:tok.start()]))
+            parts.append(tok.group(0))
+            cursor = tok.end()
+        if cursor < len(line):
+            parts.append(_EXPLICIT_AT_RE.sub(repl, line[cursor:]))
+        out.append("".join(parts))
+    return "".join(out)
+
+
+def _split_named_mentions(text, entries):
+    if not text or not entries or "@" not in text:
+        return [("text", text)] if text else []
+    out = []
+    cursor = 0
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = _AT_TRIGGER_RE.search(text, pos)
+        if not match:
+            break
+        at_pos = match.start()
+        tail = text[at_pos + 1:]
+        hit = None
+        for name, uid, display in entries:
+            if tail.startswith(name) and _mention_right_boundary_ok(tail, len(name)):
+                hit = (len(name), uid, display)
+                break
+        if hit is not None:
+            name_len, uid, display = hit
+            if at_pos > cursor:
+                out.append(("text", text[cursor:at_pos]))
+            out.append(("at", (uid, display)))
+            cursor = at_pos + 1 + name_len
+            pos = cursor
+        else:
+            pos = at_pos + 1
+    if cursor < n:
+        out.append(("text", text[cursor:]))
+    return out
+
+
+def _split_mentions(text, mentions, *, allow_explicit_tags=False, explicit_at_names=None):
+    if not text:
+        return []
+    entries = []
+    seen_names = set()
+    for m in mentions or ():
+        uid = identifier(m.get("user_id") or m.get("userId"))
+        name = m.get("name") or ""
+        if not uid or not name or name in seen_names:
+            continue
+        seen_names.add(name)
+        entries.append((name, uid, m.get("display_name") or name))
+    entries.sort(key=lambda item: len(item[0]), reverse=True)
+
+    explicit = _extract_explicit_at_matches(text) if allow_explicit_tags else []
+    if not explicit:
+        return _split_named_mentions(text, entries) if entries else [("text", text)]
+
+    names = explicit_at_names or {}
+    out = []
+    cursor = 0
+    for start, end, uid, label in explicit:
+        if start > cursor:
+            out.extend(_split_named_mentions(text[cursor:start], entries))
+        display = label or names.get(uid) or uid
+        out.append(("at", (uid, display)))
+        cursor = end
+    if cursor < len(text):
+        out.extend(_split_named_mentions(text[cursor:], entries))
+    return out
+
+
+def _blocks_plain_text_segments(blocks):
+    segments = []
+
+    def add_line(line):
+        for kind, content, _, _ in _inline_tokens(line):
+            if kind == "text" and content:
+                segments.append(content)
+
+    for block in blocks:
+        kind = block[0]
+        if kind == "heading":
+            add_line(block[1])
+        elif kind == "quote":
+            for _, q_lines in block[1]:
+                for line in q_lines:
+                    add_line(line)
+        elif kind == "ul":
+            for item_lines in block[1]:
+                for line in item_lines:
+                    add_line(line)
+        elif kind == "ol":
+            for item_lines in block[2]:
+                for line in item_lines:
+                    add_line(line)
+        elif kind == "table":
+            for cell in block[1]:
+                add_line(cell)
+            for row in block[2]:
+                for cell in row:
+                    add_line(cell)
+        elif kind == "para":
+            for line in block[1]:
+                add_line(line)
+    return segments
+
+
+def _mention_spans_in_segments(segments, name):
+    """All boundary-valid occurrences of '@name' across text segments -> [(seg_idx, start, end)]."""
+    needle = "@" + name
+    nlen = len(needle)
+    spans = []
+    for seg_idx, seg in enumerate(segments):
+        if needle not in seg:
+            continue
+        pos = 0
+        while True:
+            idx = seg.find(needle, pos)
+            if idx < 0:
+                break
+            pos = idx + 1
+            if idx > 0 and (seg[idx - 1].isascii() and (seg[idx - 1].isalnum() or seg[idx - 1] in "._%+-")):
+                continue
+            end = idx + nlen
+            if not _mention_right_boundary_ok(seg[idx + 1:], len(name)):
+                continue
+            spans.append((seg_idx, idx, end))
+    return spans
+
+
+def _spans_overlap(a, b):
+    return a[0] == b[0] and a[1] < b[2] and a[2] > b[1]
+
+
+def _match_context_mentions(segments, candidates, limit=MAX_AUTO_MENTIONS):
+    """Match exact @display_name occurrences against known chat candidates (name -> set of numeric uids).
+    Unrecognized or ambiguous names stay plain text, and shorter names overlapping an ambiguous longer
+    name are skipped so rendering never mis-mentions inside an ambiguous span."""
+    if not segments or not candidates:
+        return []
+    by_uid = {}
+    matched_claimed = []
+    ambiguous_claimed = []
+    for name, uids in sorted(candidates.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if not name or name.lower() in _RESERVED_MENTION_NAMES:
+            continue
+        raw_spans = _mention_spans_in_segments(segments, name)
+        if not raw_spans:
+            continue
+        unclaimed = [
+            sp for sp in raw_spans
+            if not any(_spans_overlap(sp, cl) for cl in matched_claimed)
+            and not any(_spans_overlap(sp, cl) for cl in ambiguous_claimed)
+        ]
+        if not unclaimed:
+            continue
+        if len(uids) != 1:
+            ambiguous_claimed.extend(unclaimed)
+            continue
+        if any(_spans_overlap(sp, amb) for sp in raw_spans for amb in ambiguous_claimed):
+            continue
+        uid = next(iter(uids))
+        if uid not in by_uid:
+            by_uid[uid] = name
+            matched_claimed.extend(unclaimed)
+            if len(by_uid) >= limit:
+                break
+    return [{"user_id": uid, "name": name} for uid, name in by_uid.items()]
+
+
+def _extract_public_chatter_names(chatter):
+    if not isinstance(chatter, dict):
+        return ()
+    out = []
+    seen = set()
+    for field in ("localizedName", "displayName", "name", "enUsName", "enName"):
+        val = _clean_chatter_name(chatter.get(field))
+        if val and "@" not in val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return tuple(out)
+
+
+def _at_property_pair(prop, at_prop_cls=None):
+    uid = ""
+    content = ""
+    if isinstance(prop, (bytes, bytearray)) and prop and at_prop_cls is not None:
+        try:
+            parsed = at_prop_cls.FromString(bytes(prop))
+        except Exception:
+            return "", ""
+        uid = identifier(getattr(parsed, "userId", ""))
+        content = getattr(parsed, "content", "") or ""
+    elif isinstance(prop, dict):
+        uid = identifier(prop.get("userId") or prop.get("user_id"))
+        content = prop.get("content") or ""
+    if not uid:
+        return "", ""
+    label = _clean_chatter_name(str(content).lstrip("@"))
+    return uid, label
+
+
+def extract_rich_text_mentions(rich_text_dict, at_prop_cls=None):
+    if not isinstance(rich_text_dict, dict):
+        return []
+    elements = rich_text_dict.get("elements")
+    dictionary = elements.get("dictionary") if isinstance(elements, dict) else None
+    if not isinstance(dictionary, dict) or not dictionary:
+        return []
+    out = []
+    seen = set()
+    for node in dictionary.values():
+        if not isinstance(node, dict):
+            continue
+        if node.get("tag") in (RT_AT, "AT", "5"):
+            uid, label = _at_property_pair(node.get("property"), at_prop_cls)
+            if uid and (uid, label) not in seen:
+                seen.add((uid, label))
+                out.append((uid, label))
+    return out
+
+
+def extract_message_mentions(raw, decoded, at_prop_cls=None):
+    user_ids = []
+    seen_uids = set()
+    labels = {}
+
+    def add_uid(value, label=""):
+        uid = identifier(value)
+        if not uid:
+            return
+        if uid not in seen_uids:
+            seen_uids.add(uid)
+            user_ids.append(uid)
+        if label and "@" not in label:
+            labels.setdefault(uid, set()).add(label)
+
+    if isinstance(decoded, dict):
+        add_uid(decoded.get("from_id"))
+        data = decoded.get("content_data")
+        if isinstance(data, dict) and decoded.get("msg_type") in (TYPE_POST, TYPE_TEXT):
+            for uid, label in extract_rich_text_mentions(data.get("richText"), at_prop_cls):
+                add_uid(uid, label)
+    if isinstance(raw, dict):
+        add_uid(raw.get("fromId"))
+        for key in ("atUserIdList", "atChatterIds", "at_chatter_ids", "atUserIds"):
+            for item in raw.get(key) or ():
+                add_uid(item)
+    return user_ids, labels
 
 
 def _strip_search_highlights(value, limit=160):
@@ -939,18 +1263,26 @@ def _normalize_unix_seconds(value):
 
 
 class _RichTextBuilder:
-    def __init__(self, rich, element_cls, mentions=()):
+    def __init__(self, rich, element_cls, mentions=(), id_factory=None, *, allow_explicit_tags=False, explicit_at_names=None):
         self.rich = rich
         self.E = element_cls
         self.mentions = list(mentions or ())
-        self.mention_names = {m["user_id"]: m.get("name") or m["user_id"] for m in self.mentions}
+        self.mention_names = {}
+        for m in self.mentions:
+            uid = identifier(m.get("user_id") or m.get("userId"))
+            if uid and uid not in self.mention_names:
+                self.mention_names[uid] = m.get("display_name") or m.get("name") or uid
+        self.id_factory = id_factory
+        self.allow_explicit_tags = bool(allow_explicit_tags)
+        self.explicit_at_names = dict(explicit_at_names or {})
+        self.at_user_ids = []
         self.n = 0
         self.inner = []
         self.style_index = {}
 
     def node(self, tag, prop=b"", children=(), styles=()):
         self.n += 1
-        eid = str(self.n)
+        eid = str(self.id_factory()) if callable(self.id_factory) else str(self.n)
         el = self.rich.elements.dictionary[eid]
         el.tag = tag
         el.property = prop
@@ -969,18 +1301,34 @@ class _RichTextBuilder:
         self.inner.append(s)
         return self.node(RT_TEXT, self.E.TextProperty(content=s).SerializeToString(), styles=styles)
 
-    def at(self, user_id):
-        name = self.mention_names.get(user_id, user_id)
+    def at(self, user_id, label=None):
+        uid = identifier(user_id)
+        name = label or self.mention_names.get(uid) or self.explicit_at_names.get(uid) or uid
         self.inner.append("@" + name)
-        eid = self.node(RT_AT, self.E.AtProperty(userId=str(user_id), content="@" + name).SerializeToString())
+        eid = self.node(RT_AT, self.E.AtProperty(userId=str(uid), content="@" + name).SerializeToString())
         self.rich.atIds.append(eid)
+        if uid:
+            self.at_user_ids.append(uid)
         return eid
 
-    def lead_mentions(self, written):
+    def lead_mentions(self, text_segments):
+        matched_uids = set()
+        for seg in text_segments:
+            for seg_kind, seg_val in _split_mentions(
+                seg,
+                self.mentions,
+                allow_explicit_tags=self.allow_explicit_tags,
+                explicit_at_names=self.explicit_at_names,
+            ):
+                if seg_kind == "at":
+                    matched_uids.add(seg_val[0])
         ids = []
+        emitted = set()
         for m in self.mentions:
-            if "@" + (m.get("name") or m["user_id"]) not in written:
-                ids.extend((self.at(m["user_id"]), self.text(" ")))
+            uid = identifier(m.get("user_id") or m.get("userId"))
+            if uid and uid not in matched_uids and uid not in emitted:
+                emitted.add(uid)
+                ids.extend((self.at(uid, m.get("display_name") or m.get("name") or uid), self.text(" ")))
         return ids
 
     def inline(self, line, base_styles=()):
@@ -994,9 +1342,20 @@ class _RichTextBuilder:
                 prop = self.E.AnchorProperty(href=url, content=content, isCustom=True, scene=RT_ANCHOR_CUSTOM)
                 ids.append(self.node(RT_LINK, prop.SerializeToString(), styles=styles))
                 self.inner.append(content)
-            elif self.mentions:
-                for seg_kind, seg_val in _split_mentions(content, self.mentions):
-                    ids.append(self.at(seg_val) if seg_kind == "at" else self.text(seg_val, styles))
+            elif kind == "code":
+                ids.append(self.text(content, styles))
+            elif self.mentions or self.allow_explicit_tags:
+                for seg_kind, seg_val in _split_mentions(
+                    content,
+                    self.mentions,
+                    allow_explicit_tags=self.allow_explicit_tags,
+                    explicit_at_names=self.explicit_at_names,
+                ):
+                    if seg_kind == "at":
+                        uid, label = seg_val
+                        ids.append(self.at(uid, label))
+                    else:
+                        ids.append(self.text(seg_val, styles))
             else:
                 ids.append(self.text(content, styles))
         return ids
@@ -1030,35 +1389,50 @@ def _code_block_v2_property(element_cls, lang, code):
     ).SerializeToString()
 
 
-def _blocks_non_code_text(blocks):
-    parts = []
-    for block in blocks:
-        kind = block[0]
-        if kind == "heading":
-            parts.append(block[1])
-        elif kind == "quote":
-            for _, q_lines in block[1]:
-                parts.extend(q_lines)
-        elif kind == "ul":
-            for item_lines in block[1]:
-                parts.extend(item_lines)
-        elif kind == "ol":
-            for item_lines in block[2]:
-                parts.extend(item_lines)
-        elif kind == "table":
-            parts.extend(block[1])
-            for row in block[2]:
-                parts.extend(row)
-        elif kind == "para":
-            parts.extend(block[1])
-    return "\n".join(parts)
+def fill_text_rich_text(rich, text, element_cls, mentions=(), id_factory=None, *,
+                        allow_explicit_tags=False, explicit_at_names=None, out_at_ids=None):
+    builder = _RichTextBuilder(
+        rich,
+        element_cls,
+        mentions=mentions,
+        id_factory=id_factory,
+        allow_explicit_tags=allow_explicit_tags,
+        explicit_at_names=explicit_at_names,
+    )
+    text = text or ""
+    ids = builder.lead_mentions([text])
+    for seg_kind, seg_val in _split_mentions(
+        text,
+        builder.mentions,
+        allow_explicit_tags=allow_explicit_tags,
+        explicit_at_names=explicit_at_names,
+    ):
+        if seg_kind == "at":
+            uid, label = seg_val
+            ids.append(builder.at(uid, label))
+        else:
+            ids.append(builder.text(seg_val))
+    if not ids:
+        ids.append(builder.text(""))
+    rich.elementIds.extend(ids)
+    rich.innerText = "".join(builder.inner)
+    if out_at_ids is not None:
+        out_at_ids.extend(builder.at_user_ids)
+    return True
 
 
-def fill_markdown_rich_text(rich, blocks, element_cls, mentions=()):
-    builder = _RichTextBuilder(rich, element_cls, mentions=mentions)
+def fill_markdown_rich_text(rich, blocks, element_cls, mentions=(), *,
+                            allow_explicit_tags=False, explicit_at_names=None, out_at_ids=None):
+    builder = _RichTextBuilder(
+        rich,
+        element_cls,
+        mentions=mentions,
+        allow_explicit_tags=allow_explicit_tags,
+        explicit_at_names=explicit_at_names,
+    )
     root_children = []
     if builder.mentions:
-        lead = builder.lead_mentions(_blocks_non_code_text(blocks))
+        lead = builder.lead_mentions(_blocks_plain_text_segments(blocks))
         if lead:
             root_children.append(builder.node(RT_PARA, children=lead))
             builder.end_block()
@@ -1143,6 +1517,8 @@ def fill_markdown_rich_text(rich, blocks, element_cls, mentions=()):
     rich.elementIds.append(builder.node(RT_DOCS, children=root_children))
     rich.innerText = "".join(builder.inner).strip() or " "
     rich.version = 1
+    if out_at_ids is not None:
+        out_at_ids.extend(builder.at_user_ids)
     return True
 
 
@@ -1409,10 +1785,14 @@ class Channel:
         self.downloader = downloader
         self.archive = archive
         self._cached_image_prop_cls = False
+        self._cached_at_prop_cls = False
         self.started = int(time.time())
         self.recent_commands = OrderedDict()
         self.recent_contexts = OrderedDict()
         self.chat_names = OrderedDict()
+        self.chatter_names = OrderedDict()
+        self.chat_participants = OrderedDict()
+        self.chat_rosters = OrderedDict()
         self.receipt_lock = threading.Lock()
 
     def _image_prop_cls(self):
@@ -1429,8 +1809,311 @@ class Channel:
         self._cached_image_prop_cls = cls
         return cls
 
+    def _at_prop_cls(self):
+        if self._cached_at_prop_cls is not False:
+            return self._cached_at_prop_cls
+        cls = None
+        for source in (self.gateway, self.compose, self.decoders):
+            lark_all = getattr(source, "_lark_all", None)
+            if callable(lark_all):
+                with contextlib.suppress(Exception):
+                    cls = lark_all().entities.RichTextElement.AtProperty
+                    if cls is not None:
+                        break
+        self._cached_at_prop_cls = cls
+        return cls
+
     def message_images(self, decoded):
         return extract_message_images(decoded, self._image_prop_cls())
+
+    def remember_message_participants(self, chat, raw, decoded=None):
+        chat = identifier(chat)
+        if not chat:
+            return
+        if decoded is None and isinstance(raw, dict):
+            with contextlib.suppress(Exception):
+                decoded = self.decoders.message_dict(raw)
+        user_ids, labels = extract_message_mentions(raw, decoded, self._at_prop_cls())
+        if not user_ids:
+            return
+        with self.receipt_lock:
+            entry = self.chat_participants.get(chat)
+            if entry is None:
+                entry = OrderedDict()
+                self.chat_participants[chat] = entry
+            self.chat_participants.move_to_end(chat)
+            while len(self.chat_participants) > CHAT_PARTICIPANTS_MAX_CHATS:
+                self.chat_participants.popitem(last=False)
+            for uid in user_ids:
+                existing = entry.get(uid)
+                if existing is None:
+                    existing = set()
+                    entry[uid] = existing
+                entry.move_to_end(uid)
+                if uid in labels:
+                    existing.update(labels[uid])
+                while len(entry) > CHAT_PARTICIPANTS_PER_CHAT:
+                    entry.popitem(last=False)
+
+    def _snapshot_chat_participants(self, chat):
+        with self.receipt_lock:
+            entry = self.chat_participants.get(chat)
+            if not entry:
+                return [], {}
+            self.chat_participants.move_to_end(chat)
+            ids = list(reversed(entry.keys()))
+            labels = {uid: set(lbls) for uid, lbls in entry.items() if lbls}
+            return ids, labels
+
+    def _dm_partner_id(self, chat):
+        getter = getattr(self.client, "get_chat_info", None)
+        if not callable(getter):
+            return ""
+        try:
+            info = getter(chat)
+        except Exception:
+            return ""
+        if not isinstance(info, dict):
+            return ""
+        partner = identifier(info.get("p2pChatterId") or info.get("chatterId"))
+        if partner:
+            return partner
+        candidates = info.get("chatterIds") or info.get("userIds") or ()
+        other = [identifier(x) for x in candidates if identifier(x) and identifier(x) != self.owner]
+        return other[0] if other else ""
+
+    def _cache_chatter_names(self, uid, names, now=None):
+        uid = identifier(uid)
+        if not uid:
+            return
+        ts = time.monotonic() if now is None else now
+        with self.receipt_lock:
+            self.chatter_names[uid] = (ts, tuple(names))
+            self.chatter_names.move_to_end(uid)
+            while len(self.chatter_names) > CHATTER_NAME_CACHE_MAX:
+                self.chatter_names.popitem(last=False)
+
+    def _resolve_chatter_names(self, user_ids):
+        now = time.monotonic()
+        resolved = {}
+        missing = []
+        seen = set()
+        with self.receipt_lock:
+            for raw_uid in user_ids or ():
+                uid = identifier(raw_uid)
+                if not uid or uid in seen:
+                    continue
+                seen.add(uid)
+                cached = self.chatter_names.get(uid)
+                if cached is not None and now - cached[0] <= CHATTER_NAME_CACHE_TTL:
+                    self.chatter_names.move_to_end(uid)
+                    if cached[1]:
+                        resolved[uid] = cached[1]
+                else:
+                    missing.append(uid)
+        if not missing or not hasattr(self.client, "api"):
+            return resolved
+        lookup = missing[:MAX_CHATTER_LOOKUP_IDS]
+        for offset in range(0, len(lookup), 20):
+            batch = lookup[offset:offset + 20]
+            try:
+                resp = self.client.api("chatters.PullChattersByIdsRequest", {"chatterIds": batch})
+            except Exception:
+                continue
+            if not isinstance(resp, dict):
+                continue
+            entity = resp.get("entity") or resp
+            chatters = entity.get("chatters") if isinstance(entity, dict) else None
+            if not isinstance(chatters, dict):
+                continue
+            fetched_at = time.monotonic()
+            returned = set()
+            for uid, chatter in chatters.items():
+                norm = identifier(uid)
+                if not norm or not isinstance(chatter, dict):
+                    continue
+                returned.add(norm)
+                names = _extract_public_chatter_names(chatter)
+                self._cache_chatter_names(norm, names, fetched_at)
+                if names:
+                    resolved[norm] = names
+            for uid in batch:
+                if uid not in returned:
+                    self._cache_chatter_names(uid, (), fetched_at)
+        return resolved
+
+    def _load_chat_roster(self, chat, limit=CHAT_ROSTER_LIMIT):
+        now = time.monotonic()
+        with self.receipt_lock:
+            cached = self.chat_rosters.get(chat)
+            if cached is not None and now - cached[0] <= CHAT_ROSTER_CACHE_TTL:
+                self.chat_rosters.move_to_end(chat)
+                return list(cached[1][:limit])
+        if not hasattr(self.client, "api"):
+            return []
+        members = []
+        seen = set()
+        cursor = None
+        offset = ""
+        succeeded = False
+        for _ in range(CHAT_ROSTER_MAX_PAGES):
+            remaining = limit - len(members)
+            if remaining <= 0:
+                break
+            params = {"chatId": chat, "needChatters": True, "limit": min(100, max(20, remaining))}
+            if cursor:
+                params["cursor"] = cursor
+            if offset:
+                params["offset"] = offset
+            try:
+                resp = self.client.api("chats.PullChatChattersRequest", params)
+            except Exception:
+                break
+            if not isinstance(resp, dict):
+                break
+            succeeded = True
+            entity = resp.get("entity") or resp
+            chatters = entity.get("chatters") if isinstance(entity, dict) else None
+            raw_nicks = resp.get("groupNicknames") or (entity.get("groupNicknames") if isinstance(entity, dict) else None) or {}
+            nick_by_uid = {}
+            if isinstance(raw_nicks, dict):
+                for raw_uid, nick in raw_nicks.items():
+                    norm = identifier(raw_uid)
+                    clean = _clean_chatter_name(nick)
+                    if norm and clean and "@" not in clean:
+                        nick_by_uid[norm] = clean
+            if not isinstance(chatters, dict) or not chatters:
+                break
+            fetched_at = time.monotonic()
+            added = 0
+            for raw_uid, chatter in chatters.items():
+                if not isinstance(chatter, dict):
+                    continue
+                norm = identifier(chatter.get("id") or raw_uid)
+                if not norm or norm in seen:
+                    continue
+                seen.add(norm)
+                added += 1
+                public_names = _extract_public_chatter_names(chatter)
+                if public_names:
+                    self._cache_chatter_names(norm, public_names, fetched_at)
+                real_name = public_names[0] if public_names else ""
+                nick = nick_by_uid.get(norm, "")
+                display = nick or real_name
+                if not display:
+                    continue
+                raw_type = chatter.get("type")
+                is_bot = raw_type in (2, 3, "BOT", "AI") or bool(chatter.get("botConfig"))
+                members.append({
+                    "id": norm,
+                    "name": display,
+                    "real_name": real_name,
+                    "names": public_names,
+                    "is_bot": is_bot,
+                })
+                if len(members) >= limit:
+                    break
+            next_cursor = resp.get("nextCursor")
+            next_offset = str(resp.get("nextOffset") or "")
+            if next_cursor in (None, 0, "0", ""):
+                next_cursor = None
+            else:
+                try:
+                    next_cursor = int(next_cursor)
+                except (TypeError, ValueError):
+                    next_cursor = None
+            if (next_cursor is None and not next_offset) or (next_cursor == cursor and next_offset == offset) or added == 0:
+                break
+            cursor, offset = next_cursor, next_offset
+        if succeeded:
+            with self.receipt_lock:
+                self.chat_rosters[chat] = (time.monotonic(), list(members))
+                self.chat_rosters.move_to_end(chat)
+                while len(self.chat_rosters) > CHAT_ROSTER_CACHE_MAX:
+                    self.chat_rosters.popitem(last=False)
+        return members
+
+    def _resolve_reply_mentions(self, chat, raw, origin, body_blocks):
+        segments = _blocks_plain_text_segments(body_blocks)
+        if not segments:
+            return [], False, {}
+
+        # 1. Direct explicit <at id="uid">label</at> tags (works even for users outside the group/chat).
+        explicit_uids = []
+        missing_label_uids = []
+        stripped_segments = []
+        has_explicit = False
+        for seg in segments:
+            matches = _extract_explicit_at_matches(seg)
+            if not matches:
+                stripped_segments.append(seg)
+                continue
+            has_explicit = True
+            cursor = 0
+            for start, end, uid, label in matches:
+                if start > cursor:
+                    stripped_segments.append(seg[cursor:start])
+                explicit_uids.append(uid)
+                if not label and uid not in missing_label_uids:
+                    missing_label_uids.append(uid)
+                cursor = end
+            if cursor < len(seg):
+                stripped_segments.append(seg[cursor:])
+
+        explicit_at_names = {}
+        if missing_label_uids:
+            resolved_explicit = self._resolve_chatter_names(missing_label_uids)
+            for uid in missing_label_uids:
+                names = resolved_explicit.get(uid)
+                if names:
+                    explicit_at_names[uid] = names[0]
+
+        # 2. Strict @displayName auto-matching limited to known chat members & recent participants.
+        if not any("@" in seg for seg in stripped_segments):
+            return [], has_explicit, explicit_at_names
+
+        candidates = {}  # exact display name -> set of numeric uids
+
+        def add_candidate(uid, raw_name):
+            uid = identifier(uid)
+            name = _clean_chatter_name(str(raw_name or "").lstrip("@"))
+            if uid and name and "@" not in name and name.lower() not in _RESERVED_MENTION_NAMES:
+                candidates.setdefault(name, set()).add(uid)
+
+        self.remember_message_participants(chat, raw)
+        refs = [ref for ref in dict.fromkeys((origin.get("parent"), origin.get("thread"))) if ref and ref != origin.get("id")]
+        participant_ids, observed_labels = self._snapshot_chat_participants(chat)
+        if refs and len(participant_ids) <= 1 and hasattr(self.client, "api"):
+            try:
+                ref_msgs = self.raw(refs)
+            except Exception:
+                ref_msgs = {}
+            for ref_msg in (ref_msgs or {}).values():
+                if ref_msg and self.visible(ref_msg, chat):
+                    self.remember_message_participants(chat, ref_msg)
+            participant_ids, observed_labels = self._snapshot_chat_participants(chat)
+
+        if origin.get("kind") == "group":
+            for member in self._load_chat_roster(chat, limit=CHAT_ROSTER_LIMIT):
+                add_candidate(member["id"], member["name"])
+                if member.get("real_name") and member["real_name"] != member["name"]:
+                    add_candidate(member["id"], member["real_name"])
+                for pub_name in member.get("names") or ():
+                    add_candidate(member["id"], pub_name)
+        elif origin.get("kind") == "dm":
+            partner = self._dm_partner_id(chat)
+            if partner and partner not in participant_ids:
+                participant_ids.append(partner)
+
+        for uid, names in self._resolve_chatter_names(participant_ids).items():
+            for pub_name in names:
+                add_candidate(uid, pub_name)
+        for uid, labels in observed_labels.items():
+            for label in labels:
+                add_candidate(uid, label)
+
+        named_mentions = _match_context_mentions(stripped_segments, candidates, limit=MAX_AUTO_MENTIONS)
+        return named_mentions, has_explicit, explicit_at_names
 
     def command_text(self, decoded, has_images=None):
         text = self.message_text(decoded)
@@ -1570,6 +2253,7 @@ class Channel:
             result["chatName"] = chat_name
         if has_images:
             result["hasImages"] = True
+        self.remember_message_participants(chat, raw, decoded)
         return result
 
     def fetch_origin(self, chat, message):
@@ -1641,6 +2325,9 @@ class Channel:
     async def incoming(self, pushed):
         if self.archive is not None:
             self.archive.enqueue_push(pushed)
+        pushed_chat = identifier(pushed.get("chat_id"))
+        if pushed_chat:
+            self.remember_message_participants(pushed_chat, pushed.get("_raw"), pushed)
         ts = int(pushed.get("create_time") or 0)
         if ts > getattr(self, "last_seen_ts", self.started):
             self.last_seen_ts = ts
@@ -1721,7 +2408,9 @@ class Channel:
                     break
             return attached_names
 
-        collect_images(origin["id"], self.decoders.message_dict(raw), "image")
+        origin_decoded = self.decoders.message_dict(raw)
+        self.remember_message_participants(chat, raw, origin_decoded)
+        collect_images(origin["id"], origin_decoded, "image")
 
         def add(item, label, maximum=450, media_prefix=""):
             if not item or not self.visible(item, chat):
@@ -1731,6 +2420,7 @@ class Channel:
                 return
             seen.add(key)
             decoded = self.decoders.message_dict(item)
+            self.remember_message_participants(chat, item, decoded)
             attached_names = collect_images(key, decoded, media_prefix) if media_prefix else []
             text = self.message_text(decoded)[:maximum]
             if not text and attached_names:
@@ -1770,6 +2460,30 @@ class Channel:
                 if not thread and item.get("threadMessageType") in (2, "THREAD_REPLY_MESSAGE"):
                     continue
                 add(item, "前文")
+        if self.compose is not None:
+            roster = self._load_chat_roster(chat, limit=CHAT_ROSTER_LIMIT) if origin.get("kind") == "group" else []
+            roster_names = {m["id"]: m["name"] for m in roster}
+            missing_senders = [
+                entry["sender"] for entry in lines
+                if identifier(entry.get("sender")) and entry["sender"] not in roster_names
+            ]
+            resolved_senders = self._resolve_chatter_names(missing_senders) if missing_senders else {}
+            for entry in lines:
+                sid = identifier(entry.get("sender"))
+                if not sid:
+                    continue
+                sname = roster_names.get(sid) or (resolved_senders.get(sid) or ("",))[0]
+                if sname:
+                    entry["senderName"] = sname
+            if roster:
+                bots = [m for m in roster if m.get("is_bot")][:20]
+                users = [m for m in roster if not m.get("is_bot")][:20]
+                summary = [
+                    f"{m['name']}[BOT](id={m['id']})" if m.get("is_bot") else f"{m['name']}(id={m['id']})"
+                    for m in (bots + users)
+                ]
+                if summary:
+                    lines.append({"source": "群成员", "members": summary})
         return (json.dumps(lines, ensure_ascii=False) if lines else ""), attachments
 
     def react(self, chat, message, reaction):
@@ -1787,36 +2501,87 @@ class Channel:
             return {"status": "failed" if 400 <= status < 500 else "unknown"}
         return {"status": "ok" if count > 0 else "unknown"}
 
-    def _send_managed_text(self, chat, parent_id, root_id, thread, thread_chat, text, mentions=()):
+    def _send_managed_text(self, chat, parent_id, root_id, thread, thread_chat, text, mentions=(), *,
+                           allow_explicit_tags=False, explicit_at_names=None, fallback_plain_on_4xx=False):
         from google.protobuf.json_format import MessageToDict
         # Build via PutMessageRequest so thread replies keep parentId=message,
         # quoted replies set rootId/parentId without isReplyInThread, and plain replies omit both.
-        kwargs = {"text": text, "root_id": thread or None, "thread_chat": thread_chat}
-        if mentions:
-            kwargs["mentions"] = mentions
-        request = self.compose.message_request(chat, **kwargs)
+        lark_all = getattr(self.compose, "_lark_all", None)
+        has_mentions = bool(mentions or allow_explicit_tags)
+        if has_mentions and lark_all is not None:
+            request = self.compose.message_request(chat, text="", root_id=thread or None, thread_chat=thread_chat)
+            request.type = TYPE_TEXT
+            request.content.richText.Clear()
+            cid_fn = getattr(self.compose, "generate_request_cid", None)
+            emitted_at_ids = []
+            fill_text_rich_text(
+                request.content.richText,
+                text,
+                lark_all().entities.RichTextElement,
+                mentions=mentions,
+                id_factory=cid_fn,
+                allow_explicit_tags=allow_explicit_tags,
+                explicit_at_names=explicit_at_names,
+                out_at_ids=emitted_at_ids,
+            )
+            emitted_set = set(emitted_at_ids)
+            ordered_at_ids = [identifier(m.get("user_id")) for m in (mentions or ())] + emitted_at_ids
+            for uid in dict.fromkeys(uid for uid in ordered_at_ids if uid and uid in emitted_set):
+                request.atUserIdList.append(int(uid))
+        else:
+            fallback_text = _strip_explicit_at_tags(text, explicit_at_names) if allow_explicit_tags else text
+            kwargs = {"text": fallback_text, "root_id": thread or None, "thread_chat": thread_chat}
+            if mentions:
+                kwargs["mentions"] = mentions
+            request = self.compose.message_request(chat, **kwargs)
         if root_id:
             request.rootId = root_id
         if parent_id:
             request.parentId = parent_id
-        result = self.client.api("messages.PutMessageRequest", MessageToDict(request, preserving_proto_field_name=True))
+        try:
+            result = self.client.api("messages.PutMessageRequest", MessageToDict(request, preserving_proto_field_name=True))
+        except Exception as error:
+            status = getattr(getattr(error, "response", None), "status_code", 0)
+            if fallback_plain_on_4xx and has_mentions and 400 <= status < 500:
+                plain_text = _strip_explicit_at_tags(text, explicit_at_names) if allow_explicit_tags else text
+                return self._send_managed_text(chat, parent_id, root_id, thread, thread_chat, plain_text)
+            raise
         return ((result or {}).get("message") or {}).get("id")
 
-    def _send_managed_markdown(self, chat, parent_id, root_id, thread, thread_chat, text, blocks, mentions=()):
+    def _send_managed_markdown(self, chat, parent_id, root_id, thread, thread_chat, text, blocks, mentions=(), *,
+                               allow_explicit_tags=False, explicit_at_names=None, fallback_plain_on_4xx=False):
         from google.protobuf.json_format import MessageToDict
         lark_all = getattr(self.compose, "_lark_all", None)
         if lark_all is not None:
             request = self.compose.message_request(chat, text="", root_id=thread or None, thread_chat=thread_chat)
             request.type = TYPE_POST
             request.content.richText.Clear()
-            if not fill_markdown_rich_text(request.content.richText, blocks, lark_all().entities.RichTextElement, mentions=mentions):
-                return self._send_managed_text(chat, parent_id, root_id, thread, thread_chat, text, mentions=mentions)
-            for m in mentions or ():
-                uid = identifier(m.get("user_id"))
-                if uid:
-                    request.atUserIdList.append(int(uid))
+            emitted_at_ids = []
+            if not fill_markdown_rich_text(
+                request.content.richText,
+                blocks,
+                lark_all().entities.RichTextElement,
+                mentions=mentions,
+                allow_explicit_tags=allow_explicit_tags,
+                explicit_at_names=explicit_at_names,
+                out_at_ids=emitted_at_ids,
+            ):
+                return self._send_managed_text(
+                    chat, parent_id, root_id, thread, thread_chat, text,
+                    mentions=mentions,
+                    allow_explicit_tags=allow_explicit_tags,
+                    explicit_at_names=explicit_at_names,
+                    fallback_plain_on_4xx=fallback_plain_on_4xx,
+                )
+            emitted_set = set(emitted_at_ids)
+            ordered_at_ids = [identifier(m.get("user_id")) for m in (mentions or ())] + emitted_at_ids
+            for uid in dict.fromkeys(uid for uid in ordered_at_ids if uid and uid in emitted_set):
+                request.atUserIdList.append(int(uid))
         else:
-            kwargs = {"markdown": render_normalized_markdown(blocks), "root_id": thread or None, "thread_chat": thread_chat}
+            rendered = render_normalized_markdown(blocks)
+            if allow_explicit_tags:
+                rendered = _strip_explicit_at_tags(rendered, explicit_at_names)
+            kwargs = {"markdown": rendered, "root_id": thread or None, "thread_chat": thread_chat}
             if mentions:
                 kwargs["mentions"] = mentions
             request = self.compose.message_request(chat, **kwargs)
@@ -1829,7 +2594,13 @@ class Channel:
         except Exception as error:
             status = getattr(getattr(error, "response", None), "status_code", 0)
             if 400 <= status < 500:
-                return self._send_managed_text(chat, parent_id, root_id, thread, thread_chat, text, mentions=mentions)
+                return self._send_managed_text(
+                    chat, parent_id, root_id, thread, thread_chat, text,
+                    mentions=mentions,
+                    allow_explicit_tags=allow_explicit_tags,
+                    explicit_at_names=explicit_at_names,
+                    fallback_plain_on_4xx=fallback_plain_on_4xx,
+                )
             raise
         return ((result or {}).get("message") or {}).get("id")
 
@@ -2069,8 +2840,9 @@ class Channel:
                 self.archive.configure(req.get("archive") or {}, persist=True)
             return {"status": "ok"}
         if method == "clear_archive":
-            if self.archive is not None:
-                self.archive.clear()
+            if self.archive is None:
+                return {"status": "failed"}
+            self.archive.clear()
             return {"status": "ok"}
         if method == "chats":
             return self.list_chats(req.get("limit"))
@@ -2110,16 +2882,25 @@ class Channel:
         if ((origin["thread"] and origin["thread"] != thread)
                 or (thread and thread not in (origin["thread"], message))):
             return {"status": "failed"}
-        text, blocks, use_markdown = prepare_reply(req["text"], req.get("signature", ""))
+        text, blocks, use_markdown, body_blocks = _prepare_reply_parts(req["text"], req.get("signature", ""))
         if not text:
             return {"status": "failed"}
         no_quote = bool(req.get("noQuote")) and not thread
         root_id = "" if no_quote else (thread or identifier(raw.get("rootId")) or message)
         parent_id = "" if no_quote else message
+        explicit_mentions = _normalize_mentions(req.get("mentions"))
+        mentions = explicit_mentions
+        allow_explicit_tags = False
+        explicit_at_names = {}
+        auto_mentions = False
+        if not mentions and self.compose is not None:
+            with contextlib.suppress(Exception):
+                mentions, allow_explicit_tags, explicit_at_names = self._resolve_reply_mentions(chat, raw, origin, body_blocks)
+                auto_mentions = bool(mentions or allow_explicit_tags)
         try:
             if self.compose is None:  # Explicitly provided lark-twin environment.
-                payload = ({"kind": "markdown", "text": render_normalized_markdown(blocks)}
-                           if use_markdown else {"kind": "text", "text": text})
+                payload = ({"kind": "markdown", "text": _strip_explicit_at_tags(render_normalized_markdown(blocks))}
+                           if use_markdown else {"kind": "text", "text": _strip_explicit_at_tags(text)})
                 answer = self.client.send_message(payload, chat, root_id=root_id or None,
                                                   parent_id=parent_id or None, in_thread=bool(thread), fallback=False)
             else:
@@ -2130,9 +2911,21 @@ class Channel:
                         return {"status": "failed"}
                     thread_chat = self.decoders.is_thread_chat(info)
                 if use_markdown:
-                    answer = self._send_managed_markdown(chat, parent_id, root_id, thread, thread_chat, text, blocks)
+                    answer = self._send_managed_markdown(
+                        chat, parent_id, root_id, thread, thread_chat, text, blocks,
+                        mentions=mentions,
+                        allow_explicit_tags=allow_explicit_tags,
+                        explicit_at_names=explicit_at_names,
+                        fallback_plain_on_4xx=auto_mentions,
+                    )
                 else:
-                    answer = self._send_managed_text(chat, parent_id, root_id, thread, thread_chat, text)
+                    answer = self._send_managed_text(
+                        chat, parent_id, root_id, thread, thread_chat, text,
+                        mentions=mentions,
+                        allow_explicit_tags=allow_explicit_tags,
+                        explicit_at_names=explicit_at_names,
+                        fallback_plain_on_4xx=auto_mentions,
+                    )
         except Exception:
             return {"status": "unknown"}
         remote_id = identifier(answer)
@@ -2149,7 +2942,7 @@ def emit(**fields):
         print(json.dumps(fields, ensure_ascii=False, separators=(",", ":")), flush=True)
 
 
-def commands(channel):
+def commands(channel, on_eof=None):
     def respond(request):
         try:
             result = channel.handle(request)
@@ -2157,18 +2950,30 @@ def commands(channel):
             result = {"status": "failed"}
         emit(id=request["id"], **result)
 
-    with ThreadPoolExecutor(max_workers=4) as reads, ThreadPoolExecutor(max_workers=2) as reactions, ThreadPoolExecutor(max_workers=1) as sends:
-        for line in sys.stdin:
-            req = json.loads(line)
-            executor = {
-                "context": reads,
-                "configure_archive": reads,
-                "clear_archive": reads,
-                "chats": reads,
-                "search": reads,
-                "react": reactions,
-            }.get(req.get("method"), sends)
-            executor.submit(respond, req)
+    try:
+        with ThreadPoolExecutor(max_workers=4) as reads, ThreadPoolExecutor(max_workers=2) as reactions, ThreadPoolExecutor(max_workers=1) as sends:
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(req, dict):
+                    continue
+                executor = {
+                    "context": reads,
+                    "configure_archive": reads,
+                    "clear_archive": reads,
+                    "chats": reads,
+                    "search": reads,
+                    "react": reactions,
+                }.get(req.get("method"), sends)
+                executor.submit(respond, req)
+    finally:
+        if on_eof is not None:
+            on_eof()
 
 
 def _load_archive_module():
@@ -2184,8 +2989,13 @@ def _load_archive_module():
     return module
 
 
-async def listen(channel, region, expired):
+async def listen(channel, region, expired, on_loop_ready=None):
     ever_opened = False
+    bg_tasks = set()
+
+    if on_loop_ready is not None:
+        if not on_loop_ready(asyncio.get_running_loop(), asyncio.current_task()):
+            return
 
     def on_open():
         nonlocal ever_opened
@@ -2195,21 +3005,31 @@ async def listen(channel, region, expired):
         if ever_opened:
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(channel.catch_up_recent())
+                task = loop.create_task(channel.catch_up_recent())
+                bg_tasks.add(task)
+                task.add_done_callback(bg_tasks.discard)
             except RuntimeError:
                 pass
         ever_opened = True
 
-    while True:
-        try:
-            await channel.client.connect_websocket(channel.incoming, on_open)
-        except expired:
-            emit(event="expired")
-            return
-        except Exception:
-            pass
-        emit(event="connecting")
-        await asyncio.sleep(5)
+    try:
+        while True:
+            try:
+                await channel.client.connect_websocket(channel.incoming, on_open)
+            except expired:
+                emit(event="expired")
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            emit(event="connecting")
+            await asyncio.sleep(5)
+    finally:
+        for task in list(bg_tasks):
+            task.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
 
 
 def main():
@@ -2267,9 +3087,30 @@ def main():
         if archive is not None:
             archive.chat_name_lookup = channel.remember_chat_name
             install_reaction_push_hook(client, decoders, gateway, archive)
-        threading.Thread(target=commands, args=(channel,), daemon=True).start()
+        listen_lock = threading.Lock()
+        listen_state = {"loop": None, "task": None, "eof": False}
+
+        def register_listen(loop, task):
+            with listen_lock:
+                if listen_state["eof"]:
+                    return False
+                listen_state["loop"] = loop
+                listen_state["task"] = task
+                return True
+
+        def stop_on_stdin_eof():
+            with listen_lock:
+                listen_state["eof"] = True
+                loop = listen_state["loop"]
+                task = listen_state["task"]
+            if loop is not None and task is not None:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(task.cancel)
+
+        threading.Thread(target=commands, args=(channel, stop_on_stdin_eof), daemon=True).start()
         try:
-            asyncio.run(listen(channel, region, AuthExpired))
+            with contextlib.suppress(asyncio.CancelledError):
+                asyncio.run(listen(channel, region, AuthExpired, on_loop_ready=register_listen))
         finally:
             if archive is not None:
                 archive.close()

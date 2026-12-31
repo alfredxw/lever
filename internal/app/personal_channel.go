@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -410,10 +411,14 @@ func (a *App) ConfigurePersonal(ctx context.Context, id string, settings model.P
 	if isBuiltinLarkx(p) && config.Session != "" {
 		archiveCfg := config.effectiveArchiveSettings()
 		archiveDir := a.personalArchiveDir(id, config.Session)
-		_ = larkx.WriteArchiveConfig(archiveDir, archiveCfg)
-		if worker := a.personal[id]; worker != nil {
+		if err := larkx.WriteArchiveConfig(archiveDir, archiveCfg); err != nil {
+			slog.Warn("write personal channel archive config", "plugin", id, "error", err)
+		}
+		if worker := a.personal[id]; worker != nil && !a.closed {
+			a.wg.Add(1)
 			go func(w *personalWorker, cfg model.PersonalChannelArchiveSettings) {
-				_ = w.call(personalRequest{Method: "configure_archive", Archive: &cfg})
+				defer a.wg.Done()
+				_ = w.call(w.ctx, personalRequest{Method: "configure_archive", Archive: &cfg})
 			}(worker, archiveCfg)
 		}
 	}
@@ -457,18 +462,28 @@ func (a *App) ClearPersonalArchive(ctx context.Context, id string) error {
 	if config.Session != "" {
 		archiveDir = a.personalArchiveDir(id, config.Session)
 	}
-	isLarkx := isBuiltinLarkx(p)
-	a.mu.Unlock()
-	if !isLarkx {
+	if !isBuiltinLarkx(p) {
+		a.mu.Unlock()
 		return invalid("This channel plugin does not manage a message archive")
 	}
-	if worker != nil {
-		res := worker.call(personalRequest{Method: "clear_archive"})
-		if res.Status == "ok" {
-			return nil
+	// Serialize offline deletion with startPersonalLocked. A terminal worker
+	// can remain in the map after its supervisor has exited.
+	if worker == nil || (worker.ctx.Err() != nil && worker.currentProcess() == nil) {
+		defer a.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		return larkx.ClearArchiveFiles(archiveDir)
 	}
-	return larkx.ClearArchiveFiles(archiveDir)
+	a.mu.Unlock()
+	res := worker.call(ctx, personalRequest{Method: "clear_archive"})
+	if res.Status == "ok" {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return conflict("Could not confirm archive cleanup. Retry when the channel is connected or paused.")
 }
 
 func (a *App) PersonalAction(ctx context.Context, id, action, region string) error {
@@ -566,7 +581,9 @@ func (a *App) resumePersonalLocked(id string) {
 func (a *App) stopPersonalLocked(id string) {
 	if worker := a.personal[id]; worker != nil {
 		worker.cancel()
-		worker.terminateProcess()
+		if proc := worker.currentProcess(); proc != nil {
+			proc.Terminate()
+		}
 		delete(a.personal, id)
 	}
 }
@@ -627,6 +644,9 @@ func composePersonalPrompt(builtinLarkx bool, channelName, region, kind string, 
 			"本轮由%s%s中的 %s 指令触发。你的最终回复（最后一次工具调用之后的可见文本）会由 Lever 自动以当前用户账号直接发送到该%s，会话内成员均可直接看到。请直接输出要发送的正文，不要添加代拟引导语或收尾说明（如“可以直接按下面这样回复：”“你可以这样回复：”“需要我调整语气吗？”），不要将其包装成待复制草稿，也不要再调用发消息工具重复发送本轮回复。",
 			platform, scope, command, target,
 		)
+		if builtinLarkx {
+			base += `如需在回复中真正 @ 某人或机器人，直接按准确显示名写 @显示名（后接空格或标点）即可自动匹配本会话成员；若对象不在群内、未在上下文成员中或存在重名，可先查得数字 userId 后写 <at id="数字userId">@显示名</at> 直接 @。`
+		}
 	}
 	if custom = strings.TrimSpace(custom); custom != "" {
 		return base + "\n\n" + custom

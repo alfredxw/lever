@@ -138,7 +138,7 @@ func (a *App) LarkxChatsCLI(ctx context.Context, authHeader string, limit int) (
 	if !res.ready || res.worker == nil {
 		return nil, conflict(res.reason)
 	}
-	reply := res.worker.call(personalRequest{Method: "chats", Limit: limit})
+	reply := res.worker.call(ctx, personalRequest{Method: "chats", Limit: limit})
 	if reply.Status != "ok" {
 		msg := strings.TrimSpace(reply.Error)
 		if msg == "" {
@@ -177,7 +177,7 @@ func (a *App) LarkxSearchCLI(ctx context.Context, authHeader, query string, limi
 	if !res.ready || res.worker == nil {
 		return nil, conflict(res.reason)
 	}
-	reply := res.worker.call(personalRequest{Method: "search", Query: query, Limit: limit})
+	reply := res.worker.call(ctx, personalRequest{Method: "search", Query: query, Limit: limit})
 	if reply.Status != "ok" {
 		msg := strings.TrimSpace(reply.Error)
 		if msg == "" {
@@ -302,7 +302,7 @@ func (a *App) LarkxSendCLI(ctx context.Context, authHeader string, rawInput mode
 		signature = strings.ReplaceAll(res.config.effectiveSendSignature(), "{agent}", agentName)
 	}
 
-	reply := res.worker.call(personalRequest{
+	reply := res.worker.call(ctx, personalRequest{
 		Method:    "send",
 		Chat:      input.ChatID,
 		User:      input.UserID,

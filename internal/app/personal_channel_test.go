@@ -15,6 +15,7 @@ func TestComposePersonalPrompt(t *testing.T) {
 			"自动以当前用户账号直接发送到该群聊话题",
 			"直接输出要发送的正文",
 			"不要再调用发消息工具重复发送本轮回复",
+			`<at id="数字userId">@显示名</at>`,
 		} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("expected %q in prompt: %q", want, got)

@@ -190,6 +190,23 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(self._query("SELECT COUNT(*) FROM messages")[0][0], 0)
         self.assertEqual(self._query("SELECT COUNT(*) FROM threads")[0][0], 0)
 
+    def test_clear_failure_rolls_back_and_is_reported(self):
+        self.archive.configure({"enabled": True, "directMessages": True, "contextBefore": 0})
+        self.assertTrue(self.archive.ingest_message({
+            "id": "61", "chatId": "500", "fromId": "34", "kind": 1,
+            "body": "保留消息", "createTime": self.now,
+        }))
+        self.archive._conn.execute("""
+            CREATE TRIGGER fail_clear BEFORE DELETE ON threads
+            BEGIN SELECT RAISE(ABORT, 'simulated error'); END
+        """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.archive.clear()
+        self.assertEqual(self._query("SELECT msg_id FROM messages"), [("61",)])
+        self.assertFalse(self.archive._conn.in_transaction)
+        channel = Channel(self.client, "12", FakeDecoder, archive=None)
+        self.assertEqual(channel.handle({"method": "clear_archive"}), {"status": "failed"})
+
     def test_card_content_extraction(self):
         decoded = {
             "msg_type": 14,
@@ -753,6 +770,27 @@ class ArchiveTest(unittest.TestCase):
             self._query("SELECT my_acked_latest_other FROM threads WHERE thread_key='dm:500'")[0][0],
             1,
         )
+
+    def test_close_prevents_db_reopen_and_clear_resets_backfill_flag(self):
+        archive = MessageArchive(
+            self.tmp.name, self.client, owner="12", decoders=FakeDecoder,
+            region="feishu", clock=lambda: self.now, start_worker=False,
+        )
+        archive.configure({"enabled": True, "contextBefore": 0})
+        archive.schedule_backfill()
+        self.assertTrue(archive._backfill_scheduled)
+        archive.clear()
+        self.assertFalse(archive._backfill_scheduled)
+        # Re-scheduling backfill after clear must succeed.
+        archive.schedule_backfill()
+        self.assertTrue(archive._backfill_scheduled)
+
+        archive.close()
+        self.assertIsNone(archive._conn)
+        archive.record_sent("msg-after-close")
+        self.assertIsNone(archive._conn)
+        archive.configure({"enabled": True, "contextBefore": 0}, persist=False)
+        self.assertIsNone(archive._conn)
 
 
 if __name__ == "__main__":

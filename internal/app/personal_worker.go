@@ -39,19 +39,10 @@ type personalWorker struct {
 	process       *device.Process
 }
 
-func (worker *personalWorker) setProcess(proc *device.Process) {
+func (worker *personalWorker) currentProcess() *device.Process {
 	worker.procMu.Lock()
-	worker.process = proc
-	worker.procMu.Unlock()
-}
-
-func (worker *personalWorker) terminateProcess() {
-	worker.procMu.Lock()
-	proc := worker.process
-	worker.procMu.Unlock()
-	if proc != nil {
-		proc.Terminate()
-	}
+	defer worker.procMu.Unlock()
+	return worker.process
 }
 
 type personalCall struct {
@@ -139,14 +130,24 @@ func (a *App) startPersonalLocked(p model.Plugin, config personalConfig, login b
 			p, config = latestP, latestCfg
 		}
 		a.mu.Unlock()
+		// Cancellation and process publication must be atomic with respect
+		// to stopPersonalLocked, which may remove the archive immediately.
+		worker.procMu.Lock()
+		if err := runCtx.Err(); err != nil {
+			worker.procMu.Unlock()
+			return err
+		}
 		proc, err := a.launchPersonal(p, config, directory, action)
+		worker.process = proc
+		worker.procMu.Unlock()
 		if err != nil {
 			return err
 		}
-		worker.setProcess(proc)
 		defer func() {
 			proc.Terminate()
-			worker.setProcess(nil)
+			worker.procMu.Lock()
+			worker.process = nil
+			worker.procMu.Unlock()
 		}()
 		return a.personalProcess(runCtx, worker, proc, isLogin, markHealthy)
 	}
@@ -240,18 +241,28 @@ func (a *App) launchPersonal(p model.Plugin, config personalConfig, directory, a
 	return device.StartFrames(cmd, 512<<10)
 }
 
-func (worker *personalWorker) call(request personalRequest) personalResponse {
-	ctx, cancel := context.WithTimeout(worker.ctx, 45*time.Second)
+func (worker *personalWorker) call(ctx context.Context, request personalRequest) personalResponse {
+	if ctx == nil {
+		ctx = worker.ctx
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	if worker.ctx != nil && worker.ctx != ctx {
+		stopParent := context.AfterFunc(worker.ctx, cancel)
+		defer stopParent()
+	}
+	if callCtx.Err() != nil {
+		return personalResponse{Status: "failed"}
+	}
 	request.ID = ID()
 	call := personalCall{request, make(chan personalResponse, 1)}
 	select {
-	case <-ctx.Done():
+	case <-callCtx.Done():
 		return personalResponse{Status: "failed"}
 	case worker.requests <- call:
 	}
 	select {
-	case <-ctx.Done():
+	case <-callCtx.Done():
 		// Notify personalProcess to remove the timed-out entry from pending so
 		// long-running workers never leak slots and hit the 64-entry cap.
 		if worker.cancelReq != nil {
@@ -270,9 +281,17 @@ func (a *App) personalProcess(ctx context.Context, worker *personalWorker, proc 
 	stop := context.AfterFunc(ctx, proc.Terminate)
 	messages := make(chan personalMessage, 256)
 	genCtx, genCancel := context.WithCancel(ctx)
+	pending := map[string]chan personalResponse{}
 	var group sync.WaitGroup
 	defer func() {
 		stop()
+		for id, reply := range pending {
+			select {
+			case reply <- personalResponse{Status: "unknown"}:
+			default:
+			}
+			delete(pending, id)
+		}
 		genCancel()
 		proc.Terminate()
 		group.Wait()
@@ -293,7 +312,6 @@ func (a *App) personalProcess(ctx context.Context, worker *personalWorker, proc 
 		defer group.Done()
 		a.personalDeliveries(genCtx, worker)
 	}()
-	pending := map[string]chan personalResponse{}
 	for {
 		select {
 		case <-genCtx.Done():
@@ -302,9 +320,17 @@ func (a *App) personalProcess(ctx context.Context, worker *personalWorker, proc 
 			delete(pending, id)
 		case call := <-worker.requests:
 			if len(pending) >= 64 {
+				select {
+				case call.reply <- personalResponse{Status: "failed"}:
+				default:
+				}
 				return errors.New("channel stopped answering")
 			}
 			if err := proc.Send(call.request); err != nil {
+				select {
+				case call.reply <- personalResponse{Status: "failed"}:
+				default:
+				}
 				return err
 			}
 			pending[call.request.ID] = call.reply
@@ -464,7 +490,7 @@ func (a *App) receivePersonal(worker *personalWorker, message personalMessage) {
 	if resolved.Reaction != "" {
 		reaction := resolved.Reaction
 		a.wg.Go(func() {
-			response := worker.call(personalRequest{Method: "react", Chat: message.Chat, Message: message.ID, Reaction: reaction})
+			response := worker.call(worker.ctx, personalRequest{Method: "react", Chat: message.Chat, Message: message.ID, Reaction: reaction})
 			status := response.Status
 			if status != "ok" && status != "failed" {
 				status = "unknown"
@@ -482,7 +508,7 @@ func (a *App) receivePersonal(worker *personalWorker, message personalMessage) {
 		contextLimit := resolved.ContextLimit
 		mediaDir := filepath.Join(a.personalHome(worker.install, worker.session), "media")
 		a.wg.Go(func() {
-			response := worker.call(personalRequest{
+			response := worker.call(worker.ctx, personalRequest{
 				Method:             "context",
 				Message:            message.ID,
 				Chat:               message.Chat,
@@ -667,7 +693,7 @@ func (a *App) personalDeliveries(ctx context.Context, worker *personalWorker) {
 			slog.Error("claim personal channel delivery", "error", err)
 		}
 		if delivery.run.ID != "" {
-			a.deliverPersonal(worker, delivery)
+			a.deliverPersonal(ctx, worker, delivery)
 			continue
 		}
 		if retryWait > 0 && retryWait < 5*time.Second {
@@ -691,14 +717,23 @@ func (a *App) personalDeliveries(ctx context.Context, worker *personalWorker) {
 	}
 }
 
-func (a *App) deliverPersonal(worker *personalWorker, delivery channelDelivery) {
+func (a *App) deliverPersonal(genCtx context.Context, worker *personalWorker, delivery channelDelivery) {
 	request := personalRequest{Method: "reply", Message: delivery.messageID, Text: channelReply(delivery)}
 	var signature, replyMode string
-	err := a.Store.DB.QueryRowContext(worker.ctx, "SELECT chat,thread,signature,reply_mode FROM personal_channel_turns WHERE run_id=?", delivery.run.ID).Scan(&request.Chat, &request.Thread, &signature, &replyMode)
+	err := a.Store.ReadDB().QueryRowContext(genCtx, "SELECT chat,thread,signature,reply_mode FROM personal_channel_turns WHERE run_id=?", delivery.run.ID).Scan(&request.Chat, &request.Thread, &signature, &replyMode)
 	status, answer := "failed", ""
 	nextAttempts := delivery.attempts
 	nextRetryAt := int64(0)
-	if err == nil {
+	retry := false
+	if err != nil {
+		if genCtx.Err() != nil {
+			// No handoff was attempted. Leave the retry budget intact for reconnect.
+			status = "pending"
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			slog.Warn("load personal channel delivery", "run", delivery.run.ID, "error", err)
+			retry = true
+		}
+	} else {
 		if replyMode == string(model.PersonalChannelReplyPlain) && request.Thread == "" {
 			request.NoQuote = true
 		}
@@ -707,20 +742,21 @@ func (a *App) deliverPersonal(worker *personalWorker, delivery channelDelivery) 
 		} else if signature != "" {
 			request.Text += "\n\n—— " + signature
 		}
-		result := worker.call(request)
+		result := worker.call(genCtx, request)
 		switch {
 		case result.Status == "ok" && isValidPersonalID(worker.builtinLarkx, result.RemoteID):
 			status, answer = "sent", result.RemoteID
 		case result.Status == "failed":
-			if delay, ok := channelRetryDelay(delivery.attempts); ok {
-				status = "pending"
-				nextAttempts = delivery.attempts + 1
-				nextRetryAt = time.Now().Add(delay).UnixMilli()
-			} else {
-				status = "failed"
-			}
+			retry = true
 		default:
 			status = "unknown"
+		}
+	}
+	if retry {
+		if delay, ok := channelRetryDelay(delivery.attempts); ok {
+			status = "pending"
+			nextAttempts++
+			nextRetryAt = time.Now().Add(delay).UnixMilli()
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

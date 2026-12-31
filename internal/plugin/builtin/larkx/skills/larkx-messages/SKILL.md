@@ -85,6 +85,9 @@ lever larkx send --chat <chatId> --reply-to <messageId> [--in-thread] --mention 
 - `lever larkx send` posts as the user's personal Feishu/Lark account and automatically appends the suffix configured in **Plugins → Larkx** (`sendSignature` if set, otherwise the unified `signature`). Do not manually duplicate the suffix in `--text`.
 - In interactive non-`full_access` runs, `lever larkx send` prompts the user with an approval card showing the recipient, content preview, and suffix before sending.
 - If a turn was already triggered by a `/command` in Feishu/Lark (except `lever`-only mode), Lever delivers your final reply automatically—do not call `lever larkx send` to duplicate that reply.
+- **Mentions in `/command` auto-replies vs `lever larkx send`**:
+  - In `/command` auto-replies, write `@displayName` (followed by whitespace, punctuation, or end-of-line) to mention members/bots in the current chat automatically. If the target is not in the chat, not in the context member list, or shares a duplicate name, look up their numeric `userId` (e.g. via `lever larkx search`) and write `<at id="<userId>">@displayName</at>` directly in the reply.
+  - When calling `lever larkx send`, pass explicit `--mention <userId>:<displayName>` flags and write `@displayName` in `--text` (plain `@displayName` without `--mention` stays ordinary text).
 
 ## 6. Safety & scope
 
