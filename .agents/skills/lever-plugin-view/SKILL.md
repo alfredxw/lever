@@ -57,11 +57,12 @@ my-plugin/
 
 ### 字段约束
 
+- 每个插件最多声明 16 个视图，`title` 最多 60 字符，`permissions` 最多 16 项。
 - `surface`：`"primary"`（自动固定到左侧一级菜单，用户可拖拽排序或取消固定）或 `"workspaceTab"`（出现在 Agent 工作区工具菜单，可与 Chat 分栏并行打开）。
-- `icon`：Lucide kebab-case 名称（如 `book-open`、`sparkles`、`layout-dashboard`、`kanban`、`database`、`radar`）或包内相对 `.svg` 文件（宿主自动净化为单色 `currentColor` 线性图标，禁止 `<script>`、外链和文字节点）。
+- `icon`：Lever 内置 Lucide kebab-case 图标子集（约 59 个常用图标，如 `book-open`、`sparkles`、`layout-dashboard`、`kanban`、`database`、`radar`；未收录名称会回退为 `puzzle`）或包内相对 `.svg` 文件（≤ 32 KiB，宿主自动净化为单色 `currentColor` 线性图标，仅允许基本图形元素，禁止 `<script>`、外链和文字节点）。
 - `entry`：包内相对 `.html` / `.htm` 路径，静态资源根为 `entry` 所在目录，不能访问隐藏文件或 `lever-plugin.json`。
 - `permissions`：按最小权限声明：
-  - `storage:plugin`：插件私有 SQLite KV（`lever.storage.get/set/delete/list`）
+  - `storage:plugin`：插件私有 SQLite KV（`lever.storage.get/set/delete/list`；键 1–256 字节、值 ≤ 256 KiB、单插件最多 1000 个键）
   - `agents:read`：`lever.agents.list()`
   - `chat:read`：`lever.chat.list(agentId?)`、`lever.chat.messages(sessionId, { limit })`
   - `chat:compose`：`lever.chat.compose({ agentId, chatId?, mode?: "chat" | "topic", text })`（预填草稿，由用户确认发送）
@@ -71,7 +72,7 @@ my-plugin/
   - `ui:navigate`：`lever.ui.navigate({ target: "agent" | "chat" | "topic" | "task" | "file" | "view", ... })`
   - `events:subscribe`：`lever.on("agent.activity", fn)`
 - `connectOrigins`（可选，最多 32 项）：允许前端直连的 `http(s)://[*.]host[:port]` origin（支持前缀子域通配符如 `https://*.example.com`，不能包含路径、凭据或裸通配符）。需要绕过 CORS 或使用本机凭据/CLI 时，优先使用 `backend: action-stdio-v1`。
-- `backend.timeoutSeconds`（可选）：单次 `action-stdio-v1` 调用超时秒数，默认 60 秒，最高可设 600 秒。
+- `backend.timeoutSeconds`（可选）：单次 `action-stdio-v1` 调用超时秒数，范围 `0–600`（`0` 或省略为默认 60 秒）。
 
 ## 前端页面接入
 
@@ -83,13 +84,14 @@ my-plugin/
 ```
 
 - 宿主自动同步深浅主题（`.dark` 类与 `--background`、`--foreground`、`--border`、`--muted`、`--panel-background` 等变量）和当前语言。
-- 调用 `await window.lever.ready()` 获取 `{ theme, locale, context, permissions, hasBackend }`。
+- 调用 `await window.lever.ready()` 获取 `{ pluginId, viewId, permissions, hasBackend, theme, locale, context }`（其中 `theme` 为 `{ mode: "dark" | "light", tokens }`）；亦可随时通过 `window.lever.getHostState()` 读取当前状态。
+- 无需额外权限的内置 UI / 事件方法：`window.lever.ui.toast(message, level?)`、`window.lever.ui.setTitle(title)`、`window.lever.ui.setBadge(badge)`（Primary View 左侧导航角标）、`window.lever.ui.openExternal(url)`（仅可见状态生效并受限流保护），以及 `window.lever.on("theme" | "locale" | "context", fn)`。
 - `workspaceTab` 视图通过 `window.lever.on("context", (ctx) => ...)` 响应当前 `agentId`、`chatId`、`sessionId` 与 `scopePaths`。
 - 遵循 Lever 黑白灰阶中性配色，不要给按钮加发光外圈。
 
 ## 本机后端协议（`action-stdio-v1`）
 
-`bin/handler` 必须带可执行位（`chmod +x`）。每次前端调用 `window.lever.backend.invoke(action, params)` 时，宿主拉起进程并通过 stdin 传入单条 JSON：
+`bin/handler` 必须带可执行位（`chmod +x`）。每次前端调用 `window.lever.backend.invoke(action, params)` 时（`action` 须匹配 `^[a-z0-9][a-z0-9._-]{0,127}$`，单插件最大并发 4 路），宿主剥离控制面环境变量后拉起进程并通过 stdin 传入单条 JSON：
 
 ```json
 {
@@ -110,6 +112,6 @@ my-plugin/
 
 ## 安装与调试
 
-1. 本地安装：打开 Lever **插件 → 安装插件 → 本地目录** 选择插件目录。
+1. 本地安装：打开 Lever **插件 → 安装插件 → 插件目录** 选择插件目录。
 2. 迭代调试：修改静态页面后在左侧菜单右键点击「刷新视图」立即生效；修改 `lever-plugin.json` 后在插件详情页点击「重新读取清单」。
 3. 完整参考见仓库示例 [examples/plugins/api-studio/](../../../examples/plugins/api-studio/)。

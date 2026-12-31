@@ -1,10 +1,10 @@
 # 插件清单
 
-插件清单声明插件的能力。内置插件、本地目录和 Git 仓库安装共用安装记录和启停机制。外部插件可声明 Provider、`poll-stdio-v1` 事件源、`task-stdio-v1` 任务来源、`resource-stdio-v1` 资源来源、`forge-stdio-v1` Git 托管平台、`views` 自定义视图（左侧一级菜单或 Agent 工作区标签页），或声明一个个人消息渠道。内置插件还可以声明 Works 的任务来源和内置事件源。
+插件清单声明插件的能力。内置插件、本地目录和 Git 仓库安装共用安装记录和启停机制。外部插件可声明 Provider、`poll-stdio-v1` 事件源、`task-stdio-v1` 任务来源、`resource-stdio-v1` 资源来源、`forge-stdio-v1` Git 托管平台、`views` 自定义视图（左侧一级菜单或 Agent 工作区标签页），或声明一个消息渠道（个人渠道 `personal-stdio-v1` 或机器人渠道 `bot-stdio-v1`）。内置插件还可以声明 Works 的任务来源、内置事件源、内置资源来源与内置消息渠道。
 
 ## 包结构
 
-仓库的 `internal/plugin/builtin/` 为每个内置插件提供独立的目录和 `lever-plugin.json`。GitHub、Lark Todos、Lark Bot 和 Larkx 的适配器也在各自目录。Provider 插件通过清单引用 `internal/provider/` 的运行时驱动。内置清单和 Larkx 适配器随 Lever 编译进可执行文件。
+仓库的 `internal/plugin/builtin/` 为 14 个内置插件提供独立的目录和 `lever-plugin.json`：6 个运行时插件（`acp`、`antigravity`、`claude`、`codex`、`dsh`、`pi`）、2 个 Works 任务来源（`github`、`lark-todos`）、1 个事件源（`imap-mail`）以及 5 个消息渠道（`lark-bot`、`larkx`，以及默认停用、按需启用的 `telegram`、`slack`、`discord`）。对应适配器均在各自目录中，Provider 插件通过清单引用 `internal/provider/` 的运行时驱动；内置清单与 Larkx 适配器随 Lever 编译进可执行文件。
 
 本地安装选择包含清单的目录。Lever 保存清单快照并引用该目录，不复制或删除源文件。
 
@@ -51,10 +51,11 @@ example-agent/
 | `description` | 可选说明，最多 1000 字符 |
 | `contributes.providers` | 最多 32 个 Provider 贡献，贡献 ID 在同一插件内唯一 |
 | `contributes.taskSources` | 任务来源。内置来源包含 `id` 和 `name`；外部任务来源（最多 32 个）须从包目录安装，指定 `driver: "task-stdio-v1"`、包内相对可执行文件 `command`，可选声明 `multiInstance`（允许同一插件添加多个实例）与 `customName`（允许自定义名称）。运行时除 `LEVER_PLUGIN_DIR`、`LEVER_TASK_SOURCE_CACHE` 外，同时注入同插件共享持久化数据目录 `LEVER_PLUGIN_DATA_DIR` |
-| `contributes.channels` | 渠道使用 `id` 和 `name`。个人渠道还须指定 `driver: "personal-stdio-v1"` 和包内相对可执行文件 `command`（每个插件最多声明 1 个个人渠道，可与视图、事件源、资源源、任务源、Git 托管平台或 Provider 同包共存） |
+| `contributes.channels` | 消息渠道（每个插件最多声明 1 个，可与视图、事件源、资源源、任务源、Git 托管平台或 Provider 同包共存），使用 `id` 和 `name`。外部个人渠道指定 `driver: "personal-stdio-v1"` 与包内相对可执行文件 `command`；外部机器人渠道指定 `driver: "bot-stdio-v1"` 与包内相对可执行文件 `command`（通过 NDJSON 帧处理 `verify`/`start`/`deliver`/`edit_message`/`react`/`unreact`/`list_chats`，运行时注入 `LEVER_CHANNEL_DATA`）。均可选声明 `icon`（Lucide 图标名或包内 `.svg`）、`setupGuide`（包内相对文件，≤ 64 KiB）、`fields`（最多 16 个 `text`/`secret` 凭据字段）与 `capabilities`（如 `dm`/`group`/`threads`/`editMessage`/`reactions`/`history`/`listChats`/`contacts`/`mediaInbound`/`mediaOutbound`/`proactiveSend`/`maxMessageChars`） |
 | `contributes.eventSources` | 内置事件源使用 `id`、`name`、`fields`；外部事件源（最多 32 个）须从包目录安装，指定 `driver: "poll-stdio-v1"`、包内相对可执行文件 `command` 与最多 32 个字段（`kind` 为 `text` 或 `secret`，`secret` 不能设 `default`）。运行时除 `LEVER_PLUGIN_DIR`、`LEVER_EVENT_SOURCE_CACHE` 外，同时注入同插件共享持久化数据目录 `LEVER_PLUGIN_DATA_DIR` |
+| `contributes.resourceSources` | `@` 引用与 `lever resources` 资源来源（最多 32 个）。外部资源来源须从包目录安装，指定 `driver: "resource-stdio-v1"` 与包内相对可执行文件 `command`，可选声明 `description`（≤ 500 单行字符）、`groupLabel`（≤ 60 单行字符）与包内相对 `skill` 目录（含 `SKILL.md`）。运行时注入 `LEVER_PLUGIN_DIR`、`LEVER_PLUGIN_DATA_DIR` 与 `LEVER_PLUGIN_CACHE_DIR` |
 | `contributes.gitForges` | 自建 Git 托管平台（最多 16 个），须从包目录安装。指定 `id`、`name`、`driver: "forge-stdio-v1"`、包内相对可执行文件 `command` 与 `hosts`（1–32 个域名或前导子域通配符如 `*.example.com`，禁 scheme/路径/凭据），可选 `kind`（`gitlab` 或 `github`，默认 `gitlab`，决定 `MR !n` 或 `PR #n` 标签） |
-| `contributes.views` | 自定义视图（最多 16 个），须从包目录安装。指定 `id`、`title`、`surface`（`primary` 一级菜单或 `workspaceTab` 工作区标签页）、包内相对 HTML `entry`，可选 `icon`（Lucide 图标名或包内单色 `.svg`）、`backend`（`driver: "action-stdio-v1"`、包内相对可执行 `command` 及可选 `timeoutSeconds` 1–600 秒）、`permissions`（最多 16 项）与 `connectOrigins`（最多 32 个 `http(s)` origin，支持前缀子域通配符如 `https://*.example.com`，不含路径或凭据） |
+| `contributes.views` | 自定义视图（最多 16 个），须从包目录安装。指定 `id`、`title`（≤ 60 字符）、`surface`（`primary` 一级菜单或 `workspaceTab` 工作区标签页）、包内相对 HTML `entry`（`.html`/`.htm`），可选 `icon`（Lever 内置 Lucide 图标子集名或包内单色 `.svg` ≤ 32 KiB）、`backend`（`driver: "action-stdio-v1"`、包内相对可执行 `command` 及可选 `timeoutSeconds` 0–600 秒，0 或省略为默认 60 秒）、`permissions`（最多 16 项）与 `connectOrigins`（最多 32 个 `http(s)` origin，支持前缀子域通配符如 `https://*.example.com`，不含路径或凭据） |
 | Provider 的 `driver` | `codex`、`claude`、`pi`、`antigravity` 或 `acp` |
 | Provider 的 `command` | 可执行程序。ACP 必填；其他适配器留空时查找托管安装或本机对应 CLI |
 | Provider 的 `args` | ACP 的启动参数数组；原生适配器自行构造协议参数 |
@@ -65,7 +66,7 @@ example-agent/
 
 外部个人渠道需要包含可执行文件的本地目录或 Git 包。扫码或恢复监听时启动程序，每个安装和登录会话使用独立的私有数据目录。只安装可信的可执行程序，它与其他本地进程一样具备本机用户权限。宿主提供固定配置页、按账号/Agent 隔离的 Chat（默认单 Chat 按 Topic 分组：每个 Agent 共用 1 个渠道 Chat，每段连续飞书私聊、群主聊天或话题建为独立 Topic；也可切换为多 Chat 按飞书会话拆分，每个飞书私聊或群聊各自对应 1 个 Chat）、仅本人指令路由和持久投递记录，不加载第三方前端脚本。
 
-适配器将账号凭据写入 `LEVER_CHANNEL_HOME`，将可跨登录复用的运行环境写入 `LEVER_CHANNEL_CACHE`。退出登录会删除该会话目录，卸载会同时删除缓存。适配器首次准备依赖时可发送 `{"event":"connecting","phase":"preparing"}`，宿主会显示准备状态，并允许用户取消。
+适配器将账号凭据写入 `LEVER_CHANNEL_HOME`，将可跨登录复用的运行环境写入 `LEVER_CHANNEL_CACHE`；启用消息本地归档时宿主还会注入 `LEVER_CHANNEL_ARCHIVE`。退出登录会删除该会话目录，卸载会同时删除缓存与归档目录。适配器首次准备依赖时可发送 `{"event":"connecting","phase":"preparing"}`，宿主会显示准备状态，并允许用户取消。
 
 每条个人渠道路由可跟随 Agent Profile，或选择该渠道专用的运行时和模型。同一路由的别名共用模型。保存后受理的新指令采用当时的选择和渠道提示词，已有话题也可继续。最近受理分别显示执行结果、原消息表情和最终回发的投递状态。
 
@@ -150,11 +151,17 @@ lever automations list
 echo '{"type":"push","branch":"main"}' | lever automations emit --id '<automation-id>' --key 'commit-abc'
 ```
 
+## 外部资源来源（`resource-stdio-v1`）
+
+外部插件可在 `contributes.resourceSources` 中声明 `driver: "resource-stdio-v1"` 与包内相对可执行文件 `command`，同时为输入框 `@` 引用补全与 `lever resources` CLI 提供结构化数据源；可选声明 `skill`（包内相对目录，含 `SKILL.md`）供 Agent 自动加载使用指引。
+
+- **协议与超时**：宿主在插件目录启动 `command`（剥离控制面环境变量，注入 `LEVER_PLUGIN_DIR`、`LEVER_PLUGIN_DATA_DIR`、`LEVER_PLUGIN_CACHE_DIR`），通过 stdin 传入单条 `protocolVersion: 1` JSON（包含 `source` 与 `action: "info" | "query" | "read"`），程序向 stdout 返回单条 JSON（上限 1 MiB）。常规 `info` / `query` / `read` 超时 10 秒，`@` 输入补全超时 5 秒。
+
 ## Works 数据来源
 
 ### GitHub
 
-内置 GitHub 插件提供仓库的 Issue 和 PR。仓库订阅在 **Works → 来源** 中管理。GitHub 适配器解析仓库身份和 API 响应，Lever 调度同步、保存快照和同步进度，并管理 Agent 分派、验收和 Chat 关联。
+内置 GitHub 插件提供仓库的 Issue 和 PR。仓库订阅在 **工作（Works）→ 来源** 中管理。GitHub 适配器解析仓库身份和 API 响应，Lever 调度同步、保存快照和同步进度，并管理 Agent 分派、验收和 Chat 关联。
 
 订阅创建后立即同步。Lever 后端运行时，每五分钟继续同步。首次读取开放的 Issue 和 PR，后续跟踪更新，包括关闭、合并和重开。暂停仓库或停用插件会暂停同步并保留快照。移除仓库会在看板隐藏其未处理的条目，并保留已关联 Chat 或已标记完成的任务。重新添加同一仓库会恢复原订阅。
 
@@ -168,7 +175,7 @@ echo '{"type":"push","branch":"main"}' | lever automations emit --id '<automatio
 lark-cli auth login --scope task:task:read
 ```
 
-在 **Works → 来源 → 添加来源** 中选择 **Lark Todos**。来源名称默认为 **Lark Todos**，可在添加时修改，之后也可在来源详情的 **基本信息** 中重命名。添加后可从 Works 侧栏点开来源，直接修改同步规则。
+在 **工作（Works）→ 来源 → 添加来源** 中选择 **Lark Todos**。来源名称默认为 **Lark Todos**，可在添加时修改，之后也可在来源详情的 **基本信息** 中重命名。添加后可从 Works 侧栏点开来源，直接修改同步规则。
 
 1. 选择 **全部待办**，或选择 **指定分组** 并打开要订阅的分组。读取分组需要 `lark-cli auth login --scope task:section:read` 授权。
 2. 按需设置截止时间、标题包含词、排除词，以及是否同步重复待办。同一字段内的关键词匹配任意一个，排除词优先。
@@ -184,7 +191,7 @@ lark-cli auth login --scope task:task:read
 
 如果机器人收不到私聊，在 Lark Bot 页面打开 **开发者后台**。确认机器人能力已启用，应用已获得接收私聊和以应用身份发消息的权限，并通过长连接订阅 `im.message.receive_v1`。按租户要求提交发布。如果后台需要长连接在线，可以先在 Lever 连接，再发布事件配置。 [飞书长连接配置](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-)
 
-Lark Bot 接收绑定用户的私聊文本，沿用 Agent 的运行权限和队列。遇到审批或问题时在 Lever 处理。Chat 会显示回复的投递状态，明确失败时可以单独重试回发。Lever 后端运行时维持长连接，App Secret 保存在本机数据目录的独立凭据文件中。暂停接收允许已接收的消息继续处理。解绑会停止后续收发，并保留已有 Chat。
+Lark Bot 支持私聊及按规则开启的群聊（群白名单、按群路由、`@` 触发、话题线程与 CardKit 流式思考卡片），沿用 Agent 的运行权限和队列。遇到审批或问题时在 Lever 处理。Chat 会显示回复的投递状态，明确失败时可以单独重试回发。Lever 后端运行时维持长连接，App Secret 加密保存在本地 Vault（`<dataDir>/secrets/`，不入 SQLite）。暂停接收允许已接收的消息继续处理。解绑会停止后续收发，并保留已有 Chat。
 
 ## Larkx 个人渠道
 
@@ -208,11 +215,11 @@ Lark Bot 接收绑定用户的私聊文本，沿用 Agent 的运行权限和队�
 
 Lever 使用 ACP v1 和 `github.com/coder/acp-go-sdk`。支持 `session/resume` 或 `session/load` 时优先恢复原生会话，历史回放不重复写入新 Run。两者皆无时，新一轮显式交接 Lever 历史，不假称恢复原生会话。连接在任务完成前断开时，结果标记为 `unknown`，不自动重发输入。
 
-支持文本与思考输出、工具进度、计划、原生审批选项、模型及模式选择。图片、内嵌文件和多目录按协商能力启用；不能内嵌文件时使用标准 `resource_link`。运行时声明 HTTP MCP 时直接使用 HTTP，否则通过 ACP 的 stdio MCP 接入相同的每轮工具。Profile 指令作为本轮输入传入。目前不提供客户端文件与终端执行回调，不安装 Agent 技能目录。运行中能原生追加才提供 Steer，否则仅 Queue，详见[运行时能力表](provider-capabilities.md)。登录和工具执行由运行时管理，独立进程本身不是沙箱。
+支持文本与思考输出、工具进度、计划、原生审批选项、`Elicitation.Form`、原生 `session/fork`（按握手协商）、模型及模式选择。图片、内嵌文件和多目录按协商能力启用；不能内嵌文件时使用标准 `resource_link`。运行时声明 HTTP MCP 时直接使用 HTTP，否则通过 ACP 的 stdio MCP 接入相同的每轮工具。Profile 指令作为本轮输入传入。目前不提供客户端文件与终端执行回调；通用自定义 ACP 不注入 Agent 技能目录（但内置 `antigravity`、`dsh` 与 Trae CLI 通过 `SkillContext` 接收已启用技能目录）。运行中能原生追加才提供 Steer，否则仅 Queue，详见[运行时能力表](provider-capabilities.md)。登录和工具执行由运行时管理，独立进程本身不是沙箱。
 
 声明 `additionalDirectories` 的运行时通过会话协议接收附加工作目录。仅支持单个工作目录时在主目录启动，Lever 通过上下文或文件链接提供其余目录的路径。跨目录访问由运行时按当前权限处理。
 
-`antigravity` 支持接入本机 `agy`，沿用 CLI 已有的登录和设置。另可在 **设置 → 运行时** 创建独立 ACP 安装，使用单独的账号目录和 Google 登录。两种方式共用 ACP 适配器并按模型读取推理档位。普通模型探测不会弹出浏览器。[接入 Antigravity](../README.zh.md#接入-antigravity)
+`antigravity` 支持接入本机 `agy`，沿用 CLI 已有的登录和设置。另可在 **设置 → 运行时** 创建独立托管 ACP 安装，使用单独的账号目录并支持 `oauth-personal`、`oauth-business`、`gemini-api-key`、`agent-platform` 4 种认证方式。两种方式共用 ACP 适配器并按模型读取推理档位。普通模型探测不会弹出浏览器。详见[支持的运行时](../README.zh.md#支持的运行时)与[运行时能力表](provider-capabilities.md)。
 
 ## 自定义视图（`contributes.views`）
 
@@ -245,10 +252,10 @@ Lever 使用 ACP v1 和 `github.com/coder/acp-go-sdk`。支持 `session/resume` 
 
 ### 安全隔离与 Host Bridge
 
-- **独立本地端口隔离**：Go 后端在 loopback 随机端口托管插件静态资源，与 Lever 主服务异源；主窗口 Cookie、存储与桌面原生桥不会暴露给插件。静态资源根限定在 `entry` 所在目录，拒绝访问隐藏文件与 `lever-plugin.json`，停用、卸载或重载时立即吊销会话 Token。
+- **独立本地端口隔离**：Go 后端为每个已安装插件分配独立的 loopback 随机端口托管静态资源，与 Lever 主服务及其他插件彼此异源；主窗口 Cookie、存储与桌面原生桥不会暴露给插件。静态资源根限定在 `entry` 所在目录，拒绝访问隐藏文件与 `lever-plugin.json`，停用、卸载或重载时立即吊销会话 Token。
 - **CSP 与直连域名**：默认 `connect-src 'self'`；如需前端直连特定接口，可在 `connectOrigins` 列出标准 `http(s)://[*.]host[:port]` origin（支持前缀子域通配符如 `https://*.example.com`，禁止路径、凭据和裸通配符），并在安装与更新预览页展示。iframe 默认支持文件下载与外链打开。
 - **内置样式与桥接 SDK**：页面引入 `/__lever/theme.css` 和 `/__lever/bridge.js` 后，宿主通过 `MessageChannel` 自动同步深浅主题 CSS 变量、语言与上下文，并按 `permissions` 白名单提供 `window.lever` API（`storage`、`agents`、`chat.compose` / `chat.send`、`tasks`、`notes`、`ui`、`backend.invoke`）。
-  - `window.lever.ui.setBadge(badge)`（与 `ui.setTitle` 同级，无需额外权限）：为左侧一级导航中的 Primary View 菜单项设置或清除角标。`badge` 为 `{ count?: number, tone?: "neutral" | "attention" | "danger" | "positive" } | null`；传入 `null` 或 `count <= 0` 清除角标，超过 `99` 显示 `99+`，在视图重载、切换、停用或卸载插件时自动清理。
+  - `window.lever.ui.setBadge(badge)`（与 `ui.setTitle` 同级，无需额外权限）：为左侧一级导航中的 Primary View 菜单项设置或清除角标。`badge` 为 `{ count?: number, tone?: "neutral" | "attention" | "danger" | "positive" } | null`；传入 `null` 或 `count <= 0` 清除角标，超过 `99` 显示 `99+`，在视图重载、超出最近 3 个活跃视图缓存而被卸载、插件更新/停用或卸载时自动清理。
 - **本机后端（`action-stdio-v1`）**：前端调用 `window.lever.backend.invoke(action, params)` 时，宿主在插件目录启动 `command`，剥离 Lever 自身控制面环境变量后通过 stdin 传入单条 JSON 请求并设置 `LEVER_PLUGIN_DIR`、`LEVER_PLUGIN_DATA_DIR` 和 `LEVER_PLUGIN_CACHE_DIR`；程序默认在 60 秒内（可在清单 `backend.timeoutSeconds` 放宽至最高 600 秒）向 stdout 返回 `{ "data": ... }` 或 `{ "error": { "code", "message", "status" } }`（上限 4 MiB，单插件最大并发 4 路）。同一插件内的 `views`、`resourceSources`、`taskSources`、`eventSources` 与 `gitForges` 共享同一个 `LEVER_PLUGIN_DATA_DIR`，卸载插件时统一清理。本机后端及其他本地可执行插件命令以当前操作系统用户权限运行（不套自研 OS 沙箱），仅安装你信任的插件包；详见根目录 [SECURITY.md](../SECURITY.md)。
 
 ## 自建 Git 托管平台（`contributes.gitForges` / `forge-stdio-v1`）
@@ -281,7 +288,7 @@ Lever 使用 ACP v1 和 `github.com/coder/acp-go-sdk`。支持 `session/resume` 
   - `find_open_by_branch`：入参 `{ "protocolVersion": 1, "forge": "<id>", "action": "find_open_by_branch", "host": "...", "repo": "...", "branch": "..." }` → 返回 `{ "status": <ForgeStatus | null> }`。
   - `get_status`：入参 `{ "protocolVersion": 1, "forge": "<id>", "action": "get_status", "host": "...", "repo": "...", "number": 42 }` → 返回 `{ "status": <ForgeStatus> }`。
   - `operate_check`（可选写动作，对应 `POST /api/sessions/{id}/pr/checks/operate`）：入参 `{ "protocolVersion": 1, "forge": "<id>", "action": "operate_check", "host": "...", "repo": "...", "number": 42, "checkRunId": "...", "operationId": "..." }` → 返回 `{ "ok": true, "message": "..." }`，执行后宿主自动刷新一次状态。
-- **`<ForgeStatus>` 字段**：`number`、`url`、`title`、`branch`、`baseBranch`、`headSha`、`state`（`open | draft | merged | closed`）、`mergeable`、`hasConflicts`、`mergeStatus`、`approved`、`updatedAt`、`failedLogExcerpt`、`checks`（含 `name`、`status`、`url`、`summary`、`jobId` 及可选 `operations: [{ id, label, description }]`）与 `unresolvedComments`（`id`、`author`、`path`、`line`、`body`、`url`、`commitSha`、`createdAt`）。
+- **`<ForgeStatus>` 字段**：`number`、`url`、`title`、`branch`、`baseBranch`、`headSha`、`state`（`open | draft | merged | closed`）、`mergeable`、`hasConflicts`、`mergeStatus`、`approved`、`updatedAt`、`failedLogExcerpt`、`checks`（含 `name`、`status`（`pending | running | passed | failed | neutral`）、`url`、`summary`、`jobId` 及可选最多 16 项 `operations: [{ id, label, description }]`）与 `unresolvedComments`（`id`、`author`、`path`、`line`、`body`、`url`、`commitSha`、`createdAt`、`resolved`）。
 - **错误映射**：退出码非零时，stderr（或 stdout）返回 `{ "error": { "code", "message", "status", "retryAt", "permanent" } }` 会映射为结构化 `gitforge.APIError`（支持限流退避与永久错误自动暂停巡检）。更新插件时若移除正在被 PR Watch 使用的贡献或更改其 `driver` 会阻止升级，变更 `hosts`/`command`/`kind` 时不自动静默更新而需人工预览确认。
 
 完整参考插件见 [examples/plugins/api-studio/](../examples/plugins/api-studio/)，Agent 生成模板见 [.agents/skills/lever-plugin-view/SKILL.md](../.agents/skills/lever-plugin-view/SKILL.md)。
@@ -293,7 +300,7 @@ Lever 使用 ACP v1 和 `github.com/coder/acp-go-sdk`。支持 `session/resume` 
 ### 支持的插件源格式
 
 - **Git 仓库 / 多插件仓库（零运维）**：填写任意 SSH 或 HTTPS Git 地址（例如 `git@git.example.com:team/lever-plugins.git`、`github:owner/repo`），直接复用本机 Git / SSH 凭据。仓库根目录包含 `lever-registry.json` 时按索引读取；否则自动扫描根目录及一二级子目录中的 `lever-plugin.json`，按插件子目录 Git tree 精确追踪更新。
-- **HTTPS / HTTP 静态索引**：指向返回 `schemaVersion: 1` JSON 的静态索引地址，支持可选只读 Bearer Token（仅以 `0600` 写入本机密钥文件，不在接口回显）以及可选 Ed25519 公钥（`ed25519:<base64>`）签名校验。签名索引使用 `{ "payload": "<JSON 字符串>", "signature": "ed25519:<base64>" }` 信封格式。
+- **HTTPS / HTTP 静态索引**：指向返回 `schemaVersion: 1` JSON 的静态索引地址，支持可选只读 Bearer Token（加密保存在本地 Vault `<dataDir>/secrets/`，不入 SQLite、不在接口回显）以及可选 Ed25519 公钥（`ed25519:<base64>`）签名校验。签名索引使用 `{ "payload": "<JSON 字符串>", "signature": "ed25519:<base64>" }` 信封格式。
 - **GitHub Topic 自动发现**：填写 `topic:<名称>`（默认内置 `topic:lever-plugin`），自动发现带该 Topic 且包含 `lever-plugin.json` 或 `lever-registry.json` 的公开仓库；触发匿名限流时可配置只读 Fine-grained Token 提升额度。
 
 ### 静态索引格式（`lever-registry.json` / `index.json`）
@@ -318,4 +325,4 @@ Lever 使用 ACP v1 和 `github.com/coder/acp-go-sdk`。支持 `session/resume` 
 }
 ```
 
-`@` 数据源、工具及连接器尚未定义贡献契约。后续能力在 `contributes` 中增加各自的契约和宿主处理，不改变插件安装身份与 Provider 会话归属。
+工具及连接器尚未定义独立贡献契约。后续能力在 `contributes` 中增加各自的契约和宿主处理，不改变插件安装身份与 Provider 会话归属。

@@ -28,6 +28,7 @@
   <a href="#highlights">Highlights</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#supported-runtimes">Runtimes</a> ·
+  <a href="#architecture--local-development">Architecture &amp; Dev</a> ·
   <a href="https://alfredxw.github.io/lever/">Website</a>
 </p>
 
@@ -87,7 +88,7 @@ Modern Agents understand intent well enough that most tasks are independent unit
 
 - **Project-Centered Works (Requirements, Board, Global Review & Standard `.md` Notes):** Organize shared **Projects** with integrated Requirements lists, Kanban **Boards**, **Global Review** delivery/decision audit, plan-first triage, cross-device project/note pinning & ordering, and single-track YAML Frontmatter + GFM `.md` **Notes** (natively compatible with Obsidian, VS Code, and Git, with Drawnix whiteboards and three-way offline merge). Unify manual, **GitHub Issue/PR**, **Lark Todos**, and automation items with 5-second undoable dispatch.
 - **Automations & Session Watches:** Trigger Agents on cron schedules, incoming **IMAP Mail**, custom **Webhooks**, or cross-channel session watches (`lever watch`), backed by per-automation cross-turn `MEMORY.md` and multi-turn follow-up tracking. Quiet routine patrols stay in history without spamming your Tasks pad, while failures, approvals, and actionable proposals surface automatically.
-- **Lark & Generic Bot Channels:** Invoke Agents from **Lark Bot** (CardKit streaming thought cards and group topic mapping), the **Larkx** personal channel (macOS and Linux, with batched assistant follow-ups, 4 reply modes, and local high-signal chat archiving), or custom bot channel plugins.
+- **Built-in & Custom Messaging Channels:** Invoke Agents from **Lark Bot** (CardKit streaming thought cards, DM & group topic routing), **Telegram**, **Slack**, and **Discord** bots (built-in, opt-in under **Plugins**), the **Larkx** personal channel (macOS and Linux, with batched assistant follow-ups, 4 reply modes, and local high-signal chat archiving), or custom `bot-stdio-v1` / `personal-stdio-v1` channel plugins.
 - **End-to-End Encrypted Multi-Device (`LAN` · `SSH` · `Lever Cloud` · `Self-hosted Relay`):**
   - **Zero-deployment direct access & Wake-on-SSH:** Pair **iOS**, **Android**, and extra computers directly over **LAN** (automatic LAN-hint direct upgrade + TLS 1.3 pinning), or attach Linux/macOS devboxes over **SSH** (`Settings → Remote & Devices` / `lever remote ssh add`) with automatic direct TLS upgrade, offline wake, and optional sharing to your other trusted devices.
   - **Lever Cloud & zero-install Cloud Web:** Sign in via Apple, Google, GitHub, or Email OTP over end-to-end encryption (`mtls-v1` for native apps, `web-e2ee-v2` with non-extractable IndexedDB keys for browsers) anchored by an Ed25519 endorsement chain, with **Free / Pro / Max** plans (soft-throttled fallback at Free cap so chat & terminals never drop, unmetered Pro & Max, bilateral friend referrals), APNs/FCM lock-screen push, and [Cloud Web (`app.lever.wang`)](https://app.lever.wang).
@@ -125,21 +126,9 @@ For iOS, join the TestFlight beta below. For other platforms, download the lates
 
 ### First-Run Setup
 
-1. **Connect a CLI:** Open **Settings → Runtimes** (via the bottom-left account menu or <kbd>⌘,</kbd> / <kbd>Ctrl+,</kbd>), enable a detected CLI, or click **Add connection** to sign in to another account.
+1. **Connect a CLI:** Open **Settings → Runtimes** (via the bottom-left account menu or <kbd>⌘,</kbd> / <kbd>Ctrl+,</kbd>), enable a detected CLI, or click **Add runtime** to configure another account or custom ACP runtime.
 2. **Set up an Agent:** Create a project Agent and configure its **Scope** directories, Git worktree groups, MCP servers, and permissions in **Profile**.
-3. **Work in parallel & pair devices:** Launch parallel sessions from **All Sessions**, triage cross-Agent approvals in **Lever · Pending** (<kbd>⌘.</kbd> / <kbd>Ctrl+.</kbd>), and optionally sign in to **Lever Cloud** or connect **LAN / SSH / Self-hosted Relay** devices under **Settings → Remote & Devices**.
-
-<details>
-<summary><strong>Or build from source (Web UI or other platforms)</strong></summary>
-
-Requires Go `1.27.3`, Node.js `24`, pnpm `11` (`11.15.1`), and at least one signed-in runtime CLI.
-
-- **Desktop App:** `make desktop && pnpm --dir desktop start`
-- **Web UI:** `make build && ./bin/lever` (opens a loopback-only local URL at `127.0.0.1:4778` by default)
-
-Web and Desktop share the same local data directory (`<user-config-dir>/Lever`, overridable via `--data-dir` or `LEVER_DATA_DIR`).
-
-</details>
+3. **Work in parallel & pair devices:** Work continuously in each Agent's **Main Chat** and spin off parallel **Topics**, triage cross-Agent approvals and reports in the **Lever** Master Agent's floating **Tasks Pad** (<kbd>⌘.</kbd> / <kbd>Ctrl+.</kbd>), and optionally sign in to **Lever Cloud** or connect **LAN / SSH / Self-hosted Relay** devices under **Settings → Remote & Devices**.
 
 ## Supported Runtimes
 
@@ -157,16 +146,77 @@ Lever orchestrates the CLIs already installed on your machine. It reuses your ex
 See the [runtime capabilities matrix](docs/provider-capabilities.md) for per-runtime support details.
 
 > [!TIP]
-> Beyond the 6 runtimes above, Lever includes a unified **MCP Host Gateway** plus built-in plugins for **GitHub**, **Lark Todos**, **IMAP Mail**, **Lark Bot**, and the **Larkx** personal channel (macOS and Linux). Manage built-in and custom Git or local plugins under **Plugins** in the sidebar.
+> Beyond the 6 runtimes above, Lever includes a unified **MCP Host Gateway** plus built-in plugins for **GitHub**, **Lark Todos**, **IMAP Mail**, **Lark Bot**, **Larkx** personal channel (macOS and Linux), and opt-in **Telegram**, **Slack**, and **Discord** bot channels (disabled by default). Manage built-in, marketplace, Git, and local directory plugins under **Plugins** in the sidebar.
+
+## Architecture & Local Development
+
+### System Architecture & Module Responsibilities
+
+Lever runs a local-first Go Host daemon (`cmd/lever`) that owns SQLite state, encrypted local secrets, runtime subprocess orchestration, MCP gateway, terminal/file/Git services, and E2EE multi-device networking. On Desktop, the Electron shell (`desktop/`) attaches to a detached sidecar (`--desktop-attach` / `--serve-desktop`) over private local IPC so closing the window or updating does not interrupt active runs.
+
+| Path | Responsibility |
+| :--- | :--- |
+| `cmd/lever` | Main binary: local Web Host, detached Desktop sidecar (`--desktop-attach` / `--serve-desktop`), headless execution node (`lever serve`), and CLI client. |
+| `cmd/lever-relay` | Stateless zero-knowledge E2EE relay (`standalone` & `cloud` modes), optional WebRTC TURN (`POST /relay/v1/turn`), blind APNs/FCM push forwarding, and optional static Cloud Web hosting (`/srv/web`). |
+| `internal/app` | Core domain orchestration: Agents, canonical Main Chat + Topics, queues, delegations, Works/Boards, Automations, session watches, MCP Hub, browser/desktop control, and channel workers. |
+| `internal/provider` | Runtime adapters for the 5 drivers (`codex`, `claude`, `pi`, `antigravity`, `acp` including `dsh`), Steer, Pause/Resume, native Fork, and Skills context. |
+| `internal/httpapi`, `internal/eventstream`, `internal/realtime` | Loopback HTTP/WebSocket API, Centrifuge/event streaming, isolated loopback servers for plugin views & HTML previews, and local CLI relay endpoints. |
+| `internal/store`, `internal/sqlitedb`, `internal/secretstore` | Single-writer SQLite (`lever.db`) with `lever.lock` file lock, schema migrations, and envelope-encrypted local Vault (`<dataDir>/secrets/*.vault`, XChaCha20-Poly1305 + OS Keychain/DPAPI/Secret Service KEK with `0600` `master.key` fallback) plus output secret scrubbing. |
+| `internal/plugin` | Manifest loader (`lever-plugin.json`), marketplace/Git installer, stdio bridges (`poll-stdio-v1`, `task-stdio-v1`, `resource-stdio-v1`, `personal-stdio-v1`, `bot-stdio-v1`, `forge-stdio-v1`, `action-stdio-v1`), and 14 built-in plugins in `internal/plugin/builtin/`. |
+| `internal/remote`, `internal/remoteproto`, `internal/multinode`, `internal/cloudclient`, `internal/lanclient`, `internal/bonjour`, `internal/relay`, `internal/tunnelmux` | Multi-device networking: `mtls-v1` & `web-e2ee-v2`, Ed25519 endorsement chains, LAN Bonjour discovery, SSH/Wake-on-SSH hosts, remote desktop/browser streaming, port forwarding, and encrypted offline Dropbox. |
+| `internal/workspace`, `internal/terminal`, `internal/notes`, `internal/gitforge`, `internal/textgen` | Read-only Git diffs & worktrees, headless VT Terminal v3 mirror, single-track `.md` Notes with 3-way merge, PR/MR forge integration, and stateless HTTP auxiliary text models. |
+| `internal/cli`, `internal/cliops`, `internal/localipc`, `internal/host`, `internal/desktophelper` | Shared CLI commands & operator/execution-token IPC (`cli-operator.token`), Host lifecycle, and Desktop attach/tray helpers. |
+| `internal/analytics`, `internal/footprint`, `internal/localstats` | Optional release-only PostHog telemetry (disabled in source/dev builds), local-only diagnostic footprints, and usage/cost statistics. |
+| `web/` | React 19 + Vite 8 + Tailwind CSS 4 frontend with 4 build targets: Desktop/Web (`web/dist`, embedded in `cmd/lever`), Cloud Web (`--mode cloud` → `web/dist-cloud`), mobile offline Markdown note editor (`--mode mobile-note`), and Android offline terminal (`--mode mobile-terminal`). |
+| `desktop/` | Electron shell: window/tray/menu lifecycle, macOS/Windows native addons, auto-updater, built-in browser host, and remote desktop host capture. |
+| `mobile/` | Shared Go Core (`mobile/core`) compiled into native SwiftUI iOS (`mobile/ios`, `LeverCore.xcframework`) and Jetpack Compose Android (`mobile/android`, JNI `.so`). |
+| `deploy/relay/`, `site/`, `examples/plugins/` | Self-hosted Relay Docker Compose / systemd / SSH installer (`deploy/relay`), Astro public website (`site`), and official reference plugin (`examples/plugins/api-studio`). |
+
+### Local Development Startup
+
+Requires **Go `1.27.3`**, **Node.js `24`**, **pnpm `11` (`11.15.1`)**, and at least one signed-in runtime CLI. On macOS, Xcode Command Line Tools (`clang`) are required for CGO (native Bonjour) and Electron native addons.
+
+- **Web UI with hot reload (recommended for Go/Web dev):**
+  ```sh
+  # Terminal 1: Vite dev server on 127.0.0.1:5179 (proxies /api -> 127.0.0.1:4778)
+  pnpm --dir web install --frozen-lockfile && pnpm --dir web dev
+
+  # Terminal 2: Go backend in dev tag mode (skips web/dist embed, prints pairing URL)
+  make dev
+  ```
+  Open the printed `Development: http://127.0.0.1:5179/#token=...` URL.
+
+- **Desktop app with Vite hot reload:**
+  - **macOS:** `bash scripts/restart-desktop.sh` builds the Go sidecar (`-tags dev`) and Electron shell, safely checks for active runs holding `lever.lock`, and launches `web/scripts/dev-desktop.mjs` (supports `--wait`, `-f`/`--force`, and `--data-dir <path>`). To reload only the frontend without interrupting running tasks, run `bash scripts/restart-frontend.sh`.
+  - **Windows (PowerShell 7+):** `pwsh scripts/restart-desktop.ps1` (defaults to `-Port 4779` and `-DataDir .lever`; supports `-Force` and `-Wait`).
+
+- **Production-like local build:**
+  - **Desktop App:** `make desktop && pnpm --dir desktop start`
+  - **Standalone Web UI:** `make build && ./bin/lever` (loopback-only `127.0.0.1:4778` by default)
+
+- **Data directory & common dev commands:**
+  - Web and Desktop share `<user-config-dir>/Lever` by default (macOS `~/Library/Application Support/Lever`, Windows `%AppData%\Lever`, Linux `${XDG_CONFIG_HOME:-~/.config}/Lever`). Pass `--data-dir <path>` or set `LEVER_DATA_DIR=<path>` to isolate a dev instance from your daily Lever installation.
+  - Verification helpers: `make test` (privacy check, Go race tests, Larkx Python tests, Web + Cloud builds, Playwright E2E), `make privacy`, `make perf`, and `make generate` (regenerates `web/src/api/types.gen.ts` from `internal/model/tygo.yaml`).
+
+### Troubleshooting
+
+- **`pattern all:dist: no matching files found` on `go build` / `go run`:** Default builds embed `web/dist` (`web/assets.go`). Run `make web` first, or use `-tags dev` (`make dev`) during local development.
+- **Data directory already in use (`lever.lock`) or active runs blocking restart:** Another Lever server is holding `<data-dir>/lever.lock`. Start the dev instance with an isolated `--data-dir /tmp/lever-dev --listen 127.0.0.1:4779`, inspect active blockers with `./bin/lever --print-restart-blockers`, or pass `--wait` / `-f` to `scripts/restart-desktop.sh`.
+- **Port `4778` or `5179` conflict:** Override the backend port with `--listen 127.0.0.1:<port>` (Vite's dev server uses `strictPort: true` on `5179`; close any stale `pnpm --dir web dev` process if `5179` is busy).
+- **Local CLI not detected, login expired, or MCP/Vault issues:** Run `lever doctor`, `lever providers discover`, `lever providers test --id <id>`, or `lever mcp test --id <id>` (see [CLI Reference](docs/cli.md)), and check `<data-dir>/desktop.log` for sidecar/Electron errors. On headless Linux/SSH hosts where OS keyrings are unavailable, the secret vault automatically falls back to `<data-dir>/secrets/master.key` (`0600`).
+- **macOS build or Remote Desktop permission failures:** Ensure Xcode Command Line Tools are installed (`xcode-select --install`) so `clang` can link Apple Bonjour and native `.node` addons. Remote Desktop requires macOS **Screen & System Audio Recording** and **Accessibility** permissions (see [Remote Desktop Guide](docs/remote-desktop.md)).
 
 ## Documentation and License
 
-- [Security Model](SECURITY.md) — Trust boundaries, E2EE (`mtls-v1` / `web-e2ee-v2`), runtime sandboxes, and plugin isolation
-- [Runtime Capabilities (Chinese)](docs/provider-capabilities.md) — Per-runtime support for Steer, Pause/Resume, Fork, MCP, and Skills
-- [CLI Reference (Chinese)](docs/cli.md) — Operate runs, approvals, queues, sessions, notes, watches, and remote nodes from the terminal
-- [Plugin Specification (Chinese)](docs/plugins.md) — Plugin manifests (`lever-plugin.json`), runtimes, sources, channels, and sandboxed UI views
+- [Security Model](SECURITY.md) — Trust boundaries, encrypted local Vault, E2EE (`mtls-v1` / `web-e2ee-v2`), runtime sandboxes, and plugin isolation
+- [Runtime Capabilities (Chinese)](docs/provider-capabilities.md) — Per-runtime support for Steer, Pause/Resume, Fork, MCP, browser/desktop control, and Skills
+- [CLI Reference (Chinese)](docs/cli.md) — Operate runs, approvals, queues, sessions, works, automations, watches, notes, and remote nodes from the terminal
+- [Plugin Specification (Chinese)](docs/plugins.md) — Plugin manifests (`lever-plugin.json`), runtimes, sources, channels, Git forges, and sandboxed UI views ([API Studio example](examples/plugins/api-studio/README.md))
+- [Remote Desktop Guide (Chinese)](docs/remote-desktop.md) — Remote desktop viewing/control, privacy curtain, system login, and troubleshooting
 - [Mobile App Guide (Chinese)](mobile/README.md) — LAN Direct, Lever Cloud, Self-hosted Relay, and iOS / Android builds
-- [Relay Deployment Guide (Chinese)](deploy/relay/README.md) — Self-hosting the encrypted `lever-relay`, Cloud Web workbench, headless `lever-node`, and push forwarding
+- [Relay Deployment Guide (Chinese)](deploy/relay/README.md) — Self-hosting the encrypted `lever-relay`, Cloud Web workbench, headless `lever-node`, TURN, and push forwarding
+- [Performance Baseline (Chinese)](docs/performance.md) — Bundle budget, cold-switch & streaming benchmarks, and CI regression gates
+- [Product Analytics](docs/analytics.md) — Optional release-only PostHog telemetry, privacy boundaries, and model sanitization
 - [Changelog (Chinese)](CHANGELOG.md) — Release history and user-visible changes
 
 Lever is licensed under the [Apache License 2.0](LICENCE).
