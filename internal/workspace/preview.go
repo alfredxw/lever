@@ -529,6 +529,8 @@ type proxyPortAuthEntry struct {
 // Chromium network request (HTTP, HTTPS CONNECT, WebSocket, Service Worker,
 // Shared Worker, and popups) when Chromium runs with --proxy-bypass-list=<-loopback>.
 type previewLoopbackProxy struct {
+	ctx            context.Context
+	cancel         context.CancelFunc
 	listener       net.Listener
 	unregisterPort func()
 	server         *http.Server
@@ -557,7 +559,10 @@ func startPreviewLoopbackProxy(opts PreviewOptions) (*previewLoopbackProxy, erro
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
+	proxyCtx, proxyCancel := context.WithCancel(context.Background())
 	p := &previewLoopbackProxy{
+		ctx:            proxyCtx,
+		cancel:         proxyCancel,
 		listener:       l,
 		unregisterPort: device.RegisterInternalAddr(l.Addr()),
 		dialer:         dialer,
@@ -575,6 +580,7 @@ func startPreviewLoopbackProxy(opts PreviewOptions) (*previewLoopbackProxy, erro
 	}
 	p.server = &http.Server{
 		Handler:           p,
+		BaseContext:       func(net.Listener) context.Context { return proxyCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,
@@ -600,6 +606,9 @@ func (p *previewLoopbackProxy) SetDebugPort(port int) {
 func (p *previewLoopbackProxy) Close() error {
 	var err error
 	p.closeOnce.Do(func() {
+		if p.cancel != nil {
+			p.cancel()
+		}
 		if p.unregisterPort != nil {
 			p.unregisterPort()
 		}
@@ -807,6 +816,16 @@ func (p *previewLoopbackProxy) handleConnect(w http.ResponseWriter, r *http.Requ
 	}
 	defer clientConn.Close()
 	defer upConn.Close()
+	if p.ctx != nil {
+		stopClose := context.AfterFunc(p.ctx, func() {
+			_ = clientConn.Close()
+			_ = upConn.Close()
+		})
+		defer stopClose()
+		if p.ctx.Err() != nil {
+			return
+		}
+	}
 
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
@@ -832,7 +851,17 @@ func (p *previewLoopbackProxy) handleConnect(w http.ResponseWriter, r *http.Requ
 		done <- struct{}{}
 	}()
 	<-done
-	<-done
+	// Bound half-close drain so a stalled upstream/client cannot pin sockets
+	// and copy goroutines indefinitely.
+	drainTimer := time.NewTimer(5 * time.Second)
+	select {
+	case <-done:
+		drainTimer.Stop()
+	case <-drainTimer.C:
+		_ = clientConn.Close()
+		_ = upConn.Close()
+		<-done
+	}
 }
 
 type portAuthCacheEntry struct {

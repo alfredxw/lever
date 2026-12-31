@@ -165,3 +165,114 @@ func TestSyncIgnoredEnvFilesSafetyAndRemovalParity(t *testing.T) {
 		t.Fatalf("expected modified .env in unique env warning, got %v", check.UniqueIgnoredConfigs)
 	}
 }
+
+func newCleanupRepo(t *testing.T) string {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	repo := newTempRepo(t)
+	runGit(t, repo, "config", "user.name", "Test")
+	runGit(t, repo, "config", "user.email", "test@example.invalid")
+	return repo
+}
+
+func TestCleanupManagedBranchPreservesUniqueMergeResolution(t *testing.T) {
+	repo := newCleanupRepo(t)
+	git := func(args ...string) string { return runGit(t, repo, args...) }
+	git("commit", "--allow-empty", "-qm", "base")
+	base := git("rev-parse", "HEAD")
+	write := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", name)
+	}
+	write("shared")
+	git("commit", "-qm", "main patch")
+	side := git("commit-tree", "HEAD^{tree}", "-p", base, "-m", "equivalent patch")
+	copy := model.CopyCheckout{GitDir: repo, Base: base, Branch: "lever/test"}
+	git("branch", copy.Branch, side)
+	if result := cleanupManagedBranch(context.Background(), copy); result.DeletedBranch != copy.Branch {
+		t.Fatalf("equivalent patch should still be cleaned up: %+v", result)
+	}
+
+	// Both parents' changes are on main, but the merge itself adds a file.
+	other := git("commit-tree", "HEAD^{tree}", "-p", base, "-m", "another equivalent patch")
+	write("resolution")
+	merge := git("commit-tree", git("write-tree"), "-p", side, "-p", other, "-m", "merge with resolution")
+	git("branch", copy.Branch, merge)
+	if result := cleanupManagedBranch(context.Background(), copy); result.PreservedBranch != copy.Branch {
+		t.Fatalf("lost merge-only work: %+v", result)
+	}
+	if got := git("rev-parse", copy.Branch); got != merge {
+		t.Fatalf("branch moved to %s, want %s", got, merge)
+	}
+}
+
+func TestCleanupManagedBranchDistinguishesIndentation(t *testing.T) {
+	repo := newCleanupRepo(t)
+	git := func(args ...string) string { return runGit(t, repo, args...) }
+	write := func(name, text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", name)
+	}
+	const start = "def run(ok):\n    if ok:\n        prepare()\n"
+	const end = "    return 0\n"
+	// A driver that silently prefers our side must not decide branch deletion.
+	git("config", "merge.keep-target.driver", "true")
+	write(".gitattributes", "worker.py merge=keep-target\n")
+	write("worker.py", start+end)
+	git("commit", "-qm", "base")
+	base := git("rev-parse", "HEAD")
+	write("worker.py", start+"        publish()\n"+end)
+	guarded := git("commit-tree", git("write-tree"), "-p", base, "-m", "only publish when ok")
+	write("worker.py", start+"    publish()\n"+end)
+	git("commit", "-qm", "always publish")
+	equivalent := git("commit-tree", "HEAD^{tree}", "-p", base, "-m", "same patch")
+	write("README", "unrelated change\n")
+	git("commit", "-qm", "advance main")
+
+	ctx := context.Background()
+	copy := model.CopyCheckout{GitDir: git("rev-parse", "--absolute-git-dir"), Base: base, Branch: "lever/test", Source: repo}
+	git("update-ref", "refs/remotes/origin/trunk", base)
+	git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+	if got := branchCleanupTargets(ctx, copy.GitDir); !slices.Equal(got, []string{git("rev-parse", "HEAD"), base}) {
+		t.Fatalf("expected local and symbolic remote targets once each, got %v", got)
+	}
+	objects := git("count-objects", "-v")
+	git("branch", copy.Branch, equivalent)
+	t.Run("equivalent patch after main advances", func(t *testing.T) {
+		for _, key := range []string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"} {
+			t.Setenv(key, filepath.Join(repo, "nonexistent"))
+		}
+		if result := cleanupManagedBranch(ctx, copy); result.DeletedBranch != copy.Branch {
+			t.Fatalf("equivalent patch should still be cleaned up: %+v", result)
+		}
+	})
+	git("branch", copy.Branch, guarded)
+	if result := cleanupManagedBranch(ctx, copy); result.PreservedBranch != copy.Branch {
+		t.Fatalf("lost indentation-sensitive change: %+v", result)
+	}
+	if got := git("count-objects", "-v"); got != objects {
+		t.Fatalf("merge check changed source objects: before %s, after %s", objects, got)
+	}
+	copy.Path = filepath.Join(filepath.Dir(repo), "checkout")
+	git("worktree", "add", "-q", copy.Path, copy.Branch)
+	draft := filepath.Join(copy.Path, "worker.py")
+	if err := os.WriteFile(draft, []byte("uncommitted edits\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := RemoveCheckout(ctx, copy, "", false); err != ErrCheckoutDirty {
+		t.Fatalf("expected dirty worktree protection, got %v", err)
+	}
+	if data, err := os.ReadFile(draft); err != nil || string(data) != "uncommitted edits\n" {
+		t.Fatalf("lost uncommitted edits: %q, %v", data, err)
+	}
+	if got := git("rev-parse", copy.Branch); got != guarded {
+		t.Fatalf("branch moved to %s, want %s", got, guarded)
+	}
+}

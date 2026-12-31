@@ -11,18 +11,18 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/fsnotify/fsnotify"
 )
 
 const (
-	watchDebounceTrailing = 150 * time.Millisecond
-	watchDebounceMaxWait  = 500 * time.Millisecond
-	watchFloodQuiet       = time.Second
-	watchFloodPathCap     = 500
-	watchTeardownGrace    = 10 * time.Second
-	watchMaxDirsPerRoot   = 256
-	watchMaxGlobalDirs    = 1024
+	watchDebounceTrailing      = 150 * time.Millisecond
+	watchDebounceMaxWait       = 500 * time.Millisecond
+	watchFloodQuiet            = time.Second
+	watchFloodPathCap          = 500
+	watchTeardownGrace         = 10 * time.Second
+	watchMaxDirsPerRoot        = 256
+	watchMaxGlobalDirs         = 1024
+	watchMaxKqueueFilesPerRoot = 2048
+	watchMaxKqueueGlobalFiles  = 8192
 )
 
 var defaultWatchSkipDirs = map[string]bool{
@@ -85,18 +85,23 @@ type manualPathNote struct {
 // across active workspace subscribers with bounded directory caps, event
 // coalescing, flood collapse, and grace-period teardown.
 type WatchManager struct {
-	mu            sync.Mutex
-	nextSubID     uint64
-	roots         map[string]*watchedRoot
-	totalDirs     int
-	closed        bool
-	trailing      time.Duration
-	maxWait       time.Duration
-	floodQuiet    time.Duration
-	floodCap      int
-	teardownGrace time.Duration
-	maxDirsRoot   int
-	maxGlobalDirs int
+	mu             sync.Mutex
+	wg             sync.WaitGroup
+	nextSubID      uint64
+	roots          map[string]*watchedRoot
+	totalDirs      int
+	totalFiles     int
+	closed         bool
+	trailing       time.Duration
+	maxWait        time.Duration
+	floodQuiet     time.Duration
+	floodCap       int
+	teardownGrace  time.Duration
+	maxDirsRoot    int
+	maxGlobalDirs  int
+	maxFilesRoot   int
+	maxGlobalFiles int
+	newBackend     func(initialPaths []string) (osWatchBackend, error)
 }
 
 // DefaultWatcher is the process-wide workspace watcher shared across HTTP,
@@ -106,14 +111,17 @@ var DefaultWatcher = NewWatchManager()
 // NewWatchManager constructs an isolated WatchManager with default limits.
 func NewWatchManager() *WatchManager {
 	return &WatchManager{
-		roots:         make(map[string]*watchedRoot),
-		trailing:      watchDebounceTrailing,
-		maxWait:       watchDebounceMaxWait,
-		floodQuiet:    watchFloodQuiet,
-		floodCap:      watchFloodPathCap,
-		teardownGrace: watchTeardownGrace,
-		maxDirsRoot:   watchMaxDirsPerRoot,
-		maxGlobalDirs: watchMaxGlobalDirs,
+		roots:          make(map[string]*watchedRoot),
+		trailing:       watchDebounceTrailing,
+		maxWait:        watchDebounceMaxWait,
+		floodQuiet:     watchFloodQuiet,
+		floodCap:       watchFloodPathCap,
+		teardownGrace:  watchTeardownGrace,
+		maxDirsRoot:    watchMaxDirsPerRoot,
+		maxGlobalDirs:  watchMaxGlobalDirs,
+		maxFilesRoot:   watchMaxKqueueFilesPerRoot,
+		maxGlobalFiles: watchMaxKqueueGlobalFiles,
+		newBackend:     defaultNewOSWatchBackend,
 	}
 }
 
@@ -154,6 +162,7 @@ func (m *WatchManager) Subscribe(rootPath string, opts WatchOptions, emit func(W
 	if !exists {
 		wr = newWatchedRoot(m, canonical)
 		m.roots[canonical] = wr
+		m.wg.Add(1)
 	}
 	if wr.stopTimer != nil {
 		wr.stopTimer.Stop()
@@ -238,8 +247,8 @@ func (m *WatchManager) Close() {
 	m.mu.Unlock()
 	for _, wr := range roots {
 		wr.stop()
-		<-wr.done
 	}
+	m.wg.Wait()
 }
 
 // HintDir requests watching a specific browsed/opened relative directory under
@@ -333,8 +342,9 @@ type watchedRoot struct {
 	partial   bool
 
 	// Owned exclusively by run():
-	watcher      *fsnotify.Watcher
-	watchedDirs  map[string]struct{}
+	backend      osWatchBackend
+	watchedDirs  map[string]int // dir -> kqueue FD cost (0 on non-kqueue/recursive)
+	rootFiles    int
 	dirOrder     []string
 	gitDir       string
 	gitCommonDir string
@@ -352,7 +362,7 @@ func newWatchedRoot(mgr *WatchManager, canonical string) *watchedRoot {
 		mgr:          mgr,
 		canonical:    canonical,
 		subs:         make(map[uint64]*watchSub),
-		watchedDirs:  make(map[string]struct{}),
+		watchedDirs:  make(map[string]int),
 		reftableDirs: make(map[string]struct{}),
 		stopCh:       make(chan struct{}),
 		done:         make(chan struct{}),
@@ -368,30 +378,47 @@ func (wr *watchedRoot) stop() {
 }
 
 func (wr *watchedRoot) run() {
+	defer wr.mgr.wg.Done()
 	defer close(wr.done)
 	defer wr.releaseAllDirs()
 
-	w, err := fsnotify.NewWatcher()
+	gitDir, gitCommonDir := wr.resolveGitDirs()
+	initialPaths := []string{wr.canonical}
+	if gitDir != "" && gitDir != wr.canonical && !Contains(wr.canonical, gitDir) {
+		initialPaths = append(initialPaths, gitDir)
+	}
+	if gitCommonDir != "" && gitCommonDir != wr.canonical && !Contains(wr.canonical, gitCommonDir) &&
+		(gitDir == "" || (gitCommonDir != gitDir && !Contains(gitDir, gitCommonDir))) {
+		initialPaths = append(initialPaths, gitCommonDir)
+	}
+
+	newBackend := wr.mgr.newBackend
+	if newBackend == nil {
+		newBackend = defaultNewOSWatchBackend
+	}
+	backend, err := newBackend(initialPaths)
 	if err != nil {
 		wr.markDegraded(true)
 		wr.runDegradedLoop()
 		return
 	}
-	wr.watcher = w
+	wr.backend = backend
 	defer func() {
-		if wr.watcher != nil {
-			_ = wr.watcher.Close()
-			wr.watcher = nil
+		if wr.backend != nil {
+			_ = wr.backend.Close()
+			wr.backend = nil
 		}
 	}()
 
-	wr.attachGitWatches()
-	if !wr.addInitialWorkspaceDirs() {
-		wr.markDegraded(true)
-		_ = wr.watcher.Close()
-		wr.watcher = nil
-		wr.runDegradedLoop()
-		return
+	wr.registerGitDirs(gitDir, gitCommonDir)
+	if !wr.backend.Recursive() {
+		if !wr.addInitialWorkspaceDirs() {
+			wr.markDegraded(true)
+			_ = wr.backend.Close()
+			wr.backend = nil
+			wr.runDegradedLoop()
+			return
+		}
 	}
 
 	wr.mgr.mu.Lock()
@@ -536,11 +563,11 @@ func (wr *watchedRoot) run() {
 	}
 
 	for {
-		var fsEvents <-chan fsnotify.Event
+		var fsEvents <-chan osWatchEvent
 		var fsErrors <-chan error
-		if wr.watcher != nil {
-			fsEvents = wr.watcher.Events
-			fsErrors = wr.watcher.Errors
+		if wr.backend != nil {
+			fsEvents = wr.backend.Events()
+			fsErrors = wr.backend.Errors()
 		}
 		select {
 		case <-wr.stopCh:
@@ -557,19 +584,38 @@ func (wr *watchedRoot) run() {
 			}
 		case ev, ok := <-fsEvents:
 			if !ok {
-				wr.watcher = nil
+				wr.backend = nil
 				continue
 			}
-			if ev.Op == 0 || ev.Op == fsnotify.Chmod {
+			if ev.overflow {
+				if ev.path != "" {
+					cleanOverflow := filepath.Clean(ev.path)
+					_, isReftable := wr.reftableDirs[cleanOverflow]
+					if !isReftable && cleanOverflow != wr.gitDir && cleanOverflow != wr.gitCommonDir {
+						if relOS, err := filepath.Rel(wr.canonical, cleanOverflow); err == nil && filepath.IsLocal(relOS) {
+							rel := filepath.ToSlash(relOS)
+							if rel != "." && rel != ".git" && shouldIgnoreWatchRelPath(rel) {
+								continue
+							}
+						}
+					}
+				}
+				pendingOverflow = true
+				pendingGitStatus = true
+				pendingGitRefs = true
+				scheduleFlush()
 				continue
 			}
-			evPath := filepath.Clean(ev.Name)
+			if !ev.create && !ev.write && !ev.remove && !ev.rename {
+				continue
+			}
+			evPath := filepath.Clean(ev.path)
 			parentDir := filepath.Dir(evPath)
 			baseName := filepath.Base(evPath)
 
 			// 1. Targeted .git metadata watching (zero recursion into .git/objects).
 			if _, isReftable := wr.reftableDirs[parentDir]; isReftable {
-				if baseName == "tables.list" && !ev.Op.Has(fsnotify.Remove) {
+				if baseName == "tables.list" && !ev.remove {
 					pendingGitRefs = true
 					pendingGitStatus = true
 					scheduleFlush()
@@ -584,7 +630,7 @@ func (wr *watchedRoot) run() {
 					scheduleFlush()
 				case "HEAD.lock":
 					// Only react on lock removal (e.g. git reset --soft) to avoid firing while lock is held.
-					if ev.Op.Has(fsnotify.Remove) {
+					if ev.remove {
 						pendingGitRefs = true
 						pendingGitStatus = true
 						scheduleFlush()
@@ -603,7 +649,7 @@ func (wr *watchedRoot) run() {
 			}
 			rel := filepath.ToSlash(relOS)
 			if rel == ".git" {
-				if ev.Op.Has(fsnotify.Create) && wr.gitDir == "" {
+				if ev.create && wr.gitDir == "" {
 					wr.attachGitWatches()
 					pendingGitRefs = true
 					pendingGitStatus = true
@@ -615,35 +661,37 @@ func (wr *watchedRoot) run() {
 				continue
 			}
 
-			if ev.Op.Has(fsnotify.Create) {
-				if info, lerr := os.Lstat(evPath); lerr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 && !isCloudOnlyInfo(info) {
-					if !wr.addWorkspaceDir(evPath) {
-						wr.markPartial()
-						pendingDegraded = true
+			if wr.backend != nil && !wr.backend.Recursive() {
+				if ev.create {
+					if info, lerr := os.Lstat(evPath); lerr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 && !isCloudOnlyInfo(info) {
+						if !wr.addWorkspaceDir(evPath) {
+							wr.markPartial()
+							pendingDegraded = true
+						}
 					}
+				} else if ev.remove || ev.rename {
+					wr.removeWorkspaceDir(evPath)
 				}
-			} else if ev.Op.Has(fsnotify.Remove) || ev.Op.Has(fsnotify.Rename) {
-				wr.removeWorkspaceDir(evPath)
 			}
 
-			isRemoved := ev.Op.Has(fsnotify.Remove) || ev.Op.Has(fsnotify.Rename)
-			if ev.Op.Has(fsnotify.Create) || ev.Op.Has(fsnotify.Write) {
+			isRemoved := ev.remove || ev.rename
+			if ev.create || ev.write {
 				isRemoved = false
 			}
 			recordRel(rel, isRemoved)
 
 		case _, ok := <-fsErrors:
 			if !ok {
-				wr.watcher = nil
+				wr.backend = nil
 				continue
 			}
 			// Do not enter a retry storm on OS watch failure / queue overflow:
 			// emit one degraded+overflow signal, close the broken OS watcher,
 			// and keep serving explicit NotifyPath hints cleanly.
 			wr.markDegraded(false)
-			if wr.watcher != nil {
-				_ = wr.watcher.Close()
-				wr.watcher = nil
+			if wr.backend != nil {
+				_ = wr.backend.Close()
+				wr.backend = nil
 			}
 			wr.releaseAllDirs()
 			pendingOverflow = true
@@ -772,35 +820,28 @@ func filterEventForSubscriber(base WorkspaceChangeEvent, sub *watchSub) (Workspa
 	return ev, true
 }
 
-func (wr *watchedRoot) attachGitWatches() {
-	if wr.watcher == nil {
-		return
-	}
+func (wr *watchedRoot) resolveGitDirs() (string, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	headOut, err := gitReadOnly(ctx, wr.canonical, "rev-parse", "--path-format=absolute", "--git-path", "HEAD")
 	if err != nil {
-		return
+		return "", ""
 	}
 	headPath := strings.TrimSpace(string(headOut))
 	if headPath == "" {
-		return
+		return "", ""
 	}
 	gitDir := filepath.Clean(filepath.Dir(headPath))
 	if resolved, rerr := filepath.EvalSymlinks(gitDir); rerr == nil {
 		gitDir = filepath.Clean(resolved)
 	}
-	if err := wr.watcher.Add(gitDir); err == nil {
-		wr.gitDir = gitDir
-		wr.tryWatchReftable(gitDir)
-	}
 	commonOut, err := gitReadOnly(ctx, wr.canonical, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
-		return
+		return gitDir, ""
 	}
 	commonDir := strings.TrimSpace(string(commonOut))
 	if commonDir == "" {
-		return
+		return gitDir, ""
 	}
 	if !filepath.IsAbs(commonDir) {
 		commonDir = filepath.Join(wr.canonical, commonDir)
@@ -809,8 +850,32 @@ func (wr *watchedRoot) attachGitWatches() {
 	if resolved, rerr := filepath.EvalSymlinks(commonDir); rerr == nil {
 		commonDir = filepath.Clean(resolved)
 	}
-	if commonDir != wr.gitDir {
-		if err := wr.watcher.Add(commonDir); err == nil {
+	if commonDir == gitDir {
+		commonDir = ""
+	}
+	return gitDir, commonDir
+}
+
+func (wr *watchedRoot) attachGitWatches() {
+	if wr.backend == nil {
+		return
+	}
+	gitDir, commonDir := wr.resolveGitDirs()
+	wr.registerGitDirs(gitDir, commonDir)
+}
+
+func (wr *watchedRoot) registerGitDirs(gitDir, commonDir string) {
+	if wr.backend == nil {
+		return
+	}
+	if gitDir != "" {
+		if err := wr.backend.AddPath(gitDir); err == nil {
+			wr.gitDir = gitDir
+			wr.tryWatchReftable(gitDir)
+		}
+	}
+	if commonDir != "" && commonDir != wr.gitDir {
+		if err := wr.backend.AddPath(commonDir); err == nil {
 			wr.gitCommonDir = commonDir
 			wr.tryWatchReftable(commonDir)
 		}
@@ -818,17 +883,39 @@ func (wr *watchedRoot) attachGitWatches() {
 }
 
 func (wr *watchedRoot) tryWatchReftable(base string) {
-	if wr.watcher == nil || base == "" {
+	if wr.backend == nil || base == "" {
 		return
 	}
 	rt := filepath.Join(base, "reftable")
+	if wr.backend.Recursive() {
+		// Recursive backends already cover reftable if created now or later.
+		wr.reftableDirs[rt] = struct{}{}
+		return
+	}
 	info, err := os.Stat(rt)
 	if err != nil || !info.IsDir() {
 		return
 	}
-	if err := wr.watcher.Add(rt); err == nil {
+	if err := wr.backend.AddPath(rt); err == nil {
 		wr.reftableDirs[rt] = struct{}{}
 	}
+}
+
+func isKqueuePlatform() bool {
+	switch runtime.GOOS {
+	case "darwin", "freebsd", "openbsd", "netbsd", "dragonfly":
+		return true
+	default:
+		return false
+	}
+}
+
+func estimateKqueueDirFDs(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 1
+	}
+	return 1 + len(entries)
 }
 
 func (wr *watchedRoot) addInitialWorkspaceDirs() bool {
@@ -874,29 +961,45 @@ func (wr *watchedRoot) addInitialWorkspaceDirs() bool {
 }
 
 func (wr *watchedRoot) addWorkspaceDir(dir string) bool {
-	if wr.watcher == nil {
+	if wr.backend == nil || wr.backend.Recursive() {
 		return false
 	}
 	clean := filepath.Clean(dir)
 	if _, exists := wr.watchedDirs[clean]; exists {
 		return true
 	}
+	fileCost := 0
+	if isKqueuePlatform() {
+		fileCost = estimateKqueueDirFDs(clean)
+	}
 	wr.mgr.mu.Lock()
 	atCap := len(wr.watchedDirs) >= wr.mgr.maxDirsRoot || wr.mgr.totalDirs >= wr.mgr.maxGlobalDirs
+	if !atCap && fileCost > 0 {
+		if (wr.mgr.maxFilesRoot > 0 && wr.rootFiles+fileCost > wr.mgr.maxFilesRoot) ||
+			(wr.mgr.maxGlobalFiles > 0 && wr.mgr.totalFiles+fileCost > wr.mgr.maxGlobalFiles) {
+			atCap = true
+		}
+	}
 	if !atCap {
 		wr.mgr.totalDirs++
+		wr.mgr.totalFiles += fileCost
 	}
 	wr.mgr.mu.Unlock()
 	if atCap {
 		return false
 	}
-	if err := wr.watcher.Add(clean); err != nil {
+	if err := wr.backend.AddPath(clean); err != nil {
 		wr.mgr.mu.Lock()
 		wr.mgr.totalDirs--
+		wr.mgr.totalFiles -= fileCost
+		if wr.mgr.totalFiles < 0 {
+			wr.mgr.totalFiles = 0
+		}
 		wr.mgr.mu.Unlock()
 		return false
 	}
-	wr.watchedDirs[clean] = struct{}{}
+	wr.watchedDirs[clean] = fileCost
+	wr.rootFiles += fileCost
 	if clean != wr.canonical {
 		wr.dirOrder = append(wr.dirOrder, clean)
 	}
@@ -904,7 +1007,7 @@ func (wr *watchedRoot) addWorkspaceDir(dir string) bool {
 }
 
 func (wr *watchedRoot) handleHintDir(relDir string) {
-	if wr.watcher == nil {
+	if wr.backend == nil || wr.backend.Recursive() {
 		return
 	}
 	target := filepath.Clean(filepath.Join(wr.canonical, filepath.FromSlash(relDir)))
@@ -931,32 +1034,47 @@ func (wr *watchedRoot) handleHintDir(relDir string) {
 
 func (wr *watchedRoot) removeWorkspaceDir(dir string) {
 	clean := filepath.Clean(dir)
-	if _, exists := wr.watchedDirs[clean]; !exists {
+	fileCost, exists := wr.watchedDirs[clean]
+	if !exists {
 		return
 	}
-	if wr.watcher != nil {
-		_ = wr.watcher.Remove(clean)
+	if wr.backend != nil {
+		_ = wr.backend.RemovePath(clean)
 	}
 	delete(wr.watchedDirs, clean)
+	wr.rootFiles -= fileCost
+	if wr.rootFiles < 0 {
+		wr.rootFiles = 0
+	}
 	wr.dirOrder = slices.DeleteFunc(wr.dirOrder, func(item string) bool { return item == clean })
 	wr.mgr.mu.Lock()
 	if wr.mgr.totalDirs > 0 {
 		wr.mgr.totalDirs--
+	}
+	wr.mgr.totalFiles -= fileCost
+	if wr.mgr.totalFiles < 0 {
+		wr.mgr.totalFiles = 0
 	}
 	wr.mgr.mu.Unlock()
 }
 
 func (wr *watchedRoot) releaseAllDirs() {
 	n := len(wr.watchedDirs)
-	if n == 0 {
+	files := wr.rootFiles
+	if n == 0 && files == 0 {
 		return
 	}
 	clear(wr.watchedDirs)
+	wr.rootFiles = 0
 	wr.dirOrder = nil
 	wr.mgr.mu.Lock()
 	wr.mgr.totalDirs -= n
 	if wr.mgr.totalDirs < 0 {
 		wr.mgr.totalDirs = 0
+	}
+	wr.mgr.totalFiles -= files
+	if wr.mgr.totalFiles < 0 {
+		wr.mgr.totalFiles = 0
 	}
 	wr.mgr.mu.Unlock()
 }

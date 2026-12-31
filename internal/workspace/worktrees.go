@@ -552,29 +552,51 @@ func findUniqueIgnoredEnvFiles(ctx context.Context, sourceRoot, worktreePath str
 }
 
 func branchCleanupTargets(ctx context.Context, gitDir string) []string {
-	seen := map[string]bool{}
-	var targets []string
-	addRef := func(ref string) {
-		sha, err := revision(ctx, gitDir, ref)
-		if err != nil || sha == "" || seen[sha] {
-			return
-		}
-		seen[sha] = true
-		targets = append(targets, sha)
-	}
-	addRef("HEAD")
+	refs := []string{"HEAD"}
 	if sym, err := gitReadOnly(ctx, gitDir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil {
-		addRef(strings.TrimSpace(string(sym)))
+		refs = append(refs, strings.TrimSpace(string(sym)))
 	}
-	for _, candidate := range []string{"refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"} {
-		addRef(candidate)
+	refs = append(refs, "refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master")
+	// Resolve all candidates in one process. Missing refs yield a "missing" line.
+	var input bytes.Buffer
+	for _, ref := range refs {
+		fmt.Fprintln(&input, ref+"^{commit}")
+	}
+	out, err := gitEnvInput(ctx, gitDir, []string{"GIT_OPTIONAL_LOCKS=0"}, &input,
+		"cat-file", "--batch-check=%(objectname) %(objecttype)")
+	if err != nil {
+		return nil
+	}
+	var targets []string
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if sha, ok := strings.CutSuffix(line, " commit"); ok && !slices.Contains(targets, sha) {
+			targets = append(targets, sha)
+		}
 	}
 	return targets
 }
 
+// Patch IDs ignore whitespace, including meaningful indentation. Require a clean
+// three-way merge that leaves the target tree unchanged. A temporary bare repo
+// isolates generated objects and avoids running the user's custom merge drivers.
+func mergeLeavesTargetUnchanged(ctx context.Context, target, branchHead, targetTree, objects, format string) bool {
+	dir, err := os.MkdirTemp("", "lever-merge-")
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(dir)
+	env := []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
+	if _, err := gitEnv(ctx, dir, env, "init", "--bare", "--quiet", "--template=", "--object-format="+format); err != nil {
+		return false
+	}
+	env = append(env, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+quoteGitAlternatePath(objects))
+	out, err := gitEnv(ctx, dir, env, "merge-tree", "--write-tree", target, branchHead)
+	return err == nil && strings.TrimSpace(string(out)) == targetTree
+}
+
 // branchProvenMerged reports whether branchHead has zero unmerged work relative
 // to copy.Base or any primary target ref (including identical trees and
-// patch-equivalent squash/rebase merges) without writing any objects to Git.
+// patch-equivalent squash/rebase merges) without modifying the repository.
 func branchProvenMerged(ctx context.Context, gitDir, branchHead, baseSHA string) bool {
 	if branchHead == "" {
 		return true
@@ -587,23 +609,21 @@ func branchProvenMerged(ctx context.Context, gitDir, branchHead, baseSHA string)
 		if _, err := gitReadOnly(ctx, gitDir, "merge-base", "--is-ancestor", branchHead, target); err == nil {
 			return true
 		}
-		if _, err := gitReadOnly(ctx, gitDir, "diff", "--quiet", target, branchHead); err == nil {
+		info, err := gitReadOnly(ctx, gitDir, "rev-parse", "--path-format=absolute",
+			"--git-path", "objects", "--show-object-format", target+"^{tree}", branchHead+"^{tree}")
+		parts := strings.Split(strings.TrimSuffix(string(info), "\n"), "\n")
+		if err != nil || len(parts) != 4 {
+			continue
+		}
+		objects, format, targetTree, branchTree := parts[0], parts[1], parts[2], parts[3]
+		if targetTree == branchTree {
 			return true
 		}
-		if out, err := gitReadOnly(ctx, gitDir, "cherry", target, branchHead); err == nil {
-			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			if len(lines) > 0 && lines[0] != "" {
-				allApplied := true
-				for _, line := range lines {
-					if !strings.HasPrefix(line, "- ") {
-						allApplied = false
-						break
-					}
-				}
-				if allApplied {
-					return true
-				}
-			}
+		// Unlike git cherry, include merge commits: conflict resolutions can
+		// contain unique work even when every ordinary patch was applied.
+		out, err := gitReadOnly(ctx, gitDir, "rev-list", "--right-only", "--cherry-pick", "--max-count=1", target+"..."+branchHead)
+		if err == nil && len(bytes.TrimSpace(out)) == 0 && mergeLeavesTargetUnchanged(ctx, target, branchHead, targetTree, objects, format) {
+			return true
 		}
 	}
 	return false
