@@ -94,16 +94,30 @@ data class MasterAttentionItem(
     val canControl: Boolean,
 ) {
     val isBlocker: Boolean get() = domain == MasterAttentionDomain.BLOCKER
-    val isBatchCleanable: Boolean
+    val canQuickActRow: Boolean get() = !isBlocker && isOnline && canControl
+    val isPendingDecisionAutomation: Boolean
         get() {
-            if (isBlocker || !isOnline || !canControl) return false
-            val auto = kind as? MasterAttentionKind.AutomationRunItem ?: return true
-            if (!auto.run.pendingNotificationRunId.isNullOrEmpty()) return false
+            val auto = kind as? MasterAttentionKind.AutomationRunItem ?: return false
+            if (!auto.run.pendingNotificationRunId.isNullOrEmpty()) return true
+            val hasFollowUp = (auto.run.replyCount ?: 0) > 0 ||
+                (!auto.run.latestRunId.isNullOrEmpty() && !auto.run.execution?.runId.isNullOrEmpty() && auto.run.latestRunId != auto.run.execution?.runId)
+            val status = if (hasFollowUp && !auto.run.latestStatus.isNullOrEmpty()) auto.run.latestStatus else (auto.run.latestStatus ?: auto.run.status)
+            return status == "waiting_user"
+        }
+    val isFailedAutomation: Boolean
+        get() {
+            val auto = kind as? MasterAttentionKind.AutomationRunItem ?: return false
             val hasFollowUp = (auto.run.replyCount ?: 0) > 0 ||
                 (!auto.run.latestRunId.isNullOrEmpty() && !auto.run.execution?.runId.isNullOrEmpty() && auto.run.latestRunId != auto.run.execution?.runId)
             val status = if (hasFollowUp && !auto.run.latestStatus.isNullOrEmpty()) auto.run.latestStatus else (auto.run.latestStatus ?: auto.run.status)
             val err = (if (hasFollowUp) auto.run.latestError else auto.run.error)?.trim().orEmpty()
-            return status != "waiting_user" && status != "failed" && err.isEmpty()
+            return status == "failed" || err.isNotEmpty()
+        }
+    val isBatchCleanable: Boolean
+        get() {
+            if (isBlocker || !isOnline || !canControl) return false
+            if (isPendingDecisionAutomation || isFailedAutomation) return false
+            return true
         }
     val isReportOrFailedAutomation: Boolean
         get() {
@@ -503,13 +517,13 @@ object MasterAttentionProjector {
 
                 val badge = when {
                     isFailed -> L("巡检异常", "Failed")
-                    isWaiting -> L("等待处理", "Waiting")
+                    isWaiting || hasDecision -> L("待确认", "Needs action")
                     plain && reportState == "kept" -> L("已读", "Read")
                     else -> L("自动化提案", "Proposal")
                 }
                 val tone = when {
                     isFailed -> MasterAttentionBadgeTone.DANGER
-                    isWaiting -> MasterAttentionBadgeTone.ATTENTION
+                    isWaiting || hasDecision -> MasterAttentionBadgeTone.ATTENTION
                     else -> MasterAttentionBadgeTone.INFO
                 }
 

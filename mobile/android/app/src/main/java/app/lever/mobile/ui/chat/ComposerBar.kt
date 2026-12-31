@@ -38,6 +38,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.lever.mobile.core.LeverCoreException
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
 import app.lever.mobile.store.LeverStore
@@ -62,6 +63,7 @@ private data class PendingUploadItem(
     val fileName: String,
     val isImage: Boolean,
     val isVideo: Boolean,
+    val pendingUploadId: String? = null,
     val filePath: String? = null,
     val fileSize: Long = 0L,
     val progress: Float? = null,
@@ -282,7 +284,7 @@ fun ComposerBar(
         val path = item.filePath ?: return
         uploadJobs.remove(item.id)?.cancel()
         pendingUploads = pendingUploads.map {
-            if (it.id == item.id) it.copy(progress = 0f, error = null) else it
+            if (it.id == item.id) it.copy(progress = if (item.pendingUploadId == null) 0f else 1f, error = null) else it
         }
         val job = scope.launch {
             try {
@@ -293,6 +295,7 @@ fun ComposerBar(
                     fileName = item.fileName,
                     filePath = path,
                     fileSize = item.fileSize,
+                    pendingUploadId = item.pendingUploadId,
                     onProgress = { frac ->
                         pendingUploads = pendingUploads.map {
                             if (it.id == item.id) it.copy(progress = frac) else it
@@ -307,9 +310,10 @@ fun ComposerBar(
                     persistDraftNow(nextAtts = nextAtts)
                     LeverHaptics.confirm(view)
                 }.onFailure { err ->
+                    val pendingId = (err as? LeverCoreException.PendingUpload)?.uploadId
                     val msg = err.message ?: L("上传失败", "Upload failed")
                     pendingUploads = pendingUploads.map {
-                        if (it.id == item.id) it.copy(progress = null, error = msg) else it
+                        if (it.id == item.id) it.copy(progress = null, error = msg, pendingUploadId = pendingId) else it
                     }
                     store.showBanner(msg)
                 }
@@ -1231,7 +1235,8 @@ fun ComposerBar(
                 Spacer(Modifier.width(8.dp))
 
                 val canSend = (bareSecretCommand || bareDraftCommand || bareResetMode != null || bareSideCommand || effectiveText.trim().isNotEmpty() || attachments.isNotEmpty() || references.isNotEmpty() || quotedMessage != null) && !hasActiveUpload && !resetContextBusy
-                if (!canSend && !hasActiveUpload && !sideMode && activeRun != null && onStopActiveRun != null) {
+                val hideStopForBackgroundDock = activeRun?.isBackgroundWaiting == true && activeRun.canFinishWaiting == true
+                if (!canSend && !hasActiveUpload && !sideMode && activeRun != null && !hideStopForBackgroundDock && onStopActiveRun != null) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier

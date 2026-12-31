@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 sealed class LeverCoreException(message: String) : Exception(message) {
+    class PendingUpload(val uploadId: String, message: String) : LeverCoreException(message)
     class Http(val status: Int, message: String) : LeverCoreException(message)
     class ConnectionLost(message: String) : LeverCoreException(message)
     class Message(message: String) : LeverCoreException(message)
@@ -75,6 +76,7 @@ data class CoreEnvelope(
     val error: String? = null,
     val status: Int? = null,
     val connectionLost: Boolean = false,
+    val pendingUploadId: String? = null,
 )
 
 @Serializable
@@ -329,6 +331,7 @@ object LeverBridge {
     }
 
     suspend fun uploadAttachmentFile(
+        pendingUploadId: String?,
         transferId: String,
         deviceId: String,
         chatId: String,
@@ -339,6 +342,7 @@ object LeverBridge {
         "POST",
         "/native/attachments/upload",
         NativeUploadRequest(
+            pendingUploadId = pendingUploadId,
             transferId = transferId,
             deviceId = deviceId,
             chatId = chatId,
@@ -435,6 +439,7 @@ object LeverBridge {
 
     fun envelopeError(env: CoreEnvelope): LeverCoreException {
         val msg = env.error?.takeIf { it.isNotBlank() } ?: L("请求失败", "Request failed")
+        env.pendingUploadId?.let { return LeverCoreException.PendingUpload(it, msg) }
         return if (env.status != null && env.status > 0) {
             LeverCoreException.Http(env.status, msg)
         } else if (env.connectionLost) {

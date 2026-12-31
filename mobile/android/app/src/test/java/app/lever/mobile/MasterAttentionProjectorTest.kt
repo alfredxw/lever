@@ -424,5 +424,21 @@ class MasterAttentionProjectorTest {
         )
         assertEquals(setOf("auto:dev:kept", "auto:dev:new", "auto:dev:decision", "auto:dev:error"),
             snapshot.pending.map { it.id }.toSet())
+
+        val decisionItem = snapshot.pending.first { it.id == "auto:dev:decision" }
+        assertFalse(decisionItem.isBatchCleanable)
+        assertTrue(decisionItem.canQuickActRow)
+        assertTrue(decisionItem.isPendingDecisionAutomation)
+        assertEquals(app.lever.mobile.model.MasterAttentionBadgeTone.ATTENTION, decisionItem.badgeTone)
+
+        val errorItem = snapshot.pending.first { it.id == "auto:dev:error" }
+        assertFalse(errorItem.isBatchCleanable)
+        assertTrue(errorItem.canQuickActRow)
+        assertTrue(errorItem.isFailedAutomation)
+
+        val plainItem = snapshot.pending.first { it.id == "auto:dev:new" }
+        assertTrue(plainItem.isBatchCleanable)
+        assertTrue(plainItem.canQuickActRow)
+        assertFalse(plainItem.isPendingDecisionAutomation)
     }
 }

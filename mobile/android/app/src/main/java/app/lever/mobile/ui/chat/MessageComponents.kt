@@ -771,6 +771,10 @@ fun RunTurnView(
                 }
             }
 
+            if (!isActive && !run.backgroundOutcome.isNullOrBlank()) {
+                BackgroundOutcomeNotice(outcome = run.backgroundOutcome)
+            }
+
             if (run.status == "failed" && !run.autoRetryAt.isNullOrBlank() && onCancelAutoRetry != null) {
                 AutoRetryNoticeBar(
                     run = run,
@@ -1024,9 +1028,11 @@ fun RunTurnView(
                                     store.sendRunAction("pause", device.id, run.chatId, run.isPrivate, run.id)
                                 }
                             }
-                            SmallActionPill(L("停止", "Stop"), colors.unreadRed, colors.unreadRedSoft) {
-                                LeverHaptics.reject(view)
-                                store.sendRunAction("stop", device.id, run.chatId, run.isPrivate, run.id)
+                            if (!(run.isBackgroundWaiting && run.canFinishWaiting == true)) {
+                                SmallActionPill(L("停止", "Stop"), colors.unreadRed, colors.unreadRedSoft) {
+                                    LeverHaptics.reject(view)
+                                    store.sendRunAction("stop", device.id, run.chatId, run.isPrivate, run.id)
+                                }
                             }
                         }
                     } else if (run.status == "paused" || run.status == "interrupted") {
@@ -1070,19 +1076,27 @@ private fun RunStatusHeader(run: ArchiveRecord, isActive: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        val statusColor = when (run.status) {
-            "waiting_user" -> colors.approvalAmber
-            "starting", "running" -> colors.runningEmerald
-            "failed" -> colors.unreadRed
+        val isBgWaiting = run.isBackgroundWaiting
+        val hasQuietBg = run.hasQuietBackgroundTask
+        val statusColor = when {
+            isBgWaiting && hasQuietBg -> colors.approvalAmber
+            isBgWaiting -> colors.runningEmerald
+            run.status == "waiting_user" -> colors.approvalAmber
+            run.status == "starting" || run.status == "running" -> colors.runningEmerald
+            run.status == "failed" -> colors.unreadRed
             else -> colors.inkTertiary
         }
         if (isActive || run.status == "failed" || run.status == "paused") {
             Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(statusColor))
             Text(
-                text = run.modelQueuePosition?.takeIf { run.status == "running" }?.let { position ->
-                    if (position > 0) L("模型排队中 · 第 $position 位", "Model queue · Position $position")
-                    else L("模型排队中", "Waiting for model capacity")
-                } ?: runStatusLabel(run.status),
+                text = when {
+                    isBgWaiting && hasQuietBg -> L("后台等待中 · 暂无新输出", "Waiting in background · Quiet")
+                    isBgWaiting -> L("后台任务运行中", "Running in background")
+                    else -> run.modelQueuePosition?.takeIf { run.status == "running" }?.let { position ->
+                        if (position > 0) L("模型排队中 · 第 $position 位", "Model queue · Position $position")
+                        else L("模型排队中", "Waiting for model capacity")
+                    } ?: runStatusLabel(run.status)
+                },
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = statusColor,

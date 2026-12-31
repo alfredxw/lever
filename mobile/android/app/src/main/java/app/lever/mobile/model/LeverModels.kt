@@ -132,6 +132,9 @@ data class PeerNodeInfo(
     val browseRoots: List<AdminBrowseRoot>? = null,
     val delegationEnabled: Boolean? = null,
     val leverVersion: String? = null,
+    val nodeId: String? = null,
+    val name: String? = null,
+    val platform: String? = null,
 ) {
     val supportsChat: Boolean get() = minCompatibleProtocol <= 1 && protocolVersion >= 1 && "peer_v1" in features
     val supportsAgentManage: Boolean get() = supportsChat && "agent_manage_v1" in features && accessLevel == "admin"
@@ -295,6 +298,7 @@ data class AttachmentUploadRequest(
 
 @Serializable
 data class NativeUploadRequest(
+    val pendingUploadId: String?,
     val transferId: String,
     val deviceId: String,
     val chatId: String,
@@ -1476,6 +1480,29 @@ fun sortSessionEvidences(items: List<SessionEvidence>?): List<SessionEvidence> {
 
 @Immutable
 @Serializable
+data class RunBackgroundTask(
+    val id: String,
+    val kind: String = "command",
+    val title: String = "",
+    val command: String? = null,
+    val status: String = "running",
+    val startedAt: String? = null,
+    val silentSince: String? = null,
+    val redirectTarget: String? = null,
+    val outputPreview: String? = null,
+    val canStop: Boolean? = null,
+    val autoCallback: Boolean? = null,
+    val detailId: String? = null,
+) {
+    val isActive: Boolean
+        get() = status == "running" || status == "quiet"
+
+    val isQuiet: Boolean
+        get() = status == "quiet"
+}
+
+@Immutable
+@Serializable
 data class ArchiveRecord(
     val kind: String,
     val id: String,
@@ -1518,6 +1545,9 @@ data class ArchiveRecord(
     val modelQueuePosition: Int? = null,
     val canPause: Boolean? = null,
     val pauseRequested: Boolean? = null,
+    val canFinishWaiting: Boolean? = null,
+    val backgroundTasks: List<RunBackgroundTask>? = null,
+    val backgroundOutcome: String? = null,
     val allowApprovals: Boolean? = null,
     val permissionMutable: Boolean? = null,
     val operation: String? = null,
@@ -1609,6 +1639,17 @@ data class ArchiveRecord(
         get() = commandId?.takeIf { it.isNotEmpty() }?.let { "cmd:$it" } ?: id
 
     val isPrivate: Boolean get() = privateFlag == true
+
+    val activeBackgroundTasks: List<RunBackgroundTask>
+        get() = backgroundTasks.orEmpty().filter { it.isActive }
+
+    val isBackgroundWaiting: Boolean
+        get() = kind == "run" &&
+            (status == "running" || status == "starting" || status == "waiting_user") &&
+            activeBackgroundTasks.isNotEmpty()
+
+    val hasQuietBackgroundTask: Boolean
+        get() = activeBackgroundTasks.any { it.isQuiet }
 
     val canEditSentMessage: Boolean
         get() = kind == "run" &&
@@ -2257,7 +2298,21 @@ data class PeerIndex(
     val allAgentIds: List<String>? = null,
     val allChatIds: List<String>? = null,
     val allConversationIds: List<String>? = null,
+    val node: PeerNodeInfo? = null,
 ) {
+    /** Only a full, live overview can introduce an already paired host before discovery finishes. */
+    internal fun pairedDevice(id: String, fromCache: Boolean): DeviceInfo? {
+        val descriptor = node ?: return null
+        if (fromCache || incremental == true || descriptor.nodeId != id ||
+            descriptor.minCompatibleProtocol <= 0 || !descriptor.supportsChat ||
+            descriptor.accessLevel !in setOf("chat", "workspace", "admin")) return null
+        return DeviceInfo(
+            id = id, spaceId = id, name = descriptor.name ?: id,
+            platform = descriptor.platform.orEmpty(), role = "workstation", online = true,
+            draining = descriptor.draining == true, node = descriptor,
+        )
+    }
+
     @Serializable
     data class Agent(
         val id: String,
@@ -2567,6 +2622,9 @@ data class PeerHistory(
         val modelQueuePosition: Int? = null,
         val canPause: Boolean? = null,
         val pauseRequested: Boolean? = null,
+        val canFinishWaiting: Boolean? = null,
+        val backgroundTasks: List<RunBackgroundTask>? = null,
+        val backgroundOutcome: String? = null,
         val allowApprovals: Boolean? = null,
         val permissionMutable: Boolean? = null,
         val quiet: Boolean? = null,
@@ -2612,6 +2670,9 @@ data class PeerHistory(
             modelQueuePosition = modelQueuePosition,
             canPause = canPause,
             pauseRequested = pauseRequested,
+            canFinishWaiting = canFinishWaiting,
+            backgroundTasks = backgroundTasks,
+            backgroundOutcome = backgroundOutcome,
             allowApprovals = allowApprovals,
             permissionMutable = permissionMutable,
             quiet = quiet,

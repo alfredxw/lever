@@ -9,6 +9,7 @@ import app.lever.mobile.core.CoreEvent
 import app.lever.mobile.core.CoreWriteResult
 import app.lever.mobile.core.LeverBridge
 import app.lever.mobile.core.LeverCoreException
+import app.lever.mobile.core.RequestResult
 import app.lever.mobile.core.db.AppDatabase
 import app.lever.mobile.core.media.LeverImagePipeline
 import app.lever.mobile.core.push.LeverFirebaseManager
@@ -2103,6 +2104,7 @@ class LeverStore(context: Context) {
 
     private suspend fun cleanupDeviceData(deviceId: String) {
         if (deviceId.isBlank()) return
+        historyRevisions.invalidate(deviceId)
         targetedIndexSyncJobs.remove(deviceId)?.cancel()
         targetedIndexSyncDelayMs.remove(deviceId)
         val colonPrefix = "$deviceId:"
@@ -2195,7 +2197,8 @@ class LeverStore(context: Context) {
         if (usageChanged) db.saveKV("usage_overview_by_device", _state.value.usageByDevice)
     }
 
-    private suspend fun handleDeviceEpochReset(deviceId: String) {
+    private suspend fun handleDeviceEpochReset(deviceId: String): Long {
+        val historyRevision = historyRevisions.invalidate(deviceId)
         val colonPrefix = "$deviceId:"
         val pipePrefix = "$deviceId|"
         chatRecordsByKey.keys.removeAll { it.startsWith(pipePrefix) }
@@ -2229,6 +2232,7 @@ class LeverStore(context: Context) {
                 topicErrorByKey = st.topicErrorByKey.filterKeys { !it.startsWith(pipePrefix) },
             )
         }
+        return historyRevision
     }
 
     private suspend fun resetAfterUnpair(banner: String?) {
@@ -2372,6 +2376,7 @@ class LeverStore(context: Context) {
 
     private var backgroundedAtMs: Long = 0L
     private val syncCursorByDevice = ConcurrentHashMap<String, SyncCursor>()
+    private val historyRevisions = HistoryRevisions()
     private val deviceIndexSyncMutex = ConcurrentHashMap<String, Mutex>()
     private val readReconcileBackoffMs = mutableMapOf<String, Long>()
 
@@ -2622,6 +2627,10 @@ class LeverStore(context: Context) {
                 // Start the visible conversation before a slow Host can block the outbox.
                 if (cachedSpacePath != null && cachedHosts.isNotEmpty()) refreshVisibleConversation()
 
+                // Only already paired, write-free peers can start without a directory entry.
+                val discovering = _state.value.coreStatus.directPeerIds.orEmpty().toMutableSet()
+                discovering.removeAll(_state.value.devices.map { it.id }.toSet())
+                discovering.removeAll { it.isBlank() || !syncOutboxByDevice[it].isNullOrEmpty() }
                 // Order writes before their own overview, without blocking other hosts.
                 suspend fun refreshHost(deviceId: String, path: String): Boolean {
                     if (rev != workspaceRevision) return false
@@ -2629,17 +2638,15 @@ class LeverStore(context: Context) {
                         flushSyncOutbox(deviceId)
                         if (rev != workspaceRevision) return false
                     }
-                    return syncDeviceIndex(deviceId, path, forceFull = forceFullOverview)
+                    return syncDeviceIndex(deviceId, path, forceFull = forceFullOverview, discovering = discovering)
                 }
 
-                // On warm refreshes, fan out per-host index syncs in parallel with
-                // /api/me + /devices so healthy LAN hosts render immediately without
-                // blocking behind an offline host or directory probe.
+                // A paired host can respond even while the directory probes its siblings.
                 val warmSyncJobs = mutableMapOf<String, kotlinx.coroutines.Deferred<Boolean>>()
-                if (cachedSpacePath != null && cachedHosts.isNotEmpty()) {
-                    for (host in cachedHosts) {
-                        warmSyncJobs[host.id] = scope.async {
-                            val ok = refreshHost(host.id, cachedSpacePath)
+                if (cachedSpacePath != null) {
+                    for (id in cachedHosts.map { it.id } + discovering) {
+                        warmSyncJobs[id] = async {
+                            val ok = refreshHost(id, cachedSpacePath)
                             if (ok && rev == workspaceRevision) rebuildProjections()
                             ok
                         }
@@ -2684,6 +2691,7 @@ class LeverStore(context: Context) {
 
                 val fetchedDevices = fetchedDevicesRes.getOrNull()
                 if (fetchedDevices != null) {
+                    discovering.clear()
                     val oldHostIds = _state.value.hostDevices.mapTo(HashSet()) { it.id }
                     db.saveKV("devices", fetchedDevices)
                     _state.update {
@@ -2694,10 +2702,10 @@ class LeverStore(context: Context) {
                         )
                     }
                     val activeHostIds = _state.value.hostDevices.mapTo(HashSet()) { it.id }
+                    for (id in warmSyncJobs.keys - activeHostIds) warmSyncJobs.remove(id)?.cancel()
                     val removedIds = oldHostIds - activeHostIds
                     if (removedIds.isNotEmpty()) {
                         for (removedId in removedIds) {
-                            warmSyncJobs.remove(removedId)?.cancel()
                             cleanupDeviceData(removedId)
                         }
                         worksStore.pruneRemovedDevices(activeHostIds)
@@ -2710,6 +2718,10 @@ class LeverStore(context: Context) {
                         )
                     }
                 }
+                if (fetchedDevices == null && discovering.isNotEmpty()) {
+                    // Live peers can still finish if a different host stalls the directory.
+                    warmSyncJobs.values.awaitAll()
+                }
                 syncActiveChatWatch()
                 if (!warm) refreshVisibleConversation()
 
@@ -2718,7 +2730,13 @@ class LeverStore(context: Context) {
                 coroutineScope {
                     hosts.map { host ->
                         val existingWarm = if (cachedSpacePath == spacePath) warmSyncJobs[host.id] else null
-                        existingWarm ?: async {
+                        async {
+                            if (existingWarm != null) {
+                                val synced = existingWarm.await()
+                                // Only retry a speculative read after discovery confirms a new host.
+                                if (synced || !host.online || fetchedDevices == null ||
+                                    cachedHosts.any { it.id == host.id }) return@async synced
+                            }
                             val ok = refreshHost(host.id, spacePath)
                             if (ok && hosts.size > 1 && rev == workspaceRevision) rebuildProjections()
                             ok
@@ -3063,7 +3081,10 @@ class LeverStore(context: Context) {
         return false
     }
 
-    private suspend fun syncDeviceIndex(deviceId: String, spacePath: String, forceFull: Boolean = false): Boolean {
+    private suspend fun syncDeviceIndex(
+        deviceId: String, spacePath: String, forceFull: Boolean = false,
+        discovering: Set<String> = emptySet(),
+    ): Boolean {
         val revision = workspaceRevision
         val mutex = deviceIndexSyncMutex.computeIfAbsent(deviceId) { Mutex() }
         return mutex.withLock {
@@ -3072,13 +3093,30 @@ class LeverStore(context: Context) {
                 val initialRows = indexByDevice[deviceId].orEmpty()
                 val preAwaitTouch = realtimeSessionTouchSeq[deviceId] ?: 0L
                 val startingAck = lastAckedMutationIdByDevice[deviceId] ?: 0L
-                var overviewPath = "$spacePath/nodes/$deviceId/overview?progress=1"
+                val initialRequests = overviewRequestsByDevice[deviceId].orEmpty()
+                var historyRevision = historyRevisions[deviceId]
+                val overviewPath = "$spacePath/nodes/$deviceId/overview?progress=1"
                 val prevCursor = syncCursorByDevice[deviceId]
-                if (!forceFull && initialRows.isNotEmpty() && prevCursor != null && prevCursor.epoch.isNotBlank() && prevCursor.sequence > 0L) {
-                    overviewPath += "&epoch=${enc(prevCursor.epoch)}&after=${prevCursor.sequence}"
+                val requested = prevCursor?.takeIf {
+                    !forceFull && initialRows.isNotEmpty() && it.epoch.isNotBlank() && it.sequence > 0L
                 }
-                val resp = LeverBridge.requestWithSource<PeerIndex>("GET", overviewPath)
-                if (revision != workspaceRevision) return@withLock false
+                suspend fun fetchOverview(after: SyncCursor?) = LeverBridge.requestWithSource<PeerIndex>(
+                    "GET",
+                    if (after != null) {
+                        "$overviewPath&epoch=${enc(after.epoch)}&after=${after.sequence}"
+                    } else overviewPath,
+                )
+                var resp = fetchOverview(requested)
+                if (revision != workspaceRevision || historyRevision != historyRevisions[deviceId]) return@withLock false
+                var decision = resp.value.syncDecision(prevCursor, syncCursorByDevice[deviceId], requested != null, resp.fromCache)
+                if (decision == OverviewSyncDecision.VERIFY) {
+                    // A forced full fetch has no after parameter, so the host cannot signal a rewind.
+                    resp = fetchOverview(prevCursor)
+                    if (revision != workspaceRevision || historyRevision != historyRevisions[deviceId]) return@withLock false
+                    decision = resp.value.syncDecision(prevCursor, syncCursorByDevice[deviceId], true, resp.fromCache)
+                    if (decision != OverviewSyncDecision.REPLACE) return@withLock false
+                }
+                if (decision == OverviewSyncDecision.DISCARD) return@withLock false
                 val index = resp.value
                 val fromCache = resp.fromCache
                 // Re-read LATEST in-memory rows AFTER network await to avoid pre-await RMW races.
@@ -3086,21 +3124,26 @@ class LeverStore(context: Context) {
                 if (fromCache && (latestPrevRows.isNotEmpty() || prevCursor != null || index.incremental == true)) {
                     return@withLock false
                 }
-                if (prevCursor != null && index.syncCursor != null && index.syncCursor.epoch == prevCursor.epoch &&
-                    index.syncCursor.sequence < prevCursor.sequence) return@withLock false
                 if ((lastAckedMutationIdByDevice[deviceId] ?: 0L) > maxOf(startingAck, index.lastMutationId ?: 0L)) {
                     return@withLock false
                 }
+                val state = _state.value
+                val reportedId = index.node?.nodeId
+                if (!reportedId.isNullOrEmpty() && reportedId != deviceId &&
+                    deviceId in state.coreStatus.directPeerIds.orEmpty()) return@withLock false
+                if (state.hostDevices.none { it.id == deviceId }) {
+                    if (deviceId !in discovering || deviceId !in state.coreStatus.directPeerIds.orEmpty() ||
+                        state.spacePath != spacePath) return@withLock false
+                    val peer = index.pairedDevice(deviceId, fromCache) ?: return@withLock false
+                    _state.update { it.copy(devices = it.devices + peer) }
+                }
                 val latestByKey = latestPrevRows.associateBy { "${it.kind}:${it.id}" }
 
-                val dbEpochChanged = !fromCache &&
-                    prevCursor != null &&
-                    prevCursor.epoch.isNotBlank() &&
-                    index.syncCursor != null &&
-                    index.syncCursor.epoch.isNotBlank() &&
-                    prevCursor.epoch != index.syncCursor.epoch
-                if (dbEpochChanged) {
-                    handleDeviceEpochReset(deviceId)
+                val replaceHistory = decision == OverviewSyncDecision.REPLACE
+                if (replaceHistory) {
+                    historyRevision = handleDeviceEpochReset(deviceId)
+                    if (revision != workspaceRevision || historyRevision != historyRevisions[deviceId] ||
+                        _state.value.hostDevices.none { it.id == deviceId }) return@withLock false
                 }
 
                 val records: List<ArchiveRecord> = if (fromCache) {
@@ -3116,7 +3159,7 @@ class LeverStore(context: Context) {
                         ).merged
                     }
                 } else {
-                    val baseRecords: List<ArchiveRecord> = if (!dbEpochChanged && index.incremental == true && index.reset != true) {
+                    val baseRecords: List<ArchiveRecord> = if (!replaceHistory && index.incremental == true && index.reset != true) {
                         if (index.noChanges == true) {
                             latestPrevRows
                         } else {
@@ -3154,7 +3197,7 @@ class LeverStore(context: Context) {
                         index.toRecords()
                     }
                     // Preserve fresher realtime read/cleared/manualUnread updates applied during /overview RTT.
-                    val protectedFromRttRace = if (!dbEpochChanged && (realtimeSessionTouchSeq[deviceId] ?: 0L) > preAwaitTouch) {
+                    val protectedFromRttRace = if (!replaceHistory && (realtimeSessionTouchSeq[deviceId] ?: 0L) > preAwaitTouch) {
                         baseRecords.map { rec ->
                             if (rec.kind != "session") return@map rec
                             val prev = latestByKey["session:${rec.id}"] ?: return@map rec
@@ -3180,9 +3223,9 @@ class LeverStore(context: Context) {
                     LeverStoreProjections.reconcileActiveSessionStatuses(protectedFromRttRace, index.activeSessionStatusById())
                 }
 
-                if (dbEpochChanged || records != latestPrevRows) {
+                if (replaceHistory || records != latestPrevRows) {
                     indexByDevice[deviceId] = records
-                    if (latestPrevRows.isEmpty() || dbEpochChanged) {
+                    if (latestPrevRows.isEmpty() || replaceHistory) {
                         db.replaceScopeRecords("index:$deviceId", records)
                     } else if (!fromCache) {
                         val nextByKey = records.associateBy { "${it.kind}:${it.id}" }
@@ -3197,20 +3240,24 @@ class LeverStore(context: Context) {
                         if (diff.changed.isNotEmpty()) db.upsertRecords("index:$deviceId", diff.changed)
                     }
                 }
+                if (revision != workspaceRevision || historyRevision != historyRevisions[deviceId]) return@withLock false
                 if (!fromCache && index.syncCursor != null) {
                     val cur = index.syncCursor
                     if (syncCursorByDevice[deviceId] != cur) {
                         syncCursorByDevice[deviceId] = cur
                         db.saveKV("sync_cursor_by_device", HashMap(syncCursorByDevice))
+                        if (revision != workspaceRevision || historyRevision != historyRevisions[deviceId]) return@withLock false
                     }
                 }
                 if (!fromCache || deviceId !in liveRunsByDevice) {
                     liveRunsByDevice[deviceId] = index.activeRuns.orEmpty()
                 }
-                val prevPendingReqIds = overviewRequestsByDevice[deviceId].orEmpty().mapTo(HashSet()) { it.id }
-                val nextPendingReqs = index.requests.orEmpty()
-                    .map { it.toRecord() }
-                    .filter { it.status == "pending" }
+                val currentRequests = overviewRequestsByDevice[deviceId].orEmpty()
+                val prevPendingReqIds = currentRequests.mapTo(HashSet()) { it.id }
+                val nextPendingReqs = index.pendingRequests(
+                    start = if (replaceHistory) currentRequests else initialRequests,
+                    current = currentRequests,
+                )
                 if (!fromCache || deviceId !in overviewRequestsByDevice) {
                     overviewRequestsByDevice[deviceId] = nextPendingReqs
                 }
@@ -3239,7 +3286,7 @@ class LeverStore(context: Context) {
                             markSessionReadIfNeeded(deviceId, sess)
                         }
                     }
-                    if (dbEpochChanged) {
+                    if (replaceHistory) {
                         val activeDev = _state.value.activeTopicRoute?.deviceId ?: _state.value.activeChatRoute?.deviceId
                         if (activeDev == deviceId) {
                             refreshVisibleConversation()
@@ -3342,8 +3389,9 @@ class LeverStore(context: Context) {
             if (cid != null) {
                 val key = chatKey(resolvedRoute.deviceId, cid, resolvedRoute.isPrivate)
                 if (chatRecordsByKey[key].isNullOrEmpty()) {
+                    val historyRevision = historyRevisions[resolvedRoute.deviceId]
                     val cached = db.loadChatTailRecords("chat:$key")
-                    if (cached.isNotEmpty()) {
+                    if (historyRevision == historyRevisions[resolvedRoute.deviceId] && cached.isNotEmpty()) {
                         chatRecordsByKey[key] = cached
                         rebuildActiveTimeline()
                     }
@@ -3374,8 +3422,9 @@ class LeverStore(context: Context) {
         scope.launch {
             val key = chatKey(route.deviceId, route.chatId, route.isPrivate)
             if (chatRecordsByKey[key].isNullOrEmpty()) {
+                val historyRevision = historyRevisions[route.deviceId]
                 val cached = db.loadChatTailRecords("chat:$key")
-                if (cached.isNotEmpty()) {
+                if (historyRevision == historyRevisions[route.deviceId] && cached.isNotEmpty()) {
                     chatRecordsByKey[key] = cached
                     rebuildActiveTimeline()
                 }
@@ -3415,17 +3464,22 @@ class LeverStore(context: Context) {
         }
     }
 
-    private suspend fun checkAndHandleResponseEpoch(deviceId: String, syncCursor: SyncCursor?, fromCache: Boolean): Boolean {
-        if (fromCache || syncCursor == null || syncCursor.epoch.isBlank()) return false
+    private suspend fun requestHistory(deviceId: String, path: String, revision: Int): RequestResult<PeerHistory>? {
+        val historyRevision = historyRevisions[deviceId]
+        val response = LeverBridge.requestWithSource<PeerHistory>("GET", path)
+        if (revision != workspaceRevision || historyRevision != historyRevisions[deviceId]) return null
+        val syncCursor = response.value.syncCursor
+        if (response.fromCache || syncCursor == null || syncCursor.epoch.isBlank()) return response
         val prev = syncCursorByDevice[deviceId]
         if (prev != null && prev.epoch.isNotBlank() && prev.epoch != syncCursor.epoch) {
-            handleDeviceEpochReset(deviceId)
+            val resetRevision = handleDeviceEpochReset(deviceId)
+            if (revision != workspaceRevision || historyRevisions[deviceId] != resetRevision) return null
             syncCursorByDevice.remove(deviceId)
             db.saveKV("sync_cursor_by_device", HashMap(syncCursorByDevice))
+            if (revision != workspaceRevision || historyRevisions[deviceId] != resetRevision) return null
             scheduleTargetedIndexSync(deviceId, 50L)
-            return true
         }
-        return false
+        return response
     }
 
     fun refreshChat(deviceId: String, chatId: String, isPrivate: Boolean, showLoading: Boolean = false) {
@@ -3452,10 +3506,8 @@ class LeverStore(context: Context) {
                     )
                     val afterParam = if (afterSeq > 0L) "&after=$afterSeq" else ""
                     val path = "$space/nodes/$deviceId/chats/${enc(chatId)}?limit=30&before=0&steps=lazy$afterParam"
-                    val resp = LeverBridge.requestWithSource<PeerHistory>("GET", path)
-                    if (revision != workspaceRevision) return@runCatching
-
-                    checkAndHandleResponseEpoch(deviceId, resp.value.syncCursor, resp.fromCache)
+                    val resp = requestHistory(deviceId, path, revision) ?: return@runCatching
+                    val historyRevision = historyRevisions[deviceId]
                     val incoming = resp.value.toRecords()
                     val queuedRecords = resp.value.toQueuedRecords()
                     val latestExisting = chatRecordsByKey[key].orEmpty()
@@ -3468,6 +3520,7 @@ class LeverStore(context: Context) {
                     var nextRecords = diff.merged
                     if (diff.changed.isNotEmpty()) {
                         db.upsertRecords("chat:$key", diff.changed)
+                        if (revision != workspaceRevision || historyRevision != historyRevisions[deviceId]) return@runCatching
                     }
                     val mainSessId = incoming.firstOrNull { it.kind == "session" && it.type == "main" }?.id
                         ?: nextRecords.firstOrNull { it.kind == "session" && it.type == "main" }?.id
@@ -3484,6 +3537,7 @@ class LeverStore(context: Context) {
                         if (pruned.deletedKeys.isNotEmpty()) {
                             nextRecords = pruned.records
                             db.deleteRecords("chat:$key", pruned.deletedKeys)
+                            if (revision != workspaceRevision || historyRevision != historyRevisions[deviceId]) return@runCatching
                         }
                     }
                     chatRecordsByKey[key] = nextRecords
@@ -3565,9 +3619,8 @@ class LeverStore(context: Context) {
             _state.update { it.copy(loadingOlderKeys = it.loadingOlderKeys + key) }
             runCatching {
                 val path = "$space/nodes/$deviceId/chats/${enc(chatId)}?limit=30&before=$before&steps=lazy"
-                val resp = LeverBridge.requestWithSource<PeerHistory>("GET", path)
-                if (revision != workspaceRevision) return@runCatching
-                checkAndHandleResponseEpoch(deviceId, resp.value.syncCursor, resp.fromCache)
+                val resp = requestHistory(deviceId, path, revision) ?: return@runCatching
+                val historyRevision = historyRevisions[deviceId]
                 val incoming = resp.value.toRecords()
                 val latestExisting = chatRecordsByKey[key].orEmpty()
                 val diff = mergeRecordsDiff(
@@ -3579,6 +3632,7 @@ class LeverStore(context: Context) {
                 chatRecordsByKey[key] = diff.merged
                 if (diff.changed.isNotEmpty()) {
                     db.upsertRecords("chat:$key", diff.changed)
+                    if (revision != workspaceRevision || historyRevision != historyRevisions[deviceId]) return@runCatching
                 }
                 val mainSessId = diff.merged.firstOrNull { it.kind == "session" && it.type == "main" }?.id
                 val pagination = computeMainOlderPagination(
@@ -3641,8 +3695,9 @@ class LeverStore(context: Context) {
                 refreshAll(silent = true, forceReconnect = false)
                 return@launch
             }
+            val historyRevision = historyRevisions[deviceId]
             val ok = fetchTopicOnce(space, deviceId, chatId, isPrivate, cKey, tKey, topicId, showLoading = true)
-            if (rev != workspaceRevision) return@launch
+            if (rev != workspaceRevision || historyRevision != historyRevisions[deviceId]) return@launch
             if (!ok) {
                 val refreshed = runCatching {
                     LeverBridge.request<List<DeviceInfo>>("GET", "$space/devices")
@@ -3688,10 +3743,8 @@ class LeverStore(context: Context) {
             )
             val afterParam = if (afterSeq > 0L) "&after=$afterSeq" else ""
             val path = "$space/nodes/$deviceId/sessions/${enc(topicId)}/runs?limit=30&before=0&steps=lazy$afterParam"
-            val resp = LeverBridge.requestWithSource<PeerHistory>("GET", path)
-            if (revision != workspaceRevision) return@runCatching false
-
-            checkAndHandleResponseEpoch(deviceId, resp.value.syncCursor, resp.fromCache)
+            val resp = requestHistory(deviceId, path, revision) ?: return@runCatching false
+            val historyRevision = historyRevisions[deviceId]
             val incoming = resp.value.toRecords()
             val queuedRecords = resp.value.toQueuedRecords()
             val latestExisting = chatRecordsByKey[cKey].orEmpty()
@@ -3704,6 +3757,7 @@ class LeverStore(context: Context) {
             var nextRecords = diff.merged
             if (diff.changed.isNotEmpty()) {
                 db.upsertRecords("chat:$cKey", diff.changed)
+                if (revision != workspaceRevision || historyRevision != historyRevisions[deviceId]) return@runCatching false
             }
             if (!resp.fromCache) {
                 val pruned = pruneStaleRecordsInWindow(
@@ -3718,6 +3772,7 @@ class LeverStore(context: Context) {
                 if (pruned.deletedKeys.isNotEmpty()) {
                     nextRecords = pruned.records
                     db.deleteRecords("chat:$cKey", pruned.deletedKeys)
+                    if (revision != workspaceRevision || historyRevision != historyRevisions[deviceId]) return@runCatching false
                 }
             }
             chatRecordsByKey[cKey] = nextRecords
@@ -3792,9 +3847,8 @@ class LeverStore(context: Context) {
             _state.update { it.copy(loadingOlderKeys = it.loadingOlderKeys + tKey) }
             runCatching {
                 val path = "$space/nodes/$deviceId/sessions/${enc(topicId)}/runs?limit=30&before=$before&steps=lazy"
-                val resp = LeverBridge.requestWithSource<PeerHistory>("GET", path)
-                if (revision != workspaceRevision) return@runCatching
-                checkAndHandleResponseEpoch(deviceId, resp.value.syncCursor, resp.fromCache)
+                val resp = requestHistory(deviceId, path, revision) ?: return@runCatching
+                val historyRevision = historyRevisions[deviceId]
                 val incoming = resp.value.toRecords()
                 val latestExisting = chatRecordsByKey[cKey].orEmpty()
                 val diff = mergeRecordsDiff(
@@ -3806,6 +3860,7 @@ class LeverStore(context: Context) {
                 chatRecordsByKey[cKey] = diff.merged
                 if (diff.changed.isNotEmpty()) {
                     db.upsertRecords("chat:$cKey", diff.changed)
+                    if (revision != workspaceRevision || historyRevision != historyRevisions[deviceId]) return@runCatching
                 }
                 val pagination = computeTopicOlderPagination(
                     page = resp.value,
@@ -4111,12 +4166,13 @@ class LeverStore(context: Context) {
         fileName: String,
         filePath: String,
         fileSize: Long,
+        pendingUploadId: String? = null,
         onProgress: (Float) -> Unit,
     ): Result<AttachmentRef> {
         val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("尚未连接工作区", "Workspace not connected")))
         val cleanChatId = chatId?.trim().orEmpty()
         val cleanAgentId = agentId?.trim().orEmpty()
-        if (!hasNativeOwner(deviceId)) {
+        if (pendingUploadId == null && !hasNativeOwner(deviceId)) {
             if (fileSize > AttachmentLimits.MAX_OFFLINE_BYTES) {
                 return Result.failure(LeverCoreException.Message(L("目标设备当前离线，超过 20 MB 的视频或文件需等设备在线后发送", "Target device is offline. Videos or files over 20 MB require the device to be online.")))
             }
@@ -4150,6 +4206,7 @@ class LeverStore(context: Context) {
                 }
                 try {
                     val ref = LeverBridge.uploadAttachmentFile(
+                        pendingUploadId = pendingUploadId,
                         transferId = transferId,
                         deviceId = deviceId,
                         chatId = cleanChatId,
@@ -4554,7 +4611,7 @@ class LeverStore(context: Context) {
                 submitCommand(intent, space)
             } catch (failure: Throwable) {
                 if (failure is CancellationException) throw failure
-                if (kind != "stop" || failure !is LeverCoreException.ConnectionLost) {
+                if ((kind != "stop" && kind != "finish_waiting") || failure !is LeverCoreException.ConnectionLost) {
                     showBanner(failure.message ?: L("操作失败", "Action failed"))
                     return@launch
                 }
@@ -4564,6 +4621,39 @@ class LeverStore(context: Context) {
             if (topic != null) refreshTopic(deviceId, chatId, isPrivate, topic.topicId)
             else refreshChat(deviceId, chatId, isPrivate)
             refreshAll(silent = true)
+        }
+    }
+
+    suspend fun finishWaitingRun(deviceId: String, chatId: String, isPrivate: Boolean, runId: String): Boolean {
+        val space = _state.value.spacePath ?: return false
+        val intent = CommandIntent(
+            privateFlag = if (isPrivate) true else null,
+            id = UUID.randomUUID().toString().lowercase(),
+            kind = "finish_waiting",
+            deviceId = deviceId,
+            chatId = chatId,
+            runId = runId,
+        )
+        val topic = _state.value.activeTopicRoute?.takeIf {
+            it.deviceId == deviceId && it.chatId == chatId && it.isPrivate == isPrivate
+        }
+        return try {
+            submitCommand(intent, space)
+            if (topic != null) refreshTopic(deviceId, chatId, isPrivate, topic.topicId)
+            else refreshChat(deviceId, chatId, isPrivate)
+            refreshAll(silent = true)
+            true
+        } catch (failure: Throwable) {
+            if (failure is CancellationException) throw failure
+            if (failure is LeverCoreException.ConnectionLost) {
+                showBanner(L("暂时无法确认任务是否已停止，正在同步状态", "Stop unconfirmed. Refreshing task status…"))
+                if (topic != null) refreshTopic(deviceId, chatId, isPrivate, topic.topicId)
+                else refreshChat(deviceId, chatId, isPrivate)
+                refreshAll(silent = true)
+            } else {
+                showBanner(failure.message ?: L("停止后台等待失败", "Failed to stop waiting"))
+            }
+            false
         }
     }
 
@@ -4581,7 +4671,9 @@ class LeverStore(context: Context) {
             "$space/nodes/${enc(deviceId)}/chats/${enc(chatId)}?limit=30&before=0&steps=lazy"
         }
         return runCatching {
+            val historyRevision = historyRevisions[deviceId]
             val resp = LeverBridge.request<PeerHistory>("GET", path)
+            if (historyRevision != historyRevisions[deviceId]) return@runCatching emptyList()
             resp.toRecords().filter {
                 it.kind == "request" &&
                     it.status == "pending" &&
@@ -4712,6 +4804,7 @@ class LeverStore(context: Context) {
             "set_permission" -> "runs/${enc(intent.runId.orEmpty())}/permission"
             "queue_action" -> "runs/${enc(intent.runId.orEmpty())}/queue"
             "stop" -> "runs/${enc(intent.runId.orEmpty())}/stop"
+            "finish_waiting" -> "runs/${enc(intent.runId.orEmpty())}/finish-waiting"
             "pause" -> "runs/${enc(intent.runId.orEmpty())}/pause"
             "retry" -> "runs/${enc(intent.runId.orEmpty())}/retry"
             "resume" -> "runs/${enc(intent.runId.orEmpty())}/resume"

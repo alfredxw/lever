@@ -379,6 +379,69 @@ fun MasterFloatingDecisionDeck(
         }
     }
 
+    fun quickDismissRow(item: MasterAttentionItem) {
+        if (!item.canQuickActRow) return
+        LeverHaptics.light(view)
+        val label = L("已忽略", "Dismissed")
+        selectedIds = selectedIds - item.id
+        when (val kind = item.kind) {
+            is MasterAttentionKind.AutomationRunItem -> {
+                val hasLinked = !kind.run.workItemIds.isNullOrEmpty()
+                store.markMasterOptimisticDismissed(item.id)
+                store.worksStore.batchUpdateAutomationRuns(
+                    deviceId = kind.deviceId,
+                    runIds = listOf(kind.run.id),
+                    done = true,
+                    acceptLinkedIssues = false,
+                    dismissLinkedIssues = hasLinked,
+                    silent = true,
+                )
+                store.recordMasterResolved(item.id, item.domain, item.agentName, item.title, label)
+                scope.launch {
+                    delay(4500)
+                    store.clearMasterOptimisticDismissed(item.id)
+                }
+                showUndo(L("已忽略此项", "Dismissed item")) {
+                    store.clearMasterOptimisticDismissed(item.id)
+                    store.worksStore.batchUpdateAutomationRuns(
+                        deviceId = kind.deviceId,
+                        runIds = listOf(kind.run.id),
+                        done = false,
+                        silent = true,
+                    )
+                    store.showBanner(L("已撤销，恢复此项", "Restored item"))
+                }
+            }
+            is MasterAttentionKind.WorkTaskItem -> {
+                val task = kind.task
+                val isTriage = kind.reason == WorkAttentionReason.TRIAGE
+                store.markMasterOptimisticDismissed(item.id)
+                store.worksStore.batchUpdateIssues(
+                    task.deviceId,
+                    listOf(task.taskId),
+                    if (isTriage) "archive" else "done",
+                    silent = true,
+                )
+                store.recordMasterResolved(item.id, item.domain, item.agentName, item.title, label)
+                scope.launch {
+                    delay(4500)
+                    store.clearMasterOptimisticDismissed(item.id)
+                }
+                showUndo(L("已忽略此项", "Dismissed item")) {
+                    store.clearMasterOptimisticDismissed(item.id)
+                    store.worksStore.batchUpdateIssues(
+                        task.deviceId,
+                        listOf(task.taskId),
+                        if (isTriage) "unarchive" else "todo",
+                        silent = true,
+                    )
+                    store.showBanner(L("已撤销，恢复此项", "Restored item"))
+                }
+            }
+            else -> Unit
+        }
+    }
+
     fun quickHandleRow(item: MasterAttentionItem) {
         LeverHaptics.light(view)
         when (val kind = item.kind) {
@@ -1109,30 +1172,66 @@ fun MasterFloatingDecisionDeck(
                                                 )
                                             }
 
-                                            if (canSelect) {
-                                                val quickLabel = when (val k = item.kind) {
-                                                    is MasterAttentionKind.AutomationRunItem -> {
-                                                        val eff = k.run.latestStatus ?: k.run.status
-                                                        if (eff == "failed") L("忽略", "Dismiss") else L("已阅", "Done")
+                                            if (item.canQuickActRow) {
+                                                if (item.isPendingDecisionAutomation || item.isFailedAutomation) {
+                                                    Text(
+                                                        text = L("忽略", "Dismiss"),
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = colors.inkPrimary,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(999.dp))
+                                                            .background(colors.surfaceInset)
+                                                            .iosPressClickable { quickDismissRow(item) }
+                                                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                                                    )
+                                                } else {
+                                                    val quickLabel = when (val k = item.kind) {
+                                                        is MasterAttentionKind.AutomationRunItem -> {
+                                                            val eff = k.run.latestStatus ?: k.run.status
+                                                            if (eff == "failed") L("忽略", "Dismiss") else L("已阅", "Done")
+                                                        }
+                                                        is MasterAttentionKind.WorkTaskItem -> when (k.reason) {
+                                                            WorkAttentionReason.TRIAGE -> L("纳入", "Accept")
+                                                            WorkAttentionReason.REVIEW -> L("完成", "Done")
+                                                            else -> L("打开", "Open")
+                                                        }
+                                                        else -> L("处理", "Act")
                                                     }
-                                                    is MasterAttentionKind.WorkTaskItem -> when (k.reason) {
-                                                        WorkAttentionReason.TRIAGE -> L("纳入", "Accept")
-                                                        WorkAttentionReason.REVIEW -> L("完成", "Done")
-                                                        else -> L("打开", "Open")
+                                                    Text(
+                                                        text = quickLabel,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = colors.inkPrimary,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(999.dp))
+                                                            .background(colors.surfaceInset)
+                                                            .iosPressClickable { quickHandleRow(item) }
+                                                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                                                    )
+                                                    val showSeparateDismiss = when (val k = item.kind) {
+                                                        is MasterAttentionKind.WorkTaskItem -> true
+                                                        is MasterAttentionKind.AutomationRunItem -> !k.run.workItemIds.isNullOrEmpty()
+                                                        else -> false
                                                     }
-                                                    else -> L("处理", "Act")
+                                                    if (showSeparateDismiss) {
+                                                        Box(
+                                                            contentAlignment = Alignment.Center,
+                                                            modifier = Modifier
+                                                                .size(24.dp)
+                                                                .clip(CircleShape)
+                                                                .background(colors.surfaceInset.copy(alpha = 0.75f))
+                                                                .iosPressClickable { quickDismissRow(item) },
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Outlined.Close,
+                                                                contentDescription = L("忽略", "Dismiss"),
+                                                                tint = colors.inkSecondary,
+                                                                modifier = Modifier.size(13.dp),
+                                                            )
+                                                        }
+                                                    }
                                                 }
-                                                Text(
-                                                    text = quickLabel,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = colors.inkPrimary,
-                                                    modifier = Modifier
-                                                        .clip(RoundedCornerShape(999.dp))
-                                                        .background(colors.surfaceInset)
-                                                        .iosPressClickable { quickHandleRow(item) }
-                                                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                                                )
                                             }
 
                                             Icon(

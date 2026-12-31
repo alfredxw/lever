@@ -111,6 +111,7 @@ fun TopicDetailScreen(
     var inspectingWorkTask by remember { mutableStateOf<UnifiedTaskItem?>(null) }
     var showDrawer by remember { mutableStateOf(false) }
     var isLaunchingNewTopic by remember(route.deviceId, route.chatId, route.topicId) { mutableStateOf(false) }
+    var stoppingBackgroundRunId by remember(route.deviceId, route.chatId, route.topicId) { mutableStateOf<String?>(null) }
     val worksState by store.worksStore.state.collectAsState()
     val sessionWatches = remember(worksState.automationsByDevice, route.deviceId, route.topicId) {
         store.worksStore.sessionWatches(route.deviceId, route.topicId)
@@ -877,6 +878,29 @@ fun TopicDetailScreen(
                     store.sendQueueAction("cancel", route.deviceId, route.chatId, route.isPrivate, runId)
                 },
                 onResumeQueue = { store.resumeSessionQueue(route.deviceId, route.chatId, route.isPrivate, route.topicId) },
+            )
+        }
+
+        if (!isLaunchingNewTopic) {
+            val activeBgRun = topic?.activeRun?.takeIf { it.isBackgroundWaiting }
+            BackgroundTasksBar(
+                run = activeBgRun,
+                canStop = canStopBackgroundWaiting(activeBgRun, device, readOnly = agent?.archived == true),
+                isStopping = activeBgRun != null && stoppingBackgroundRunId == activeBgRun.id,
+                onStop = {
+                    val target = activeBgRun ?: return@BackgroundTasksBar
+                    if (stoppingBackgroundRunId == target.id) return@BackgroundTasksBar
+                    stoppingBackgroundRunId = target.id
+                    scope.launch {
+                        try {
+                            store.finishWaitingRun(route.deviceId, route.chatId, route.isPrivate, target.id)
+                        } finally {
+                            if (stoppingBackgroundRunId == target.id) {
+                                stoppingBackgroundRunId = null
+                            }
+                        }
+                    }
+                },
             )
         }
 

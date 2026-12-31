@@ -85,6 +85,7 @@ fun ChatDetailScreen(
     var showRenameDialog by remember { mutableStateOf(false) }
     var resettingContext by remember(route.deviceId, route.chatId) { mutableStateOf(false) }
     var undoingResetId by remember(route.deviceId, route.chatId) { mutableStateOf<String?>(null) }
+    var stoppingBackgroundRunId by remember(route.deviceId, route.chatId) { mutableStateOf<String?>(null) }
     var startWithNewTopicSignal by remember(route.id) { mutableIntStateOf(if (route.startWithNewTopic) 1 else 0) }
     LaunchedEffect(route.id, route.startWithNewTopic) {
         if (route.startWithNewTopic && startWithNewTopicSignal == 0) {
@@ -641,6 +642,29 @@ fun ChatDetailScreen(
                 },
                 onResumeQueue = timeline.mainSession?.id?.let { sid ->
                     { store.resumeSessionQueue(route.deviceId, route.chatId, route.isPrivate, sid) }
+                },
+            )
+        }
+
+        if (route.chatId != null) {
+            val activeBgRun = timeline.mainActiveRun?.takeIf { it.isBackgroundWaiting }
+            BackgroundTasksBar(
+                run = activeBgRun,
+                canStop = canStopBackgroundWaiting(activeBgRun, device, readOnly = agent?.archived == true),
+                isStopping = activeBgRun != null && stoppingBackgroundRunId == activeBgRun.id,
+                onStop = {
+                    val target = activeBgRun ?: return@BackgroundTasksBar
+                    if (stoppingBackgroundRunId == target.id) return@BackgroundTasksBar
+                    stoppingBackgroundRunId = target.id
+                    scope.launch {
+                        try {
+                            store.finishWaitingRun(route.deviceId, route.chatId, route.isPrivate, target.id)
+                        } finally {
+                            if (stoppingBackgroundRunId == target.id) {
+                                stoppingBackgroundRunId = null
+                            }
+                        }
+                    }
                 },
             )
         }
