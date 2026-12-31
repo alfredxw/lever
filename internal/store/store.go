@@ -1038,6 +1038,7 @@ type PageOptions struct {
 	LazySteps            bool
 	IncludeTopicPreviews bool
 	IncludeMain          bool
+	IncludeSession       bool
 	PeerScope            *model.SharedScope
 }
 
@@ -1183,12 +1184,21 @@ func (s *Store) SessionView(ctx context.Context, id string) (model.SessionView, 
 }
 
 func (s *Store) SessionViewLazy(ctx context.Context, id string, lazyToolOutputs, lazySteps bool) (model.SessionView, error) {
-	var v model.SessionView
 	tx, err := s.ReadDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return model.SessionView{}, err
+	}
+	defer tx.Rollback()
+	v, err := s.SessionViewTx(ctx, tx, id, lazyToolOutputs, lazySteps)
 	if err != nil {
 		return v, err
 	}
-	defer tx.Rollback()
+	return v, tx.Commit()
+}
+
+func (s *Store) SessionViewTx(ctx context.Context, tx *sql.Tx, id string, lazyToolOutputs, lazySteps bool) (model.SessionView, error) {
+	var v model.SessionView
+	var err error
 	v.Session, err = Get[model.Session](ctx, tx, "SELECT data FROM sessions WHERE id=?", id)
 	if err != nil {
 		return v, err
@@ -1225,7 +1235,7 @@ WHERE r.session_id=? AND r.position IS NOT NULL AND r.status NOT IN ('steering',
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return v, err
 	}
-	return v, tx.Commit()
+	return v, nil
 }
 
 func (s *Store) SessionRuns(ctx context.Context, id string, before int64) (model.SessionRuns, error) {
@@ -1364,6 +1374,14 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'`+sessionHist
 	v.Requests, err = pageRequests(ctx, tx, chatID, id, v.Runs)
 	if err != nil {
 		return v, err
+	}
+	if opts.IncludeSession {
+		sv, svErr := s.SessionViewTx(ctx, tx, id, opts.LazyToolOutputs, opts.LazySteps)
+		if svErr == nil {
+			v.SessionView = &sv
+		} else if !errors.Is(svErr, sql.ErrNoRows) {
+			return v, svErr
+		}
 	}
 	cursor, err := s.CurrentCursorTx(ctx, tx)
 	if err != nil {

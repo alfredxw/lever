@@ -132,6 +132,146 @@ func TestMigrateLifecycleAndFailClosedVersionGuard(t *testing.T) {
 	}
 }
 
+func TestMigratePrunesOnlyOlderManagedBackupsAfterSuccess(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "lever.db")
+	db, err := OpenWriter(path, OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE items(label TEXT); INSERT INTO items VALUES ('original')"); err != nil {
+		t.Fatal(err)
+	}
+	older := []string{".pre-v1.bak", ".pre-v9.bak", ".pre-v10.bak"}
+	for _, suffix := range older {
+		if err := VacuumBackup(ctx, db, path+suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec("PRAGMA user_version=9"); err != nil {
+		t.Fatal(err)
+	}
+	preserved := []string{
+		".pre-vacation.bak", ".pre-v9.manual.bak", ".pre-v0.11-upgrade.bak",
+		".pre-v0.bak", ".pre-v+2.bak", ".pre-v03.bak", ".pre-v12.bak",
+	}
+	for _, suffix := range preserved {
+		if err := os.WriteFile(path+suffix, []byte("archive"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(path+".pre-v9.manual.bak", path+".pre-v8.bak"); err == nil {
+		preserved = append(preserved, ".pre-v8.bak")
+	}
+	checkPreserved := func(suffixes []string) {
+		t.Helper()
+		for _, suffix := range suffixes {
+			if data, err := os.ReadFile(path + suffix); err != nil || string(data) != "archive" {
+				t.Errorf("backup %s changed or disappeared: %q (%v)", suffix, data, err)
+			}
+		}
+	}
+	failure := errors.New("interrupted upgrade")
+	opts := MigrateOptions{DBPath: path, Migrations: []Migration{
+		{Version: 10, Name: "add_item", Up: func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, "INSERT INTO items VALUES ('intermediate')")
+			return err
+		}},
+		{Version: 11, Name: "finish", Up: func(context.Context, *sql.Tx) error { return failure }},
+	}}
+	if err := Migrate(ctx, db, opts); !errors.Is(err, failure) {
+		t.Fatalf("first migration = %v, want interrupted upgrade", err)
+	}
+	checkPreserved(preserved)
+	for _, suffix := range older {
+		if _, err := os.Stat(path + suffix); err != nil {
+			t.Fatalf("failed migration lost %s: %v", suffix, err)
+		}
+	}
+	target := path + ".pre-v11.bak"
+	before, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Retry from the committed intermediate version, reusing the original snapshot.
+	opts.Migrations[1].Up = func(context.Context, *sql.Tx) error { return nil }
+	if err := Migrate(ctx, db, opts); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.Stat(target); err != nil || !os.SameFile(before, after) {
+		t.Fatalf("retry replaced the pre-upgrade snapshot: %v", err)
+	}
+	snapshot, err := OpenExternalReadOnly(target, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	var version int
+	if err := snapshot.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 9 {
+		t.Fatalf("snapshot user_version = %d (%v), want 9", version, err)
+	}
+	checkPreserved(preserved)
+	for _, suffix := range older {
+		if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("old backup %s was not pruned: %v", suffix, err)
+		}
+	}
+}
+
+func TestMigratePreservesOlderBackupIfTargetIsNotASnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lever.db")
+	db, err := OpenWriter(path, OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE items(label TEXT); PRAGMA user_version=1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := VacuumBackup(t.Context(), db, path+".pre-v1.bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".pre-v2.bak", []byte("manual archive"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO items VALUES ('unsaved since last backup')"); err != nil {
+		t.Fatal(err)
+	}
+	err = Migrate(t.Context(), db, MigrateOptions{DBPath: path, Migrations: []Migration{
+		{Version: 2, Name: "upgrade", Up: func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, "DELETE FROM items")
+			return err
+		}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path + ".pre-v1.bak"); err != nil {
+		t.Fatalf("only usable snapshot lost: %v", err)
+	}
+	snapshot, err := OpenExternalReadOnly(path+".pre-v2.recovery-1.bak", 0)
+	if err != nil {
+		t.Errorf("no fallback snapshot: %v", err)
+	} else {
+		var label string
+		if err := snapshot.QueryRow("SELECT label FROM items").Scan(&label); err != nil || label != "unsaved since last backup" {
+			t.Errorf("fallback snapshot lost the original row: %q (%v)", label, err)
+		}
+		snapshot.Close()
+	}
+	err = Migrate(t.Context(), db, MigrateOptions{DBPath: path, Migrations: []Migration{
+		{Version: 3, Name: "next", Up: func(context.Context, *sql.Tx) error { return nil }},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path + ".pre-v2.bak"); err != nil || string(data) != "manual archive" {
+		t.Fatalf("unrelated destination was overwritten: %q (%v)", data, err)
+	}
+}
+
 func TestMigrateRollsBackUserVersionAndEnforcesForeignKeyCheck(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "fk.db")

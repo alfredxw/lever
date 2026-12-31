@@ -239,3 +239,49 @@ func TestVaultRejectsNewerFormatVersion(t *testing.T) {
 		t.Fatalf("expected ErrVaultVersionNewer, got %v", err)
 	}
 }
+
+func TestStoreGetConcurrentWithClose(t *testing.T) {
+	want := []byte("top-secret-token-value")
+	for iter := 0; iter < 20; iter++ {
+		st, err := OpenWithOptions(t.TempDir(), Options{Mode: ModeFile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Set("mcp", "token", want); err != nil {
+			t.Fatal(err)
+		}
+		// Prime cache.
+		got, ok, err := st.Get("mcp", "token")
+		if err != nil || !ok || !bytes.Equal(got, want) {
+			t.Fatalf("prime Get failed: got=%q ok=%v err=%v", got, ok, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 32 {
+					v, ok, err := st.Get("mcp", "token")
+					if err != nil {
+						return
+					}
+					if ok && !bytes.Equal(v, want) {
+						t.Errorf("Get returned corrupted/wiped secret: %q", v)
+						return
+					}
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			st.Close()
+		}()
+		close(start)
+		wg.Wait()
+	}
+}

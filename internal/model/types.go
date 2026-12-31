@@ -1079,12 +1079,14 @@ type Attachment struct {
 }
 
 type AttachmentUploadSession struct {
-	UploadID   string `json:"uploadId"`
-	Name       string `json:"name"`
-	Size       int64  `json:"size"`
-	ChunkBytes int    `json:"chunkBytes"`
-	Offset     int64  `json:"offset"`
-	ExpiresAt  string `json:"expiresAt"`
+	UploadID string `json:"uploadId"`
+	// When present, complete can be replayed to recover this attachment.
+	AttachmentID string `json:"attachmentId,omitempty"`
+	Name         string `json:"name"`
+	Size         int64  `json:"size"`
+	ChunkBytes   int    `json:"chunkBytes"`
+	Offset       int64  `json:"offset"`
+	ExpiresAt    string `json:"expiresAt"`
 }
 
 const (
@@ -1851,12 +1853,13 @@ type MessageMatchPart struct {
 }
 
 type SessionRuns struct {
-	Runs       []Run       `json:"runs"`
-	Requests   []Request   `json:"requests,omitempty"`
-	Cursor     int64       `json:"cursor"`
-	SyncCursor *SyncCursor `json:"syncCursor,omitempty"`
-	NextBefore int64       `json:"nextBefore,omitempty"`
-	NextAfter  int64       `json:"nextAfter,omitempty"`
+	Runs        []Run        `json:"runs"`
+	Requests    []Request    `json:"requests,omitempty"`
+	Cursor      int64        `json:"cursor"`
+	SyncCursor  *SyncCursor  `json:"syncCursor,omitempty"`
+	NextBefore  int64        `json:"nextBefore,omitempty"`
+	NextAfter   int64        `json:"nextAfter,omitempty"`
+	SessionView *SessionView `json:"sessionView,omitempty"`
 }
 
 type ProviderInfo struct {

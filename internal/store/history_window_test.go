@@ -141,3 +141,62 @@ func TestUnmarshalRunLazyStepsRetainsSubstantiveNonFinalAndImageReplies(t *testi
 		t.Fatalf("expected substantive + image + closing replies retained, got items=%+v stepCount=%d", projected.Items, projected.StepCount)
 	}
 }
+
+func TestSessionRunPageWithIncludeSessionCoalescesSessionView(t *testing.T) {
+	db := activityStore(t)
+	ctx := t.Context()
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		session := model.Session{ID: "main", ChatID: "chat", AgentID: "agent", Kind: "main", Title: "Main Chat"}
+		if _, err := tx.Exec(`UPDATE sessions SET data=? WHERE id=?`, JSON(session), session.ID); err != nil {
+			return err
+		}
+		for ordinal := 1; ordinal <= 3; ordinal++ {
+			run := model.Run{
+				ID:        fmt.Sprintf("inc-run-%d", ordinal),
+				AgentID:   "agent",
+				ChatID:    "chat",
+				SessionID: "main",
+				Sequence:  int64(ordinal),
+				Input:     fmt.Sprintf("turn %d", ordinal),
+				Status:    "completed",
+			}
+			if _, err := tx.Exec(`INSERT INTO runs(id,session_id,chat_id,agent_id,command_id,input_hash,status,data)
+VALUES(?,?,?,?,?,?,?,?)`, run.ID, run.SessionID, run.ChatID, run.AgentID, run.ID, run.ID, run.Status, JSON(run)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	without, err := db.SessionRunPageWithOptions(ctx, "main", 0, 12, PageOptions{LazyToolOutputs: true, LazySteps: true})
+	if err != nil {
+		t.Fatalf("SessionRunPageWithOptions(without) error = %v", err)
+	}
+	if without.SessionView != nil {
+		t.Fatalf("expected nil SessionView when IncludeSession=false, got %+v", without.SessionView)
+	}
+
+	with, err := db.SessionRunPageWithOptions(ctx, "main", 0, 12, PageOptions{LazyToolOutputs: true, LazySteps: true, IncludeSession: true})
+	if err != nil {
+		t.Fatalf("SessionRunPageWithOptions(with) error = %v", err)
+	}
+	if with.SessionView == nil || with.SessionView.Session.ID != "main" {
+		t.Fatalf("expected coalesced SessionView for main, got %+v", with.SessionView)
+	}
+	if with.SessionView.Root == nil || with.SessionView.Root.ID != "inc-run-1" {
+		t.Fatalf("expected earliest root run inc-run-1, got %+v", with.SessionView.Root)
+	}
+	if len(with.Runs) != 3 {
+		t.Fatalf("expected 3 runs, got %d", len(with.Runs))
+	}
+
+	missing, err := db.SessionRunPageWithOptions(ctx, "nonexistent", 0, 12, PageOptions{IncludeSession: true})
+	if err != nil {
+		t.Fatalf("missing session should not error /runs: %v", err)
+	}
+	if missing.SessionView != nil || len(missing.Runs) != 0 {
+		t.Fatalf("expected empty result for nonexistent session, got %+v", missing)
+	}
+}

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -76,6 +76,8 @@ const schemaMigrationsDDL = `CREATE TABLE IF NOT EXISTS schema_migrations(
 	applied_at INTEGER NOT NULL
 )`
 
+const hasUserTablesSQL = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations')"
+
 // Migrate enforces fail-closed version checks, initializes fresh databases, and
 // applies pending numbered migrations atomically (one transaction per step)
 // while keeping schema_migrations and PRAGMA user_version in lockstep.
@@ -128,7 +130,7 @@ func Migrate(ctx context.Context, db *sql.DB, opts MigrateOptions) error {
 	}
 
 	var hasUserTables bool
-	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations')").Scan(&hasUserTables); err != nil {
+	if err := db.QueryRowContext(ctx, hasUserTablesSQL).Scan(&hasUserTables); err != nil {
 		return err
 	}
 
@@ -162,8 +164,11 @@ func Migrate(ctx context.Context, db *sql.DB, opts MigrateOptions) error {
 	}
 
 	// Protect existing user data with a pre-migration snapshot before modifying schema.
+	var canPrune bool
 	if opts.DBPath != "" && hasUserTables {
-		if err := backupBeforeMigration(ctx, db, opts.DBPath, latestVersion); err != nil {
+		var err error
+		canPrune, err = backupBeforeMigration(ctx, db, opts.DBPath, latestVersion)
+		if err != nil {
 			return fmt.Errorf("backup database before migration to v%d: %w", latestVersion, err)
 		}
 	}
@@ -180,6 +185,9 @@ func Migrate(ctx context.Context, db *sql.DB, opts MigrateOptions) error {
 		if err := runTxMigration(ctx, db, m); err != nil {
 			return fmt.Errorf("migration v%d (%s): %w", m.Version, m.Name, err)
 		}
+	}
+	if canPrune {
+		pruneOldMigrationBackups(ctx, opts.DBPath, latestVersion)
 	}
 	return nil
 }
@@ -247,45 +255,64 @@ func checkForeignKeys(ctx context.Context, tx *sql.Tx) error {
 	return rows.Err()
 }
 
-// backupBeforeMigration snapshots db to <dbPath>.pre-v<targetVersion>.bak once
-// and prunes older pre-migration snapshots so disk usage stays bounded.
-func backupBeforeMigration(ctx context.Context, db *sql.DB, dbPath string, targetVersion int) error {
-	bakPath := fmt.Sprintf("%s.pre-v%d.bak", dbPath, targetVersion)
-	if _, err := os.Stat(bakPath); err == nil {
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+// Reuse the original snapshot on retry. If the managed path is occupied by
+// something else, keep it and make a separate snapshot before touching data.
+func backupBeforeMigration(ctx context.Context, db *sql.DB, dbPath string, targetVersion int) (canPrune bool, err error) {
+	prefix := fmt.Sprintf("%s.pre-v%d", dbPath, targetVersion)
+	for attempt := 0; ; attempt++ {
+		path := prefix + ".bak"
+		if attempt > 0 {
+			path = fmt.Sprintf("%s.recovery-%d.bak", prefix, attempt)
+		}
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return attempt == 0, VacuumBackup(ctx, db, path)
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.Mode().IsRegular() && isMigrationSnapshot(ctx, path, targetVersion) {
+			return attempt == 0, nil
+		}
 	}
-	if err := VacuumBackup(ctx, db, bakPath); err != nil {
-		return err
-	}
-	pruneOldMigrationBackups(dbPath, bakPath)
-	return nil
 }
 
-func pruneOldMigrationBackups(dbPath, keepPath string) {
+func isMigrationSnapshot(ctx context.Context, path string, targetVersion int) bool {
+	snapshot, err := OpenExternalReadOnly(path, 0)
+	if err != nil {
+		return false
+	}
+	defer snapshot.Close()
+	var version int
+	if err := snapshot.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version < 0 || version >= targetVersion {
+		return false
+	}
+	var hasTables bool
+	return snapshot.QueryRowContext(ctx, hasUserTablesSQL).Scan(&hasTables) == nil && hasTables
+}
+
+// Only prune older snapshots with the exact name generated above. Users may
+// keep their own backups and snapshots from newer versions in this directory.
+func pruneOldMigrationBackups(ctx context.Context, dbPath string, targetVersion int) {
 	dir := filepath.Dir(dbPath)
 	prefix := filepath.Base(dbPath) + ".pre-v"
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	var old []string
 	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
 		name := e.Name()
-		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".bak") {
+		if !e.Type().IsRegular() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".bak") {
 			continue
 		}
-		full := filepath.Join(dir, name)
-		if full != keepPath {
-			old = append(old, full)
+		digits := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".bak")
+		version, err := strconv.Atoi(digits)
+		if err != nil || version <= 0 || version >= targetVersion || strconv.Itoa(version) != digits {
+			continue
 		}
-	}
-	sort.Strings(old)
-	for _, p := range old {
-		_ = os.Remove(p)
+		path := filepath.Join(dir, name)
+		if isMigrationSnapshot(ctx, path, version) {
+			_ = os.Remove(path)
+		}
 	}
 }

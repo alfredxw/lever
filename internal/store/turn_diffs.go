@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -64,7 +65,7 @@ func (s *Store) PruneRunChangeDiffs(ctx context.Context, maxBytes int64) (int, e
 	defer rows.Close()
 	var victims []candidate
 	excess := total - maxBytes
-	for rows.Next() && excess > 0 {
+	for excess > 0 && rows.Next() {
 		var c candidate
 		if err := rows.Scan(&c.runID, &c.rootID, &c.size); err != nil {
 			return 0, err
@@ -72,7 +73,7 @@ func (s *Store) PruneRunChangeDiffs(ctx context.Context, maxBytes int64) (int, e
 		victims = append(victims, c)
 		excess -= c.size
 	}
-	if err := rows.Err(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return 0, err
 	}
 	if len(victims) == 0 {
@@ -120,7 +121,7 @@ ORDER BY COALESCE(r.sequence, 0) ASC, d.rowid ASC`)
 	defer rows.Close()
 	var victims []candidate
 	excess := total - maxBytes
-	for rows.Next() && excess > 0 {
+	for excess > 0 && rows.Next() {
 		var c candidate
 		if err := rows.Scan(&c.runID, &c.size); err != nil {
 			return 0, err
@@ -128,7 +129,7 @@ ORDER BY COALESCE(r.sequence, 0) ASC, d.rowid ASC`)
 		victims = append(victims, c)
 		excess -= c.size
 	}
-	if err := rows.Err(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return 0, err
 	}
 	if len(victims) == 0 {

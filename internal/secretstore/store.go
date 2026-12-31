@@ -696,25 +696,39 @@ func (s *Store) loadNamespaceLocked(namespace string) (map[string][]byte, error)
 		return nil, errors.New("secret store is closed")
 	}
 	cached := s.cache[namespace]
+	if cached != nil && cached.size == info.Size() && cached.modTime == info.ModTime().UnixNano() {
+		entries := cloneEntries(cached.entries)
+		s.mu.RUnlock()
+		return entries, nil
+	}
 	kek := slices.Clone(s.kek)
+	var cachedHash [32]byte
+	hasCached := cached != nil
+	if hasCached {
+		cachedHash = cached.hash
+	}
 	s.mu.RUnlock()
 	defer wipeBytes(kek)
-
-	if cached != nil && cached.size == info.Size() && cached.modTime == info.ModTime().UnixNano() {
-		return cached.entries, nil
-	}
 
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	sum := sha256.Sum256(raw)
-	if cached != nil && cached.hash == sum {
+	if hasCached && cachedHash == sum {
 		s.mu.Lock()
-		cached.size = info.Size()
-		cached.modTime = info.ModTime().UnixNano()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, errors.New("secret store is closed")
+		}
+		if cur := s.cache[namespace]; cur != nil && cur.hash == sum {
+			cur.size = info.Size()
+			cur.modTime = info.ModTime().UnixNano()
+			entries := cloneEntries(cur.entries)
+			s.mu.Unlock()
+			return entries, nil
+		}
 		s.mu.Unlock()
-		return cached.entries, nil
 	}
 
 	payload, err := unsealVault(kek, namespace, raw)
@@ -729,13 +743,18 @@ func (s *Store) loadNamespaceLocked(namespace string) (map[string][]byte, error)
 	}
 
 	s.mu.Lock()
-	if !s.closed {
-		s.cache[namespace] = &cachedNamespace{
-			size:    info.Size(),
-			modTime: info.ModTime().UnixNano(),
-			hash:    sum,
-			entries: payload.Entries,
+	if s.closed {
+		s.mu.Unlock()
+		for _, v := range payload.Entries {
+			wipeBytes(v)
 		}
+		return nil, errors.New("secret store is closed")
+	}
+	s.cache[namespace] = &cachedNamespace{
+		size:    info.Size(),
+		modTime: info.ModTime().UnixNano(),
+		hash:    sum,
+		entries: cloneEntries(payload.Entries),
 	}
 	s.mu.Unlock()
 	return payload.Entries, nil
@@ -771,7 +790,7 @@ func (s *Store) saveNamespaceLocked(namespace string, entries map[string][]byte)
 				size:    info.Size(),
 				modTime: info.ModTime().UnixNano(),
 				hash:    sum,
-				entries: entries,
+				entries: cloneEntries(entries),
 			}
 		} else {
 			delete(s.cache, namespace)
